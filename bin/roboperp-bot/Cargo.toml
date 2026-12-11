@@ -1,0 +1,25 @@
+[package]
+name = "roboperp-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Entrypoint: env -> adapter -> engine"
+
+[dependencies]
+domain = { workspace = true }
+exchange-port = { workspace = true }
+market-data = { workspace = true }
+safety = { workspace = true }
+risk-engine = { workspace = true }
+journal = { workspace = true }
+capital = { workspace = true }
+paper-venue = { workspace = true }
+strategies = { workspace = true }
+telemetry = { workspace = true }
+hyperliquid = { workspace = true }
+mock-exchange = { workspace = true }
+
+[lints]
+workspace = true

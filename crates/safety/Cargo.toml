@@ -1,0 +1,15 @@
+[package]
+name = "safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Execution safety state machine: intent, ownership lease, reconciliation"
+
+[dependencies]
+domain = { workspace = true }
+exchange-port = { workspace = true }
+
+[lints]
+workspace = true

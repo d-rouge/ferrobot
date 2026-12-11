@@ -1,0 +1,322 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "trace/v1",
+  "title": "roboperp parity trace",
+  "description": "Canonical event record for the reproducible gap harness. Decimal values are strings, timestamps are integer milliseconds since epoch, and `kind` discriminates the flattened payload.",
+  "type": "object",
+  "required": ["schema", "engine", "event_id", "category", "cursor", "kind"],
+  "properties": {
+    "schema": { "const": "trace/v1" },
+    "engine": { "enum": ["samplebot", "roboperp"] },
+    "event_id": { "type": "integer", "minimum": 0 },
+    "category": { "enum": ["fill", "funding", "journal", "risk", "safety", "eval"] },
+    "cursor": { "$ref": "#/$defs/cursorId" },
+    "kind": {
+      "enum": [
+        "FILL",
+        "OPEN",
+        "CLOSE",
+        "REDUCE",
+        "FUNDING",
+        "CAPITAL_EPOCH",
+        "PORTFOLIO_DECISION",
+        "RECON_STATE",
+        "ERROR_CLASSIFICATION",
+        "SIGNAL"
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/fill" },
+    { "$ref": "#/$defs/open" },
+    { "$ref": "#/$defs/close" },
+    { "$ref": "#/$defs/reduce" },
+    { "$ref": "#/$defs/funding" },
+    { "$ref": "#/$defs/capitalEpoch" },
+    { "$ref": "#/$defs/portfolioDecision" },
+    { "$ref": "#/$defs/reconState" },
+    { "$ref": "#/$defs/errorClassification" },
+    { "$ref": "#/$defs/signal" }
+  ],
+  "$defs": {
+    "decimal": {
+      "type": "string",
+      "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
+    },
+    "cursorId": { "type": "string", "minLength": 1 },
+    "marketId": { "type": "string", "minLength": 1 },
+    "strategyId": { "type": "string", "minLength": 1 },
+    "timeframe": { "type": "string", "minLength": 1 },
+    "priceSource": { "type": "string", "minLength": 1 },
+    "timestampMs": { "type": "integer", "minimum": 0 },
+    "mode": { "enum": ["paper", "exchange"] },
+    "direction": { "enum": ["long", "short"] },
+    "exitPriceSource": { "enum": ["trade_ohlc", "venue_fill", "unknown"] },
+    "quoteSource": { "enum": ["book", "fill_derived"] },
+    "accountSource": { "enum": ["venue", "journal"] },
+    "candle": {
+      "type": "object",
+      "required": [
+        "market",
+        "timeframe",
+        "open_time",
+        "close_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "source",
+        "observed_at"
+      ],
+      "properties": {
+        "market": { "$ref": "#/$defs/marketId" },
+        "timeframe": { "$ref": "#/$defs/timeframe" },
+        "open_time": { "$ref": "#/$defs/timestampMs" },
+        "close_time": { "$ref": "#/$defs/timestampMs" },
+        "open": { "$ref": "#/$defs/decimal" },
+        "high": { "$ref": "#/$defs/decimal" },
+        "low": { "$ref": "#/$defs/decimal" },
+        "close": { "$ref": "#/$defs/decimal" },
+        "volume": { "$ref": "#/$defs/decimal" },
+        "source": { "$ref": "#/$defs/priceSource" },
+        "observed_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "fill": {
+      "type": "object",
+      "required": [
+        "kind",
+        "mode",
+        "market",
+        "order_id",
+        "client_order_id",
+        "price",
+        "quantity",
+        "fee",
+        "realized_pnl",
+        "price_source",
+        "filled_at"
+      ],
+      "properties": {
+        "kind": { "const": "FILL" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "market": { "$ref": "#/$defs/marketId" },
+        "order_id": { "type": "integer", "minimum": 0 },
+        "client_order_id": { "type": ["string", "null"] },
+        "price": { "$ref": "#/$defs/decimal" },
+        "quantity": { "$ref": "#/$defs/decimal" },
+        "fee": { "$ref": "#/$defs/decimal" },
+        "realized_pnl": { "oneOf": [{ "$ref": "#/$defs/decimal" }, { "type": "null" }] },
+        "price_source": { "$ref": "#/$defs/exitPriceSource" },
+        "filled_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "open": {
+      "type": "object",
+      "required": [
+        "kind",
+        "mode",
+        "market",
+        "direction",
+        "quantity",
+        "entry_price",
+        "fee",
+        "notional",
+        "leverage",
+        "signal_id",
+        "quote_source",
+        "entry_15m",
+        "entry_5m",
+        "opened_at"
+      ],
+      "properties": {
+        "kind": { "const": "OPEN" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "market": { "$ref": "#/$defs/marketId" },
+        "direction": { "$ref": "#/$defs/direction" },
+        "quantity": { "$ref": "#/$defs/decimal" },
+        "entry_price": { "$ref": "#/$defs/decimal" },
+        "fee": { "$ref": "#/$defs/decimal" },
+        "notional": { "$ref": "#/$defs/decimal" },
+        "leverage": { "$ref": "#/$defs/decimal" },
+        "signal_id": { "type": "string", "minLength": 1 },
+        "quote_source": { "$ref": "#/$defs/quoteSource" },
+        "entry_15m": { "$ref": "#/$defs/candle" },
+        "entry_5m": { "$ref": "#/$defs/candle" },
+        "opened_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "close": {
+      "type": "object",
+      "required": [
+        "kind",
+        "mode",
+        "market",
+        "direction",
+        "quantity",
+        "exit_price",
+        "fee",
+        "realized_pnl",
+        "funding_total",
+        "exit_price_source",
+        "trigger_candle",
+        "closed_at"
+      ],
+      "properties": {
+        "kind": { "const": "CLOSE" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "market": { "$ref": "#/$defs/marketId" },
+        "direction": { "$ref": "#/$defs/direction" },
+        "quantity": { "$ref": "#/$defs/decimal" },
+        "exit_price": { "$ref": "#/$defs/decimal" },
+        "fee": { "$ref": "#/$defs/decimal" },
+        "realized_pnl": { "$ref": "#/$defs/decimal" },
+        "funding_total": { "$ref": "#/$defs/decimal" },
+        "exit_price_source": { "$ref": "#/$defs/exitPriceSource" },
+        "trigger_candle": { "$ref": "#/$defs/candle" },
+        "closed_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "reduce": {
+      "type": "object",
+      "required": [
+        "kind",
+        "mode",
+        "market",
+        "direction",
+        "residual_quantity",
+        "exit_price",
+        "fee",
+        "realized_pnl",
+        "exit_price_source",
+        "closed_at"
+      ],
+      "properties": {
+        "kind": { "const": "REDUCE" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "market": { "$ref": "#/$defs/marketId" },
+        "direction": { "$ref": "#/$defs/direction" },
+        "residual_quantity": { "$ref": "#/$defs/decimal" },
+        "exit_price": { "$ref": "#/$defs/decimal" },
+        "fee": { "$ref": "#/$defs/decimal" },
+        "realized_pnl": { "$ref": "#/$defs/decimal" },
+        "exit_price_source": { "$ref": "#/$defs/exitPriceSource" },
+        "closed_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "funding": {
+      "type": "object",
+      "required": ["kind", "mode", "market", "charge_time", "amount"],
+      "properties": {
+        "kind": { "const": "FUNDING" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "market": { "$ref": "#/$defs/marketId" },
+        "charge_time": { "$ref": "#/$defs/timestampMs" },
+        "amount": { "$ref": "#/$defs/decimal" }
+      }
+    },
+    "capitalEpoch": {
+      "type": "object",
+      "required": ["kind", "epoch", "epoch_kind", "amount", "anchored_balance", "created_at"],
+      "properties": {
+        "kind": { "const": "CAPITAL_EPOCH" },
+        "epoch": { "type": "integer", "minimum": 0 },
+        "epoch_kind": { "enum": ["seed", "deposit", "withdrawal"] },
+        "amount": { "$ref": "#/$defs/decimal" },
+        "anchored_balance": { "$ref": "#/$defs/decimal" },
+        "created_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "portfolioDecision": {
+      "type": "object",
+      "required": [
+        "kind",
+        "allowed",
+        "reason",
+        "account_value",
+        "margin_used",
+        "notional",
+        "unrealized_pnl",
+        "open_positions",
+        "in_flight_reservations",
+        "source",
+        "decided_at"
+      ],
+      "properties": {
+        "kind": { "const": "PORTFOLIO_DECISION" },
+        "allowed": { "type": "boolean" },
+        "reason": {
+          "enum": [
+            "ok",
+            "max_account_notional",
+            "max_margin_utilization",
+            "max_open_positions",
+            "max_daily_loss",
+            "venue_read_failed"
+          ]
+        },
+        "account_value": { "$ref": "#/$defs/decimal" },
+        "margin_used": { "$ref": "#/$defs/decimal" },
+        "notional": { "$ref": "#/$defs/decimal" },
+        "unrealized_pnl": { "$ref": "#/$defs/decimal" },
+        "open_positions": { "type": "integer", "minimum": 0 },
+        "in_flight_reservations": { "$ref": "#/$defs/decimal" },
+        "source": { "$ref": "#/$defs/accountSource" },
+        "decided_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "reconState": {
+      "type": "object",
+      "required": ["kind", "state", "position_size", "open_protective_orders", "source", "observed_at"],
+      "properties": {
+        "kind": { "const": "RECON_STATE" },
+        "state": { "enum": ["verified_flat", "verified_position", "unverified", "accounting_pending"] },
+        "position_size": { "$ref": "#/$defs/decimal" },
+        "open_protective_orders": { "type": "integer", "minimum": 0 },
+        "source": { "$ref": "#/$defs/accountSource" },
+        "observed_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "errorClassification": {
+      "type": "object",
+      "required": ["kind", "label", "shape", "classification", "cause_chain", "candle_consumed", "observed_at"],
+      "properties": {
+        "kind": { "const": "ERROR_CLASSIFICATION" },
+        "label": { "type": "string", "minLength": 1 },
+        "shape": { "enum": ["transport", "http_5xx", "rate_limit", "http_4xx", "malformed_input"] },
+        "classification": { "enum": ["retryable", "fatal"] },
+        "cause_chain": { "type": "array", "items": { "type": "string" } },
+        "candle_consumed": { "type": "boolean" },
+        "observed_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    },
+    "signal": {
+      "type": "object",
+      "required": [
+        "kind",
+        "strategy_id",
+        "descriptor_hash",
+        "market",
+        "direction",
+        "entry_price",
+        "stop",
+        "target",
+        "candle",
+        "emitted_at"
+      ],
+      "properties": {
+        "kind": { "const": "SIGNAL" },
+        "strategy_id": { "$ref": "#/$defs/strategyId" },
+        "descriptor_hash": { "type": "string", "minLength": 1 },
+        "market": { "$ref": "#/$defs/marketId" },
+        "direction": { "$ref": "#/$defs/direction" },
+        "entry_price": { "$ref": "#/$defs/decimal" },
+        "stop": { "$ref": "#/$defs/decimal" },
+        "target": { "$ref": "#/$defs/decimal" },
+        "candle": { "$ref": "#/$defs/candle" },
+        "emitted_at": { "$ref": "#/$defs/timestampMs" }
+      }
+    }
+  }
+}

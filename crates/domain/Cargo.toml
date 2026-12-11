@@ -1,0 +1,19 @@
+[package]
+name = "domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Normalized domain types and the trace/v1 parity schema"
+
+[dependencies]
+serde.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+jsonschema = "0.28"
+
+[lints]
+workspace = true

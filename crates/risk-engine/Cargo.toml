@@ -1,0 +1,15 @@
+[package]
+name = "risk-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pre-trade checks and the account-wide portfolio guard"
+
+[dependencies]
+domain = { workspace = true }
+exchange-port = { workspace = true }
+
+[lints]
+workspace = true
