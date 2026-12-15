@@ -236,7 +236,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - un `seq` duplicato viene respinto;
 - un retry con lo stesso identificativo è idempotente.
 
-**PR-D4 · Serializzazione degli input di rischio.** Aggiungere `Serialize` a `EntryReview`, `ExitReview`, `RiskSignal`, `RiskQuote` e `RiskState`.
+**PR-D4 · Serializzazione degli input di rischio.** Aggiungere `Serialize` a `EntryReview`, `ExitReview`, `RiskSignal`, `RiskQuote` e `RiskState`. **Fatto:** `EntryReview`, `ExitReview` e `OpenRiskPosition` sono serializzabili, e `serde_json` usa `float_roundtrip` perché un `f64` riletto da JSON sia identico all'originale. [Test](crates/risk-engine/tests/it/main.rs#L708)
 
 - **Test:** la decisione ricalcolata da un input serializzato e poi deserializzato è identica all’originale.
 - Questa PR non cambia comportamento né la traccia di parità.
