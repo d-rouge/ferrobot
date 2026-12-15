@@ -847,6 +847,11 @@ impl HyperliquidConnection {
         }
     }
 
+    /// Number of live subscription routes (leases) on this connection.
+    pub fn active_subscriptions(&self) -> usize {
+        lock(&self.inner.routes).len()
+    }
+
     /// Subscribe to a venue channel.
     ///
     /// The returned lease keeps the subscription alive: dropping it (or the
@@ -1143,6 +1148,25 @@ impl HyperliquidConnection {
         let value = self
             .info(json!({
                 "type": "userFunding",
+                "user": user.to_string(),
+                "startTime": start_time,
+                "endTime": end_time,
+            }))
+            .await?;
+        parse_value(value)
+    }
+
+    /// Non-funding ledger updates (deposits, withdrawals, transfers) for a
+    /// time window.
+    pub async fn user_non_funding_ledger_updates(
+        &self,
+        user: Address,
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<Vec<Value>, TransportError> {
+        let value = self
+            .info(json!({
+                "type": "userNonFundingLedgerUpdates",
                 "user": user.to_string(),
                 "startTime": start_time,
                 "endTime": end_time,
@@ -1702,19 +1726,41 @@ fn classify_http(status: u16, body: &str) -> ExchangeError {
     classify_venue(body)
 }
 
+/// Extract the venue's error text from a structured JSON reply when present.
+fn structured_venue_message(message: &str) -> String {
+    match serde_json::from_str::<Value>(message) {
+        Ok(Value::String(text)) => text,
+        Ok(Value::Object(map)) => map
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| map.get("response").and_then(Value::as_str))
+            .map_or_else(|| message.to_string(), str::to_string),
+        _ => message.to_string(),
+    }
+}
+
+fn is_rate_limit_message(lower: &str) -> bool {
+    lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == "429")
+        || lower.contains("too many requests")
+        || lower.contains("too many cumulative requests")
+        || lower.contains("request weight")
+        || lower.contains("place taker orders to free up")
+}
+
 fn classify_venue(message: &str) -> ExchangeError {
+    let message = structured_venue_message(message);
     let lower = message.to_ascii_lowercase();
-    if lower.contains("rate limit") || lower.contains("429") {
-        ExchangeError::RateLimit {
-            message: message.to_string(),
-        }
+    if is_rate_limit_message(&lower) {
+        ExchangeError::RateLimit { message }
     } else if lower.contains("insufficient margin")
         || lower.contains("not enough margin")
         || lower.contains("margin is insufficient")
     {
-        ExchangeError::InsufficientMargin {
-            message: message.to_string(),
-        }
+        ExchangeError::InsufficientMargin { message }
     } else if lower.contains("invalid")
         || lower.contains("reject")
         || lower.contains("cloid")
@@ -1723,13 +1769,9 @@ fn classify_venue(message: &str) -> ExchangeError {
         || lower.contains("size")
         || lower.contains("asset")
     {
-        ExchangeError::InvalidOrder {
-            message: message.to_string(),
-        }
+        ExchangeError::InvalidOrder { message }
     } else {
-        ExchangeError::Http4xx {
-            message: message.to_string(),
-        }
+        ExchangeError::Http4xx { message }
     }
 }
 
@@ -1955,6 +1997,39 @@ mod tests {
             classify_http(400, "Insufficient margin"),
             ExchangeError::InsufficientMargin { .. }
         ));
+    }
+
+    #[test]
+    fn documented_rate_limit_messages_are_not_invalid_orders() {
+        for message in [
+            "Too many cumulative requests sent. Place taker orders to free up some of your rate limit.",
+            "Too many requests",
+            "Request weight exceeded",
+            "Rate limit exceeded",
+            "HTTP 429 Too Many Requests",
+        ] {
+            let error = classify_venue(message);
+            assert!(
+                matches!(error, ExchangeError::RateLimit { .. }),
+                "{message}: {error:?}"
+            );
+            assert!(error.is_retryable());
+        }
+        // A price or size that merely contains the digits 429 is not a rate limit.
+        assert!(matches!(
+            classify_venue("Order has invalid price 64290.0"),
+            ExchangeError::InvalidOrder { .. }
+        ));
+        let structured = json!({
+            "error": "Too many cumulative requests sent. Place taker orders to free up some of your rate limit."
+        })
+        .to_string();
+        let error = classify_http(400, &structured);
+        assert!(
+            matches!(error, ExchangeError::RateLimit { .. }),
+            "{error:?}"
+        );
+        assert!(error.message().starts_with("Too many cumulative requests"));
     }
 
     #[test]

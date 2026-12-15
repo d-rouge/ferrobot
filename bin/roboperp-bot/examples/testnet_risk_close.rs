@@ -168,7 +168,7 @@ struct CloseReport {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (account, secret) = read_secrets()?;
     let adapter = HyperliquidAdapter::new(account.clone(), SecretString::new(secret), true, "BTC")?
-        .with_slippage_bps(100.0);
+        .with_slippage_bps(100.0)?;
     let symbol = Symbol::from("BTC");
     let uri = std::env::var("MONGODB_URI")
         .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
@@ -333,6 +333,7 @@ async fn run_body(
         cooldown_candles: 2,
         fee_bps,
         slippage_bps: 2.0,
+        stop_gap_bps: risk_engine::DEFAULT_STOP_GAP_BPS,
         thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.005,

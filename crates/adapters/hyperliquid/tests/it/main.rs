@@ -53,6 +53,10 @@ struct MockState {
     fills_override: std::sync::Mutex<Option<Value>>,
     l2_book: std::sync::Mutex<Value>,
     funding_rates: std::sync::Mutex<Value>,
+    fees: std::sync::Mutex<Value>,
+    asset_ctxs: std::sync::Mutex<Value>,
+    predicted_fundings: std::sync::Mutex<Value>,
+    ledger_updates: std::sync::Mutex<Value>,
     hang_action: std::sync::Mutex<bool>,
     http_status: AtomicU64,
     flood_bbo: std::sync::Mutex<usize>,
@@ -92,6 +96,25 @@ impl MockServer {
                 "levels": [[], []]
             })),
             funding_rates: std::sync::Mutex::new(json!([])),
+            fees: std::sync::Mutex::new(json!({
+                "userAddRate":"-0.00001","userCrossRate":"0.00045",
+                "userSpotAddRate":"0.0004","userSpotCrossRate":"0.0007"
+            })),
+            asset_ctxs: std::sync::Mutex::new(json!([
+                {"funding":"0.0001"},{"funding":"-0.00002"}
+            ])),
+            // Shape of the live `predictedFundings` reply: per coin, per venue.
+            predicted_fundings: std::sync::Mutex::new(json!([
+                ["ETH", [
+                    ["BinPerp", {"fundingRate":"0.0001","nextFundingTime":1800000000000_u64,"fundingIntervalHours":8}],
+                    ["HlPerp", {"fundingRate":"0.0001","nextFundingTime":1800000000000_u64,"fundingIntervalHours":1}]
+                ]],
+                ["BTC", [
+                    ["BinPerp", {"fundingRate":"0.00003","nextFundingTime":1800000000000_u64,"fundingIntervalHours":8}],
+                    ["HlPerp", {"fundingRate":"-0.00002","nextFundingTime":1800000000000_u64,"fundingIntervalHours":1}]
+                ]]
+            ])),
+            ledger_updates: std::sync::Mutex::new(json!([])),
             hang_action: std::sync::Mutex::new(false),
             http_status: AtomicU64::new(200),
             flood_bbo: std::sync::Mutex::new(0),
@@ -154,6 +177,22 @@ impl MockServer {
 
     fn set_l2_book(&self, book: Value) {
         *self.state.l2_book.lock().unwrap() = book;
+    }
+
+    fn set_fees(&self, fees: Value) {
+        *self.state.fees.lock().unwrap() = fees;
+    }
+
+    fn set_asset_ctxs(&self, contexts: Value) {
+        *self.state.asset_ctxs.lock().unwrap() = contexts;
+    }
+
+    fn set_predicted_fundings(&self, fundings: Value) {
+        *self.state.predicted_fundings.lock().unwrap() = fundings;
+    }
+
+    fn set_ledger_updates(&self, updates: Value) {
+        *self.state.ledger_updates.lock().unwrap() = updates;
     }
 
     fn set_fills(&self, fills: Value) {
@@ -556,14 +595,13 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
             }
         }
         Some("historicalOrders") => json!([]),
-        Some("userFees") => json!({
-            "userAddRate":"-0.00001","userCrossRate":"0.00045",
-            "userSpotAddRate":"0.0004","userSpotCrossRate":"0.0007"
-        }),
+        Some("userFees") => state.fees.lock().unwrap().clone(),
         Some("metaAndAssetCtxs") => json!([
             {"universe":[{"name":"ETH","maxLeverage":25,"szDecimals":4},{"name":"BTC","maxLeverage":50,"szDecimals":5}]},
-            [{"funding":"0.0001"},{"funding":"-0.00002"}]
+            state.asset_ctxs.lock().unwrap().clone()
         ]),
+        Some("predictedFundings") => state.predicted_fundings.lock().unwrap().clone(),
+        Some("userNonFundingLedgerUpdates") => state.ledger_updates.lock().unwrap().clone(),
         Some("spotMeta") => json!({
             "universe": [{"name":"@7","index":7,"tokens":[12,0]}],
             "tokens": [{
@@ -1088,7 +1126,8 @@ async fn hyperliquid_testnet_roundtrip_places_protects_and_closes() {
     };
     let adapter = HyperliquidAdapter::new(account, SecretString::new(secret), true, "BTC")
         .expect("adapter")
-        .with_slippage_bps(50.0);
+        .with_slippage_bps(50.0)
+        .expect("slippage");
     let symbol = Symbol::from("BTC");
 
     // Cleanup flattens the whole BTC market, so never enter it with existing exposure.
@@ -1605,9 +1644,21 @@ async fn adapter_places_position_tpsl_protection_over_the_websocket() {
         .await
         .expect("protection");
     assert_eq!(protection.client_order_ids, ids);
-    let [stop, target] = adapter.protections(&protection).await.unwrap();
+    let position = exchange_port::PositionProtection {
+        direction: Direction::Long,
+        quantity: Decimal::new(1, 2),
+        stop_trigger: Decimal::from(95),
+        target_trigger: Some(Decimal::from(105)),
+    };
+    let [stop, target] = adapter.protections(&position, &protection).await.unwrap();
     assert_eq!(stop.unwrap().trigger_price, Some(Decimal::from(95)));
     assert_eq!(target.unwrap().trigger_price, Some(Decimal::from(105)));
+    let oversized = exchange_port::PositionProtection {
+        quantity: Decimal::new(2, 2),
+        ..position
+    };
+    let [stop, target] = adapter.protections(&oversized, &protection).await.unwrap();
+    assert!(stop.is_none() && target.is_none());
 
     let posts = server.state.posts.lock().await;
     let order = posts
@@ -2305,7 +2356,8 @@ async fn quote_validation_rejects_stale_unordered_and_crossed_books() {
         test_config(),
     )
     .expect("adapter")
-    .with_quote_max_age(Duration::from_secs(5));
+    .with_quote_max_age(Duration::from_secs(5))
+    .expect("quote max age");
     let now = now_ms();
 
     server.set_l2_book(json!({
@@ -2360,6 +2412,37 @@ async fn quote_validation_rejects_stale_unordered_and_crossed_books() {
         .expect_err("crossed book must fail");
     assert!(error.to_string().contains("crossed"), "{error}");
 
+    // Locked books (bid == ask) are rejected with the same rule the risk
+    // engine uses: ask must be strictly greater than bid.
+    server.set_l2_book(json!({
+        "coin": "BTC",
+        "time": now,
+        "levels": [
+            [{ "px": "100.0", "sz": "1.0", "n": 1 }],
+            [{ "px": "100.0", "sz": "1.0", "n": 1 }]
+        ]
+    }));
+    let error = adapter
+        .top_of_book(2.0)
+        .await
+        .expect_err("locked book must fail");
+    assert!(error.to_string().contains("locked"), "{error}");
+
+    // Empty or mismatched coin identities are rejected.
+    server.set_l2_book(json!({
+        "coin": "",
+        "time": now,
+        "levels": [
+            [{ "px": "100.0", "sz": "1.0", "n": 1 }],
+            [{ "px": "100.5", "sz": "1.0", "n": 1 }]
+        ]
+    }));
+    let error = adapter
+        .top_of_book(2.0)
+        .await
+        .expect_err("empty coin must fail");
+    assert!(error.to_string().contains("returned coin"), "{error}");
+
     server.set_l2_book(json!({
         "coin": "BTC",
         "time": now,
@@ -2391,6 +2474,7 @@ async fn quote_accepts_fifty_millisecond_future_skew_and_rejects_beyond_toleranc
     )
     .expect("adapter")
     .with_quote_max_age(Duration::from_secs(5))
+    .expect("quote max age")
     .with_max_clock_skew_ms(100)
     .expect("valid clock-skew tolerance");
     assert_eq!(adapter.max_clock_skew_ms(), 100);
@@ -2728,4 +2812,218 @@ async fn reconnect_during_a_write_is_ambiguous_and_not_retried() {
         .filter(|post| post.pointer("/request/type").and_then(Value::as_str) == Some("action"))
         .count();
     assert_eq!(actions, 1, "the action must not be resent");
+}
+
+#[tokio::test]
+async fn builder_rejects_invalid_slippage_and_disabled_quote_freshness() {
+    let server = MockServer::start(false).await;
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 10_000.0] {
+        let adapter = HyperliquidAdapter::with_endpoints(
+            TEST_ACCOUNT,
+            SecretString::new(TEST_KEY.to_string()),
+            Chain::Testnet,
+            "BTC",
+            server.endpoints(),
+            test_config(),
+        )
+        .expect("adapter");
+        assert!(adapter.with_slippage_bps(bad).is_err(), "{bad}");
+    }
+    let adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter")
+    .with_slippage_bps(0.0)
+    .expect("zero slippage is valid");
+    assert!(adapter.slippage_bps() == 0.0);
+    let zero_age = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter")
+    .with_quote_max_age(Duration::ZERO);
+    assert!(zero_age.is_err());
+    let positive_age = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter")
+    .with_quote_max_age(Duration::from_millis(1));
+    assert!(positive_age.is_ok());
+}
+
+#[tokio::test]
+async fn select_rejects_market_changes_while_a_subscription_is_active() {
+    let server = MockServer::start(false).await;
+    let mut adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter");
+    let receiver = adapter.subscribe_book_updates().expect("book subscription");
+    assert!(adapter.connection().active_subscriptions() >= 1);
+    let error = adapter
+        .select(&Symbol::new("ETH-PERP", "testnet", "perp"))
+        .await
+        .expect_err("select must not retarget active streams");
+    assert!(error.to_string().contains("subscriptions"), "{error}");
+    assert_eq!(adapter.market(), "BTC");
+    drop(receiver);
+}
+
+#[tokio::test]
+async fn carry_validates_funding_rate_and_uses_venue_interval() {
+    let server = MockServer::start(false).await;
+    let adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter");
+    assert_eq!(
+        adapter.carry().await.unwrap(),
+        exchange_port::Carry::Funding {
+            rate: Decimal::new(-2, 5),
+            interval_seconds: 3600,
+        }
+    );
+    // Venue metadata can declare another interval; it is not hardcoded.
+    server.set_predicted_fundings(json!([
+        ["BTC", [
+            ["BybitPerp", {"fundingRate":"0.0","nextFundingTime":1800000000000_u64,"fundingIntervalHours":8}],
+            ["HlPerp", {"fundingRate":"-0.00002","nextFundingTime":1800000000000_u64,"fundingIntervalHours":2}]
+        ]]
+    ]));
+    assert_eq!(
+        adapter.carry().await.unwrap(),
+        exchange_port::Carry::Funding {
+            rate: Decimal::new(-2, 5),
+            interval_seconds: 7200,
+        }
+    );
+    // A context-provided interval is validated and preferred over the venue
+    // prediction endpoint.
+    server.set_asset_ctxs(json!([
+        {"funding":"0.0001"},{"funding":"-0.00002","fundingIntervalHours":3}
+    ]));
+    assert_eq!(
+        adapter.carry().await.unwrap(),
+        exchange_port::Carry::Funding {
+            rate: Decimal::new(-2, 5),
+            interval_seconds: 10_800,
+        }
+    );
+    server.set_asset_ctxs(json!([
+        {"funding":"0.0001"},{"funding":"-0.00002","fundingIntervalHours":0}
+    ]));
+    assert!(adapter.carry().await.is_err());
+    // An implausible rate or interval fails closed.
+    server.set_asset_ctxs(json!([
+        {"funding":"0.0001"},{"funding":"0.5"}
+    ]));
+    let error = adapter
+        .carry()
+        .await
+        .expect_err("implausible rate must fail");
+    assert!(
+        error.to_string().contains("implausible funding rate"),
+        "{error}"
+    );
+    server.set_asset_ctxs(json!([
+        {"funding":"0.0001"},{"funding":"-0.00002"}
+    ]));
+    server.set_predicted_fundings(json!([
+        ["BTC", [
+            ["HlPerp", {"fundingRate":"-0.00002","nextFundingTime":1800000000000_u64,"fundingIntervalHours":48}]
+        ]]
+    ]));
+    let error = adapter
+        .carry()
+        .await
+        .expect_err("implausible interval must fail");
+    assert!(error.to_string().contains("funding interval"), "{error}");
+}
+
+#[tokio::test]
+async fn fees_are_read_from_the_simulated_venue_response() {
+    let server = MockServer::start(false).await;
+    let adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter");
+    let default = adapter.fees().await.unwrap();
+    assert_eq!(default.taker, Decimal::new(45, 5));
+    server.set_fees(json!({
+        "userAddRate":"-0.00001","userCrossRate":"0.00060",
+        "userSpotAddRate":"0.0004","userSpotCrossRate":"0.0007"
+    }));
+    let higher = adapter.fees().await.unwrap();
+    assert_eq!(higher.taker, Decimal::new(6, 4));
+}
+
+#[tokio::test]
+async fn net_transfers_sum_deposits_withdrawals_and_transfers_in_the_utc_window() {
+    let server = MockServer::start(false).await;
+    let adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter");
+    server.set_ledger_updates(json!([
+        {"time": 500_u64, "hash": "0x0", "delta": {"type": "deposit", "usdc": "999.0"}},
+        {"time": 1000_u64, "hash": "0x1", "delta": {"type": "deposit", "usdc": "100.0"}},
+        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "withdraw", "usdc": "40.0", "fee": "1.0"}},
+        {"time": 3000_u64, "hash": "0x3", "delta": {"type": "internalTransfer", "usdc": "10.0", "destination": "0x0000000000000000000000000000000000000001", "fee": "0.5"}},
+        {"time": 4000_u64, "hash": "0x4", "delta": {"type": "internalTransfer", "usdc": "25.0", "destination": TEST_ACCOUNT, "fee": "0.0"}},
+        {"time": 6000_u64, "hash": "0x5", "delta": {"type": "deposit", "usdc": "999.0"}}
+    ]));
+    // 100 - (40 + 1) - (10 + 0.5) + 25 = 73.5, excluding entries outside [1000, 5000].
+    assert_eq!(
+        adapter.net_transfers_between(1000, 5000).await.unwrap(),
+        Decimal::new(735, 1)
+    );
+    assert_eq!(
+        adapter.net_transfers_between(0, 999).await.unwrap(),
+        Decimal::from(999)
+    );
+    assert!(adapter.net_transfers_between(5000, 1000).await.is_err());
+
+    // Malformed or unknown ledger entries fail closed.
+    server.set_ledger_updates(json!([
+        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "mystery", "usdc": "10.0"}}
+    ]));
+    assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
+    server.set_ledger_updates(json!([
+        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "deposit", "usdc": "not-a-number"}}
+    ]));
+    assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
 }

@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (account_address, secret) = read_secrets()?;
     let adapter =
-        HyperliquidAdapter::new(account_address, secret, true, "BTC")?.with_slippage_bps(100.0);
+        HyperliquidAdapter::new(account_address, secret, true, "BTC")?.with_slippage_bps(100.0)?;
     let symbol = Symbol::from("BTC");
 
     let outcome = roundtrip(&adapter, &symbol).await;

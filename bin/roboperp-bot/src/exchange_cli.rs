@@ -5,10 +5,11 @@ use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
 
 use domain::model::{Candle, Symbol, Timeframe};
 use domain::Decimal;
-use exchange_port::Provider;
+use exchange_port::{Fees, Provider};
 use hyperliquid::{HyperliquidAdapter, MarketDataState};
 use risk_engine::{AccountRiskLimits, Direction, RiskConfig, RiskSignal, StopLoss, TakeProfit};
 use roboperp_bot::controller_http::{spawn_controller_server, ControllerRouter};
+use roboperp_bot::exchange_policy::validate_execution_costs;
 use roboperp_bot::qualification::{
     maintain_exchange, run_exchange_entry, Clock, ExchangeEntry, QualificationPersistence,
     QualificationScope, RunTracker, LEASE_TTL_MS,
@@ -178,7 +179,15 @@ impl CandleFeed {
     }
 }
 
-fn active_settings(router: &ControllerRouter, bootstrap: &Settings) -> Result<Settings, String> {
+/// Settings currently requested through the controller. Runtime risk edits
+/// are re-checked against the venue fees observed at startup and the adapter
+/// slippage band, so a lowered `fee_bps` cannot undersize the stop risk.
+fn active_settings(
+    router: &ControllerRouter,
+    bootstrap: &Settings,
+    adapter_slippage_bps: f64,
+    venue_fees: Fees,
+) -> Result<Settings, String> {
     let settings: Settings =
         serde_json::from_value(router.settings()).map_err(|error| error.to_string())?;
     if settings.bot_name != bootstrap.bot_name
@@ -196,6 +205,7 @@ fn active_settings(router: &ControllerRouter, bootstrap: &Settings) -> Result<Se
             "settings change requires a flat, explicitly reconfigured exchange scope".into(),
         );
     }
+    validate_execution_costs(&settings.risk, adapter_slippage_bps, venue_fees)?;
     Ok(settings)
 }
 
@@ -287,6 +297,7 @@ async fn serve_exchange(
     scope: &mut QualificationScope<'_>,
     settings: &Settings,
     controller: &ControllerRouter,
+    venue_fees: Fees,
 ) -> Result<(), String> {
     let symbol = Symbol::from(scope.market);
     let mut entry =
@@ -343,7 +354,8 @@ async fn serve_exchange(
                 false
             }
         };
-        let active = match active_settings(controller, settings) {
+        let active = match active_settings(controller, settings, adapter.slippage_bps(), venue_fees)
+        {
             Ok(active) => active,
             Err(error) => {
                 controller.restore_operator_pause(true);
@@ -456,14 +468,6 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     let secret = SecretString::new(
         env::var("ROBOPER_HYPERLIQUID_SECRET").map_err(|_| "exchange agent secret is required")?,
     );
-    let mongo =
-        MongoStore::connect(&env::var("MONGODB_URI").map_err(|_| "MongoDB URI is required")?)
-            .await
-            .map_err(|_| "could not connect to MongoDB")?;
-    mongo
-        .install_account_reservation_ttl()
-        .await
-        .map_err(|error| error.to_string())?;
     let adapter = HyperliquidAdapter::new(
         &account,
         secret,
@@ -472,8 +476,22 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     )
     .map_err(|_| "invalid exchange credentials or market")?
     .with_slippage_bps(settings.risk.slippage_bps)
+    .map_err(|error| error.to_string())?
     .with_max_clock_skew_ms(settings.risk.max_clock_skew_ms)
     .map_err(|error| error.to_string())?;
+    let fees = adapter
+        .fees()
+        .await
+        .map_err(|error| format!("exchange fee lookup failed: {error}"))?;
+    validate_execution_costs(&settings.risk, adapter.slippage_bps(), fees)?;
+    let mongo =
+        MongoStore::connect(&env::var("MONGODB_URI").map_err(|_| "MongoDB URI is required")?)
+            .await
+            .map_err(|_| "could not connect to MongoDB")?;
+    mongo
+        .install_account_reservation_ttl()
+        .await
+        .map_err(|error| error.to_string())?;
     let now = SystemClock.now_ms();
     let owner = format!("exchange-{}-{now}", std::process::id());
     let mut scope = QualificationScope {
@@ -531,7 +549,8 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             "hyperliquid websocket connected: {}",
             adapter.details().websocket_connected
         );
-        let result = serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller).await;
+        let result =
+            serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller, fees).await;
         server.shutdown();
         result
     }
@@ -556,6 +575,66 @@ mod tests {
     use super::*;
     use domain::model::Timestamp;
     use domain::trace::PriceSource;
+
+    fn settings_json(fee_bps: f64) -> Value {
+        json!({
+            "bot_name": "bot",
+            "network": "testnet",
+            "market": "BTC",
+            "capital": "1000",
+            "risk": {
+                "market": "BTC",
+                "max_daily_trades": 4,
+                "max_daily_loss": 0.05,
+                "max_drawdown_pct": 0.0,
+                "max_spread_bps": 0.0,
+                "max_atr_pct": 0.0,
+                "cooldown_candles": 2,
+                "fee_bps": fee_bps,
+                "slippage_bps": 2.0,
+                "risk_per_trade": 0.01,
+                "leverage": 1.0,
+                "min_order_value_usd": 10.0,
+                "max_margin_utilization": 1.0,
+                "max_account_notional_usd": 0.0,
+                "paper_capital_usd": 1000.0
+            },
+            "portfolio_limits": {
+                "max_notional_usd": 0.0,
+                "max_margin_utilization": 0.0,
+                "max_open_positions": 0,
+                "max_daily_loss_pct": 0.0
+            },
+            "strategy": {
+                "entry_timeframe": "15m",
+                "trend_timeframe": "1h",
+                "fast_period": 20,
+                "slow_period": 50,
+                "signal_period": 9,
+                "atr_period": 14,
+                "stop_atr_multiple": 1.5,
+                "take_profit_r": null
+            }
+        })
+    }
+
+    #[test]
+    fn runtime_fee_edit_below_venue_taker_is_rejected() -> Result<(), String> {
+        let bootstrap: Settings =
+            serde_json::from_value(settings_json(4.5)).map_err(|error| error.to_string())?;
+        let venue_fees = Fees {
+            maker: Decimal::new(15, 5),
+            taker: Decimal::new(45, 5),
+        };
+        let accepted = ControllerRouter::new("bot", settings_json(4.5), None, None);
+        assert!(active_settings(&accepted, &bootstrap, 2.0, venue_fees).is_ok());
+        let lowered = ControllerRouter::new("bot", settings_json(1.0), None, None);
+        let error = active_settings(&lowered, &bootstrap, 2.0, venue_fees)
+            .err()
+            .ok_or("a fee_bps below the venue taker fee must be rejected")?;
+        assert!(error.contains("venue taker fee"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn candle_feed_normalizes_inclusive_exchange_boundaries() -> Result<(), String> {

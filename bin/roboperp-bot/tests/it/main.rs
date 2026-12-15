@@ -36,6 +36,34 @@ const PROTECTION_INTERVAL: i64 = 300_000;
 const MIDNIGHT: i64 = 1_800_057_600_000;
 
 #[test]
+fn exchange_policy_rejects_higher_venue_fees_and_adapter_slippage() {
+    use exchange_port::Fees;
+    use roboperp_bot::exchange_policy::validate_execution_costs;
+    let mut config = risk_config();
+    config.fee_bps = 45.0;
+    config.slippage_bps = 2.0;
+    let matching = Fees {
+        maker: Decimal::new(-1, 4),
+        taker: Decimal::new(45, 4),
+    };
+    assert!(validate_execution_costs(&config, 2.0, matching).is_ok());
+
+    let higher_taker = Fees {
+        taker: Decimal::new(46, 4),
+        ..matching
+    };
+    let error = validate_execution_costs(&config, 2.0, higher_taker).unwrap_err();
+    assert!(error.contains("taker fee"), "{error}");
+
+    let error = validate_execution_costs(&config, 2.01, matching).unwrap_err();
+    assert!(error.contains("slippage_bps"), "{error}");
+
+    for invalid in [f64::NAN, f64::INFINITY, -0.1] {
+        assert!(validate_execution_costs(&config, invalid, matching).is_err());
+    }
+}
+
+#[test]
 fn cli_publishes_and_enforces_the_versioned_risk_contract() {
     let executable = env!("CARGO_BIN_EXE_roboperp-bot");
     let output = Command::new(executable)
@@ -190,6 +218,7 @@ fn risk_config() -> RiskConfig {
         cooldown_candles: 2,
         fee_bps: 0.0,
         slippage_bps: 0.0,
+        stop_gap_bps: 0.0,
         thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.01,
@@ -1137,6 +1166,47 @@ fn open_position_review_latches_daily_loss_without_blocking_a_risk_close() {
 }
 
 #[test]
+fn open_position_without_size_precision_reconciles_instead_of_guessing_five() {
+    let mut runtime = runtime();
+    let capital = Decimal::from(1000);
+    let review_at = MIDNIGHT + ENTRY_INTERVAL;
+    runtime
+        .open_day(MIDNIGHT, capital, Decimal::ZERO, capital)
+        .unwrap();
+    runtime
+        .mark_funding_complete_through(Timestamp(review_at as u64))
+        .unwrap();
+    let (signal, quote) = entry_observations(MIDNIGHT);
+    assert!(runtime
+        .review_entry(&signal, &quote, MIDNIGHT, None, capital, false, false)
+        .unwrap()
+        .approved_trade_budget
+        .is_some());
+    let mut legacy = journal_event(&signal.id, MIDNIGHT);
+    legacy.position.as_mut().unwrap().size_decimals = None;
+    runtime.append_event(legacy).unwrap();
+    let observations = OpenRiskObservations {
+        event_id: "legacy-book".into(),
+        trigger: RiskTrigger::Book,
+        now_ms: review_at,
+        quote_as_of_ms: review_at,
+        protection_as_of_ms: review_at,
+        mark_price: Decimal::from(100),
+        executable_close_price: Decimal::from(100),
+        stop_trigger: Decimal::from(90),
+        stop_covered_quantity: Decimal::ONE,
+        next_funding_debit_per_unit: Decimal::ZERO,
+        action_pending: false,
+    };
+    assert_eq!(
+        runtime.review_open_position(&observations).unwrap(),
+        PositionRiskDecision::Reconcile {
+            reason: "size_precision_unverified"
+        }
+    );
+}
+
+#[test]
 fn funding_at_utc_midnight_belongs_to_the_new_day() {
     let mut runtime = runtime();
     let opened_at = MIDNIGHT - ENTRY_INTERVAL;
@@ -1417,6 +1487,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         margin_usd: notional / 10.0,
         limits,
         daily_start_equity_usd: None,
+        daily_net_transfers_usd: 0.0,
         now_ms: mock_now,
         max_snapshot_age_ms: 3_000,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -1797,6 +1868,7 @@ fn paper_runtime_config() -> PaperRuntimeConfig {
         risk: RiskConfig {
             fee_bps: 0.0,
             slippage_bps: 0.0,
+            stop_gap_bps: 0.0,
             thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
             max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
             risk_per_trade: 0.01,
@@ -2355,8 +2427,9 @@ mod qualification_mocks {
 
     use exchange_port::ExchangeError;
     use roboperp_bot::qualification::{
-        cleanup_run, qualify, Clock, QualificationCheckpoint, QualificationOutcomeKind,
-        QualificationPersistence, QualificationScope, QualificationVenue, RunTracker,
+        cleanup_run, qualify, run_exchange_entry, Clock, ExchangeEntry, QualificationCheckpoint,
+        QualificationOutcomeKind, QualificationPersistence, QualificationReport,
+        QualificationScope, QualificationVenue, RunTracker,
     };
     use roboperp_bot::risk_runtime::PersistedRiskState;
 
@@ -2407,6 +2480,8 @@ mod qualification_mocks {
         pub quote_time: Timestamp,
         pub equity: Decimal,
         pub available: Decimal,
+        pub net_transfers: Decimal,
+        pub fail_net_transfers: bool,
         pub fills: BTreeMap<String, domain::model::ClientOrderFill>,
         pub next_order_id: u64,
         pub mutations: Vec<String>,
@@ -2438,6 +2513,8 @@ mod qualification_mocks {
                     quote_time: Timestamp(NOW as u64),
                     equity: Decimal::from(1000),
                     available: Decimal::from(1000),
+                    net_transfers: Decimal::ZERO,
+                    fail_net_transfers: false,
                     fills: BTreeMap::new(),
                     next_order_id: 1,
                     mutations: Vec::new(),
@@ -2540,6 +2617,25 @@ mod qualification_mocks {
                 as_of: state.quote_time,
                 source: domain::trace::AccountSource::Venue,
             })
+        }
+
+        async fn net_transfers_between(
+            &self,
+            start_ms: i64,
+            end_ms: i64,
+        ) -> Result<Decimal, ExchangeError> {
+            if start_ms < 0 || end_ms < start_ms {
+                return Err(ExchangeError::InvalidOrder {
+                    message: "invalid transfer window".into(),
+                });
+            }
+            let state = self.state.lock().unwrap();
+            if state.fail_net_transfers {
+                return Err(ExchangeError::Transport {
+                    message: "venue ledger unavailable".into(),
+                });
+            }
+            Ok(state.net_transfers)
         }
 
         async fn entry_limit_price(
@@ -2792,6 +2888,7 @@ mod qualification_mocks {
     pub struct MockPersistence {
         pub log: Arc<SharedLog>,
         pub checkpoint: Mutex<Option<QualificationCheckpoint>>,
+        pub daily_start_equity: Mutex<Option<f64>>,
     }
 
     #[async_trait]
@@ -2806,7 +2903,11 @@ mod qualification_mocks {
                 .account_snapshot()
                 .await
                 .map_err(|error| error.to_string())?;
-            let start_equity = snapshot.account_value.as_f64();
+            let start_equity = self
+                .daily_start_equity
+                .lock()
+                .unwrap()
+                .unwrap_or_else(|| snapshot.account_value.as_f64());
             Ok(risk_engine::evaluate_account_risk_at(
                 &risk_engine::PortfolioSnapshot {
                     account_value_usd: start_equity,
@@ -2822,6 +2923,7 @@ mod qualification_mocks {
                 request.margin_usd,
                 &request.limits,
                 Some(start_equity),
+                request.daily_net_transfers_usd,
                 request.now_ms,
                 request.max_snapshot_age_ms,
                 request.max_clock_skew_ms,
@@ -2907,6 +3009,7 @@ mod qualification_mocks {
             let persistence = MockPersistence {
                 log,
                 checkpoint: Mutex::new(None),
+                daily_start_equity: Mutex::new(None),
             };
             let clock = TestClock::new(NOW);
             let mut tracker = RunTracker::default();
@@ -2946,6 +3049,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let clock = TestClock::new(NOW);
         let mut tracker = RunTracker::default();
@@ -3007,6 +3111,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let clock = TestClock::new(NOW);
         let mut tracker = RunTracker::default();
@@ -3042,6 +3147,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let clock = TestClock::new(NOW);
         let mut tracker = RunTracker {
@@ -3291,6 +3397,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let scope = scope("operator");
         let midnight = NOW.div_euclid(86_400_000) * 86_400_000;
@@ -3498,6 +3605,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let scope = scope("operator");
         let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
@@ -3549,6 +3657,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log: log.clone(),
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let clock = TestClock::new(NOW);
         let mut tracker = RunTracker::default();
@@ -3594,6 +3703,7 @@ mod qualification_mocks {
         let persistence = MockPersistence {
             log,
             checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
         };
         let scope = scope("operator");
         let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
@@ -3709,6 +3819,226 @@ mod qualification_mocks {
             (last.event_type, last.reason),
             (EventType::Close, ExitReason::Risk)
         );
+    }
+
+    async fn guarded_entry(
+        venue: &MockVenue,
+        persistence: &MockPersistence,
+        clock: &TestClock,
+        scope: &QualificationScope<'_>,
+        signal: &RiskSignal,
+        config: &RiskConfig,
+        limits: risk_engine::AccountRiskLimits,
+    ) -> Result<QualificationReport, String> {
+        let mut tracker = RunTracker::default();
+        let entry = ExchangeEntry {
+            signal,
+            config,
+            capital: Decimal::from(1000),
+            portfolio_limits: limits,
+            entries_paused: false,
+            operator_paused: None,
+        };
+        run_exchange_entry(venue, persistence, clock, scope, &mut tracker, &entry).await
+    }
+
+    #[tokio::test]
+    async fn account_guard_blocks_a_deposit_masked_loss_from_the_venue_ledger() {
+        let log = Arc::new(SharedLog::default());
+        let venue = MockVenue::new(log.clone());
+        {
+            let mut state = venue.state.lock().unwrap();
+            state.equity = Decimal::from(980);
+            state.available = Decimal::from(980);
+            // Deposit +100 on the venue: underlying loss is 120 / 1000 = 12%,
+            // while the uncorrected equity drop is only 2%.
+            state.net_transfers = Decimal::from(100);
+        }
+        let persistence = MockPersistence {
+            log,
+            checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(Some(1000.0)),
+        };
+        let scope = scope("owner");
+        let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+        let config = risk_config();
+        let result = guarded_entry(
+            &venue,
+            &persistence,
+            &TestClock::fixed(NOW),
+            &scope,
+            &signal,
+            &config,
+            risk_engine::AccountRiskLimits {
+                max_notional_usd: 0.0,
+                max_margin_utilization: 0.0,
+                max_open_positions: 0,
+                max_daily_loss_pct: 0.05,
+            },
+        )
+        .await;
+        let error = result.expect_err("deposit-masked loss must block entries");
+        assert!(error.contains("account_daily_loss_limit"), "{error}");
+        assert_eq!(venue.state.lock().unwrap().position, Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn account_guard_allows_a_withdrawal_without_a_trading_loss() {
+        let log = Arc::new(SharedLog::default());
+        let venue = MockVenue::new(log.clone());
+        {
+            let mut state = venue.state.lock().unwrap();
+            state.equity = Decimal::from(900);
+            state.available = Decimal::from(900);
+            // Withdrawal -100: adjusted equity returns to the 1000 baseline.
+            state.net_transfers = Decimal::from(-100);
+        }
+        let persistence = MockPersistence {
+            log,
+            checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(Some(1000.0)),
+        };
+        let scope = scope("owner");
+        let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+        let config = risk_config();
+        let report = guarded_entry(
+            &venue,
+            &persistence,
+            &TestClock::fixed(NOW),
+            &scope,
+            &signal,
+            &config,
+            risk_engine::AccountRiskLimits {
+                max_notional_usd: 0.0,
+                max_margin_utilization: 0.0,
+                max_open_positions: 0,
+                max_daily_loss_pct: 0.05,
+            },
+        )
+        .await
+        .expect("withdrawal without loss must allow entries");
+        assert!(report.entry_quantity > Decimal::ZERO);
+        assert!(venue.state.lock().unwrap().position > Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn account_guard_fails_closed_when_the_venue_ledger_is_unavailable() {
+        let log = Arc::new(SharedLog::default());
+        let venue = MockVenue::new(log.clone());
+        {
+            let mut state = venue.state.lock().unwrap();
+            state.equity = Decimal::from(980);
+            state.available = Decimal::from(980);
+            state.fail_net_transfers = true;
+        }
+        let persistence = MockPersistence {
+            log,
+            checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(Some(1000.0)),
+        };
+        let scope = scope("owner");
+        let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+        let config = risk_config();
+        let error = guarded_entry(
+            &venue,
+            &persistence,
+            &TestClock::fixed(NOW),
+            &scope,
+            &signal,
+            &config,
+            risk_engine::AccountRiskLimits {
+                max_notional_usd: 0.0,
+                max_margin_utilization: 0.0,
+                max_open_positions: 0,
+                max_daily_loss_pct: 0.05,
+            },
+        )
+        .await
+        .expect_err("ledger lookup failure must block the entry");
+        assert!(
+            error.contains("account transfer ledger lookup failed"),
+            "{error}"
+        );
+        let state = venue.state.lock().unwrap();
+        assert_eq!(state.position, Decimal::ZERO);
+        assert!(!state
+            .mutations
+            .iter()
+            .any(|mutation| mutation.starts_with("ioc:")));
+    }
+
+    #[tokio::test]
+    async fn internal_allocation_change_without_venue_movement_keeps_the_guard_decision() {
+        let log = Arc::new(SharedLog::default());
+        let venue = MockVenue::new(log.clone());
+        {
+            let mut state = venue.state.lock().unwrap();
+            state.equity = Decimal::from(980);
+            state.available = Decimal::from(980);
+            state.net_transfers = Decimal::ZERO;
+        }
+        let config = risk_config();
+        let owner_scope = scope("owner");
+        let day_start = NOW.div_euclid(86_400_000) * 86_400_000;
+        // The bot's active allocation is 1200 while the day opened with a
+        // 1000 allocation ceiling: runtime net transfers are +200. No money
+        // moved on the venue, so the account guard must stay at zero transfer.
+        let mut runtime = RiskRuntime::new_with_account(
+            "paperbot",
+            owner_scope.account,
+            "testnet",
+            "BTC",
+            Mode::Exchange,
+            config.clone(),
+            30_000,
+            Decimal::from(1200),
+            PerpetualRisk::CONTRACT.id,
+        )
+        .unwrap();
+        runtime
+            .open_day(
+                day_start,
+                Decimal::from(1000),
+                Decimal::ZERO,
+                Decimal::from(1000),
+            )
+            .unwrap();
+        runtime
+            .mark_funding_complete_through(Timestamp(NOW as u64))
+            .unwrap();
+        assert_eq!(
+            runtime.active_allocation(NOW) - runtime.day().unwrap().allocation_ceiling(),
+            Decimal::from(200)
+        );
+        let checkpoint = QualificationCheckpoint {
+            revision: 1,
+            safety: safety::RuntimeState::default(),
+            risk: runtime.persisted_state().clone(),
+        };
+        let persistence = MockPersistence {
+            log,
+            checkpoint: Mutex::new(Some(checkpoint)),
+            daily_start_equity: Mutex::new(Some(1000.0)),
+        };
+        let signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+        let report = guarded_entry(
+            &venue,
+            &persistence,
+            &TestClock::fixed(NOW),
+            &owner_scope,
+            &signal,
+            &config,
+            risk_engine::AccountRiskLimits {
+                max_notional_usd: 0.0,
+                max_margin_utilization: 0.0,
+                max_open_positions: 0,
+                max_daily_loss_pct: 0.05,
+            },
+        )
+        .await
+        .expect("internal allocation change must not be treated as a venue transfer");
+        assert!(report.entry_quantity > Decimal::ZERO);
+        assert!(venue.state.lock().unwrap().position > Decimal::ZERO);
     }
 }
 
@@ -3860,7 +4190,7 @@ fn paper_cli_start() -> serde_json::Value {
         "risk": {
             "market": "BTC", "max_daily_trades": 4, "max_daily_loss": 0.02,
             "max_drawdown_pct": 0.0, "max_spread_bps": 0.0, "max_atr_pct": 0.0,
-            "cooldown_candles": 2, "fee_bps": 0.0, "slippage_bps": 0.0,
+            "cooldown_candles": 2, "fee_bps": 0.0, "slippage_bps": 0.0, "stop_gap_bps": 0.0,
             "risk_per_trade": 0.01, "leverage": 3.0, "min_order_value_usd": 10.0,
             "max_margin_utilization": 1.0, "max_account_notional_usd": 0.0,
             "paper_capital_usd": 1000.0

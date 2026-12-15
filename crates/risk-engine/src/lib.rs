@@ -39,8 +39,8 @@ pub use perpetual::{
     PositionRiskDecision, RiskDay, RiskSchedule, RiskTrigger, RiskWakeup,
 };
 pub use portfolio::{
-    evaluate_account_risk, evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision,
-    PortfolioSnapshot, ReservationTotals,
+    evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision, PortfolioSnapshot,
+    ReservationTotals,
 };
 
 /// Default adverse margin (in basis points) applied beyond the deepest
@@ -48,8 +48,21 @@ pub use portfolio::{
 /// full position size.
 pub const DEFAULT_THIN_BOOK_BPS: f64 = 100.0;
 
+/// Default adverse slippage (in basis points) assumed when a protective stop
+/// is executed. It is separate from the entry slippage band so a gap through
+/// the stop cannot be underestimated with entry-only slippage.
+pub const DEFAULT_STOP_GAP_BPS: f64 = 50.0;
+
+/// Upper bound for the observed-data age limit. Bounds freshness rejection to
+/// a bounded window so a huge value cannot silently disable the checks.
+pub const MAX_DATA_AGE_MS: i64 = 3_600_000;
+
 fn default_thin_book_bps() -> f64 {
     DEFAULT_THIN_BOOK_BPS
+}
+
+fn default_stop_gap_bps() -> f64 {
+    DEFAULT_STOP_GAP_BPS
 }
 
 fn default_max_clock_skew_ms() -> i64 {
@@ -229,6 +242,10 @@ pub struct RiskConfig {
     pub cooldown_candles: u32,
     pub fee_bps: f64,
     pub slippage_bps: f64,
+    /// Adverse slippage in basis points assumed for protective stop execution
+    /// in sizing and local stop-risk reviews. Separate from entry slippage.
+    #[serde(default = "default_stop_gap_bps")]
+    pub stop_gap_bps: f64,
     /// Adverse margin in basis points applied beyond the deepest displayed
     /// closing level when visible book liquidity does not cover the position.
     #[serde(default = "default_thin_book_bps")]
@@ -273,6 +290,69 @@ fn utc_day(ms: i64) -> NaiveDate {
     }
 }
 
+fn positive_fraction(value: f64) -> bool {
+    value > 0.0 && value <= 1.0
+}
+
+fn bps(basis_points: f64) -> Result<Decimal, RiskError> {
+    Decimal::try_from(basis_points)
+        .map_err(|_| RiskError("invalid risk amount".to_string()))?
+        .checked_div(Decimal::from(10_000))
+        .ok_or_else(|| RiskError("risk arithmetic out of range".to_string()))
+}
+
+/// Validate the policy parameters shared by the legacy evaluator and the
+/// perpetual risk contract.
+pub(crate) fn validate_risk_config(config: &RiskConfig) -> Result<(), RiskError> {
+    if config.market.is_empty()
+        || !positive_fraction(config.risk_per_trade)
+        || !positive_fraction(config.max_daily_loss)
+        || config.risk_per_trade > config.max_daily_loss
+        || !positive_fraction(config.max_margin_utilization)
+        || !config.max_drawdown_pct.is_finite()
+        || !(0.0..=1.0).contains(&config.max_drawdown_pct)
+        || !config.max_atr_pct.is_finite()
+        || config.max_atr_pct < 0.0
+        || !config.max_spread_bps.is_finite()
+        || config.max_spread_bps < 0.0
+        || !config.fee_bps.is_finite()
+        || !(0.0..10_000.0).contains(&config.fee_bps)
+        || !config.slippage_bps.is_finite()
+        || !(0.0..10_000.0).contains(&config.slippage_bps)
+        || !config.stop_gap_bps.is_finite()
+        || !(0.0..10_000.0).contains(&config.stop_gap_bps)
+        || !config.thin_book_bps.is_finite()
+        || config.thin_book_bps <= 0.0
+        || config.thin_book_bps >= 10_000.0
+        || !crate::valid_clock_skew_ms(config.max_clock_skew_ms)
+        || !config.max_account_notional_usd.is_finite()
+        || config.max_account_notional_usd < 0.0
+        || !config.leverage.is_finite()
+        || config.leverage.fract() != 0.0
+        || !(1.0..=50.0).contains(&config.leverage)
+        || !config.min_order_value_usd.is_finite()
+        || config.min_order_value_usd <= 0.0
+        || !config.paper_capital_usd.is_finite()
+        || config.paper_capital_usd <= 0.0
+    {
+        return Err(RiskError(
+            "invalid perpetual risk configuration".to_string(),
+        ));
+    }
+    let thin_book = bps(config.thin_book_bps)?;
+    let stop_gap = bps(config.stop_gap_bps)?;
+    if thin_book <= Decimal::ZERO
+        || thin_book >= Decimal::ONE
+        || stop_gap < Decimal::ZERO
+        || stop_gap >= Decimal::ONE
+    {
+        return Err(RiskError(
+            "invalid perpetual risk configuration".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Pre-trade evaluation: decide and size an entry, or block it with a reason.
 pub fn evaluate(
     signal: &RiskSignal,
@@ -280,6 +360,7 @@ pub fn evaluate(
     state: &RiskState,
     config: &RiskConfig,
 ) -> Result<RiskDecision, RiskError> {
+    validate_risk_config(config)?;
     evaluate_entry(signal, quote, state, config, None)
 }
 
@@ -321,7 +402,6 @@ fn evaluate_entry(
 
     let sz_decimals = match quote.sz_decimals {
         Some(decimals) => decimals,
-        None if signal.market == "BTC" => 5,
         None => {
             return Err(RiskError(format!(
                 "Missing or invalid size precision for {}",
@@ -438,6 +518,7 @@ fn evaluate_entry(
     // Sizing.
     let fee_rate = config.fee_bps / 10_000.0;
     let slippage_rate = config.slippage_bps / 10_000.0;
+    let stop_gap_rate = config.stop_gap_bps / 10_000.0;
     let long = signal.direction == Direction::Long;
     let observed_entry = if long { quote.ask } else { quote.bid };
     let price = observed_entry
@@ -474,6 +555,7 @@ fn evaluate_entry(
         || !fee_rate.is_finite()
         || fee_rate < 0.0
         || !(0.0..1.0).contains(&slippage_rate)
+        || !(0.0..1.0).contains(&stop_gap_rate)
         || !price.is_finite()
         || price <= 0.0
         || !state.balance.is_finite()
@@ -494,9 +576,9 @@ fn evaluate_entry(
 
     let stop_exit_price = stop
         * if long {
-            1.0 - slippage_rate
+            1.0 - stop_gap_rate
         } else {
-            1.0 + slippage_rate
+            1.0 + stop_gap_rate
         };
     let risk_per_unit = (price - stop_exit_price).abs()
         + fee_rate * (price + stop_exit_price)
@@ -584,6 +666,7 @@ mod tests {
             cooldown_candles: 2,
             fee_bps: 4.5,
             slippage_bps: 2.0,
+            stop_gap_bps: 2.0,
             thin_book_bps: DEFAULT_THIN_BOOK_BPS,
             max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
             risk_per_trade: 0.0025,
@@ -739,6 +822,7 @@ mod tests {
         let mut config = config();
         config.risk_per_trade = 0.01;
         config.slippage_bps = 0.0;
+        config.stop_gap_bps = 0.0;
         let mut signal = signal();
         signal.stop_loss = StopLoss::Price(98.0);
         signal.take_profit = None;
@@ -772,6 +856,7 @@ mod tests {
         config.risk_per_trade = 0.01;
         config.fee_bps = 0.0;
         config.slippage_bps = 0.0;
+        config.stop_gap_bps = 0.0;
         let mut signal = signal();
         signal.stop_loss = StopLoss::Distance(0.5);
 

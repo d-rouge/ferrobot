@@ -36,10 +36,14 @@ impl RiskDay {
         if allocation_ceiling <= Decimal::ZERO {
             return Err(invalid("invalid allocation ceiling"));
         }
+        let opening_equity = add(settled_balance, unrealized_price_pnl)?;
         Ok(Self {
             calendar_day_utc: day_utc(at_ms)?,
-            opening_equity: add(settled_balance, unrealized_price_pnl)?,
-            operating_capital: settled_balance.min(allocation_ceiling).max(Decimal::ZERO),
+            opening_equity,
+            operating_capital: settled_balance
+                .min(opening_equity)
+                .min(allocation_ceiling)
+                .max(Decimal::ZERO),
             allocation_ceiling,
             surplus_at_open: sub(settled_balance, allocation_ceiling)?.max(Decimal::ZERO),
             daily_loss_latched: false,
@@ -290,40 +294,8 @@ impl PerpetualRisk {
     pub const CONTRACT: RiskContract = PERPETUAL_BOT_RISK;
 
     pub fn new(config: RiskConfig, max_data_age_ms: i64) -> Result<Self, RiskError> {
-        if config.market.is_empty()
-            || max_data_age_ms <= 0
-            || !positive_fraction(config.risk_per_trade)
-            || !positive_fraction(config.max_daily_loss)
-            || config.risk_per_trade > config.max_daily_loss
-            || !positive_fraction(config.max_margin_utilization)
-            || !config.max_drawdown_pct.is_finite()
-            || !(0.0..=1.0).contains(&config.max_drawdown_pct)
-            || !config.max_atr_pct.is_finite()
-            || config.max_atr_pct < 0.0
-            || !config.max_spread_bps.is_finite()
-            || config.max_spread_bps < 0.0
-            || !config.fee_bps.is_finite()
-            || !(0.0..10_000.0).contains(&config.fee_bps)
-            || !config.slippage_bps.is_finite()
-            || !(0.0..10_000.0).contains(&config.slippage_bps)
-            || !config.thin_book_bps.is_finite()
-            || config.thin_book_bps <= 0.0
-            || config.thin_book_bps >= 10_000.0
-            || !crate::valid_clock_skew_ms(config.max_clock_skew_ms)
-            || !config.max_account_notional_usd.is_finite()
-            || config.max_account_notional_usd < 0.0
-            || !config.leverage.is_finite()
-            || config.leverage.fract() != 0.0
-            || !(1.0..=50.0).contains(&config.leverage)
-            || !config.min_order_value_usd.is_finite()
-            || config.min_order_value_usd <= 0.0
-            || !config.paper_capital_usd.is_finite()
-            || config.paper_capital_usd <= 0.0
-        {
-            return Err(invalid("invalid perpetual risk configuration"));
-        }
-        let thin_book = bps(config.thin_book_bps)?;
-        if thin_book <= Decimal::ZERO || thin_book >= Decimal::ONE {
+        crate::validate_risk_config(&config)?;
+        if max_data_age_ms <= 0 || max_data_age_ms > crate::MAX_DATA_AGE_MS {
             return Err(invalid("invalid perpetual risk configuration"));
         }
         Ok(Self {
@@ -463,8 +435,8 @@ impl PerpetualRisk {
         let close = || Decision::Close {
             request: request(quantity),
         };
-        let fee_rate = bps(self.config.fee_bps)?;
-        let slippage = bps(self.config.slippage_bps)?;
+        let fee_rate = crate::bps(self.config.fee_bps)?;
+        let stop_gap = crate::bps(self.config.stop_gap_bps)?;
         let long = position.direction == Direction::Long;
         let at = |price| -> Result<Decimal, RiskError> {
             let gross = if long {
@@ -481,10 +453,10 @@ impl PerpetualRisk {
             return Ok(close());
         }
         let stop_execution = if long {
-            mul(review.stop_trigger, sub(Decimal::ONE, slippage)?)?
+            mul(review.stop_trigger, sub(Decimal::ONE, stop_gap)?)?
                 .min(review.executable_close_price)
         } else {
-            mul(review.stop_trigger, add(Decimal::ONE, slippage)?)?
+            mul(review.stop_trigger, add(Decimal::ONE, stop_gap)?)?
                 .max(review.executable_close_price)
         };
         let stop_per_unit = sub(at(stop_execution)?, review.next_funding_debit_per_unit)?;
@@ -537,10 +509,6 @@ fn blocked(reason: &'static str) -> EntryAssessment {
     }
 }
 
-fn positive_fraction(value: f64) -> bool {
-    value > 0.0 && value <= 1.0
-}
-
 fn day_utc(at_ms: i64) -> Result<String, RiskError> {
     DateTime::<Utc>::from_timestamp_millis(at_ms)
         .filter(|_| at_ms >= 0)
@@ -550,10 +518,6 @@ fn day_utc(at_ms: i64) -> Result<String, RiskError> {
 
 fn decimal(value: f64) -> Result<Decimal, RiskError> {
     Decimal::try_from(value).map_err(|_| invalid("invalid risk amount"))
-}
-
-fn bps(basis_points: f64) -> Result<Decimal, RiskError> {
-    div(decimal(basis_points)?, Decimal::from(10_000))
 }
 
 fn add(left: Decimal, right: Decimal) -> Result<Decimal, RiskError> {

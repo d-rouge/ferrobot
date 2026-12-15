@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use domain::model::{
-    Candle, ClientOrderId, Direction, Fill, MarketQuote, OpenOrderSnapshot, Protection, Symbol,
-    Timeframe, Timestamp,
+    Candle, ClientOrderId, Direction, Fill, MarketQuote, OpenOrderSnapshot, OrderSide, Protection,
+    Symbol, Timeframe, Timestamp,
 };
 use domain::Decimal;
 
@@ -74,6 +74,41 @@ pub enum Carry {
     Overnight {
         rate: Decimal,
     },
+}
+
+/// Expected protection coverage for an open position. `quantity` is the full
+/// absolute position size, and the trigger prices are the approved levels the
+/// venue orders must rest at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionProtection {
+    pub direction: Direction,
+    pub quantity: Decimal,
+    pub stop_trigger: Decimal,
+    pub target_trigger: Option<Decimal>,
+}
+
+/// Whether a resting trigger order actually covers the requested position
+/// protection leg: it must be a reduce-only trigger on the closing side, at
+/// the exact expected trigger price, with at least the full position size.
+pub fn covers(
+    order: &OpenOrderSnapshot,
+    position: &PositionProtection,
+    trigger_price: Decimal,
+) -> bool {
+    if !order.is_trigger
+        || !order.reduce_only
+        || position.quantity <= Decimal::ZERO
+        || trigger_price <= Decimal::ZERO
+        || order.size <= Decimal::ZERO
+        || order.trigger_price != Some(trigger_price)
+    {
+        return false;
+    }
+    let expected_side = match position.direction {
+        Direction::Long => OrderSide::Sell,
+        Direction::Short => OrderSide::Buy,
+    };
+    order.side == expected_side && order.size >= position.quantity
 }
 
 /// A session is bound to one pair. Selection must not retarget existing streams.
@@ -168,17 +203,26 @@ pub trait Provider: MarketDataStream {
     }
 
     /// In placement order: stop loss, take profit. A missing leg stays visible.
+    /// An order matches only when it actually covers the position (side,
+    /// reduce-only, trigger price and full quantity), not merely by cloid.
     async fn protections(
         &self,
+        position: &PositionProtection,
         protection: &Protection,
     ) -> Result<[Option<OpenOrderSnapshot>; 2], ExchangeError> {
         let orders = self.execution().open_orders(&self.details().symbol).await?;
-        Ok(protection.client_order_ids.each_ref().map(|id| {
+        let [stop_id, target_id] = &protection.client_order_ids;
+        let find = |id: &ClientOrderId, trigger: Decimal| {
             orders
                 .iter()
-                .find(|order| order.is_trigger && &order.client_order_id == id)
+                .find(|order| &order.client_order_id == id && covers(order, position, trigger))
                 .cloned()
-        }))
+        };
+        let stop = find(stop_id, position.stop_trigger);
+        let target = position
+            .target_trigger
+            .and_then(|trigger| find(target_id, trigger));
+        Ok([stop, target])
     }
 }
 
@@ -206,4 +250,70 @@ pub fn slippage_bps(
         .and_then(|delta| delta.checked_div(reference))
         .and_then(|ratio| ratio.checked_mul(Decimal::from(sign)))
         .ok_or_else(|| input("slippage overflow"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use domain::model::OpenOrderSnapshot;
+
+    fn order() -> OpenOrderSnapshot {
+        OpenOrderSnapshot {
+            client_order_id: ClientOrderId::new("0xstop"),
+            order_id: 1,
+            coin: "BTC".into(),
+            side: OrderSide::Sell,
+            size: Decimal::from(2),
+            reduce_only: true,
+            is_trigger: true,
+            trigger_price: Some(Decimal::from(90)),
+            is_position_tpsl: true,
+        }
+    }
+
+    fn position() -> PositionProtection {
+        PositionProtection {
+            direction: Direction::Long,
+            quantity: Decimal::from(2),
+            stop_trigger: Decimal::from(90),
+            target_trigger: Some(Decimal::from(110)),
+        }
+    }
+
+    #[test]
+    fn covers_requires_side_quantity_trigger_and_reduce_only() {
+        let position = position();
+        let order = order();
+        assert!(covers(&order, &position, Decimal::from(90)));
+
+        let mut small = order.clone();
+        small.size = Decimal::new(19, 1);
+        assert!(!covers(&small, &position, Decimal::from(90)));
+
+        let mut wrong_side = order.clone();
+        wrong_side.side = OrderSide::Buy;
+        assert!(!covers(&wrong_side, &position, Decimal::from(90)));
+
+        let mut not_reduce_only = order.clone();
+        not_reduce_only.reduce_only = false;
+        assert!(!covers(&not_reduce_only, &position, Decimal::from(90)));
+
+        let mut not_trigger = order.clone();
+        not_trigger.is_trigger = false;
+        assert!(!covers(&not_trigger, &position, Decimal::from(90)));
+
+        assert!(!covers(&order, &position, Decimal::from(91)));
+
+        let short = PositionProtection {
+            direction: Direction::Short,
+            quantity: Decimal::from(2),
+            stop_trigger: Decimal::from(110),
+            target_trigger: Some(Decimal::from(90)),
+        };
+        let mut buy = order.clone();
+        buy.side = OrderSide::Buy;
+        buy.trigger_price = Some(Decimal::from(110));
+        assert!(covers(&buy, &short, Decimal::from(110)));
+    }
 }

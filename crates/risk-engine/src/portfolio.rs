@@ -21,7 +21,9 @@ pub struct PortfolioSnapshot {
     pub as_of: i64,
 }
 
-/// The account-wide limits (a `0` disables the individual guard).
+/// The account-wide limits. A `0` value disables the corresponding guard:
+/// `max_margin_utilization` is a fraction in `0..=1`, where `0` disables the
+/// check and `1` caps utilization at 100%.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountRiskLimits {
@@ -46,33 +48,6 @@ pub enum PortfolioDecision {
     Blocked { reason: &'static str },
 }
 
-/// Pure portfolio arithmetic, mirroring `evaluateAccountRisk` exactly.
-///
-/// Compatibility entry point for callers that already hold a fresh snapshot:
-/// it evaluates the snapshot at its own timestamp. Live callers must use
-/// [`evaluate_account_risk_at`] so staleness is measured against the current
-/// clock.
-pub fn evaluate_account_risk(
-    snapshot: &PortfolioSnapshot,
-    reservations: &ReservationTotals,
-    notional_usd: f64,
-    margin_usd: f64,
-    limits: &AccountRiskLimits,
-    daily_start_equity_usd: Option<f64>,
-) -> PortfolioDecision {
-    evaluate_account_risk_at(
-        snapshot,
-        reservations,
-        notional_usd,
-        margin_usd,
-        limits,
-        daily_start_equity_usd,
-        snapshot.as_of,
-        0,
-        crate::DEFAULT_MAX_CLOCK_SKEW_MS,
-    )
-}
-
 /// Pure portfolio arithmetic with source, freshness, limit and counter checks.
 ///
 /// A paper/journal snapshot is never accepted as exchange evidence. The
@@ -87,6 +62,7 @@ pub fn evaluate_account_risk_at(
     margin_usd: f64,
     limits: &AccountRiskLimits,
     daily_start_equity_usd: Option<f64>,
+    daily_net_transfers_usd: f64,
     now_ms: i64,
     max_snapshot_age_ms: i64,
     max_clock_skew_ms: i64,
@@ -106,6 +82,7 @@ pub fn evaluate_account_risk_at(
         && limits.max_margin_utilization <= 1.0
         && limits.max_daily_loss_pct <= 1.0;
     if !limits_valid
+        || !daily_net_transfers_usd.is_finite()
         || now_ms < 0
         || max_snapshot_age_ms < 0
         || !crate::valid_clock_skew_ms(max_clock_skew_ms)
@@ -169,7 +146,7 @@ pub fn evaluate_account_risk_at(
             reason: "account_state_invalid",
         };
     }
-    if limits.max_margin_utilization < 1.0 && margin_utilization > limits.max_margin_utilization {
+    if limits.max_margin_utilization > 0.0 && margin_utilization > limits.max_margin_utilization {
         return PortfolioDecision::Blocked {
             reason: "account_margin_utilization_limit",
         };
@@ -191,7 +168,8 @@ pub fn evaluate_account_risk_at(
     if limits.max_daily_loss_pct > 0.0 {
         match daily_start_equity_usd {
             Some(start) if start.is_finite() && start > 0.0 => {
-                let loss_pct = (start - snapshot.account_value_usd) / start;
+                let adjusted_value = snapshot.account_value_usd - daily_net_transfers_usd;
+                let loss_pct = (start - adjusted_value) / start;
                 if loss_pct >= limits.max_daily_loss_pct {
                     return PortfolioDecision::Blocked {
                         reason: "account_daily_loss_limit",
@@ -212,6 +190,30 @@ pub fn evaluate_account_risk_at(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Test helper for callers that already hold a fresh snapshot and have no
+    /// intraday transfers. Production callers use `evaluate_account_risk_at`.
+    fn evaluate_account_risk(
+        snapshot: &PortfolioSnapshot,
+        reservations: &ReservationTotals,
+        notional_usd: f64,
+        margin_usd: f64,
+        limits: &AccountRiskLimits,
+        daily_start_equity_usd: Option<f64>,
+    ) -> PortfolioDecision {
+        evaluate_account_risk_at(
+            snapshot,
+            reservations,
+            notional_usd,
+            margin_usd,
+            limits,
+            daily_start_equity_usd,
+            0.0,
+            snapshot.as_of,
+            0,
+            crate::DEFAULT_MAX_CLOCK_SKEW_MS,
+        )
+    }
 
     fn snapshot() -> PortfolioSnapshot {
         PortfolioSnapshot {
@@ -393,6 +395,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 crate::DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -407,6 +410,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 1_000,
                 crate::DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -425,6 +429,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 crate::DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -440,6 +445,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 50,
@@ -457,6 +463,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 50,
@@ -471,6 +478,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 crate::MAX_CLOCK_SKEW_LIMIT_MS + 1,
@@ -489,6 +497,7 @@ mod tests {
                 10.0,
                 &limits(),
                 Some(10_000.0),
+                0.0,
                 now,
                 3_000,
                 crate::DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -533,6 +542,107 @@ mod tests {
             ),
             PortfolioDecision::Blocked {
                 reason: "account_position_limit"
+            }
+        );
+    }
+    #[test]
+    fn daily_loss_subtracts_net_transfers_since_open() {
+        // A deposit masks an underlying loss unless transfer-adjusted.
+        let mut deposited = snapshot();
+        deposited.account_value_usd = 10_500.0;
+        assert_eq!(
+            evaluate_account_risk_at(
+                &deposited,
+                &reservations(),
+                100.0,
+                10.0,
+                &limits(),
+                Some(10_000.0),
+                1_000.0,
+                deposited.as_of,
+                3_000,
+                crate::DEFAULT_MAX_CLOCK_SKEW_MS,
+            ),
+            PortfolioDecision::Blocked {
+                reason: "account_daily_loss_limit"
+            }
+        );
+        // A withdrawal without a loss must not block entries.
+        let mut withdrawn = snapshot();
+        withdrawn.account_value_usd = 9_000.0;
+        assert_eq!(
+            evaluate_account_risk_at(
+                &withdrawn,
+                &reservations(),
+                100.0,
+                10.0,
+                &limits(),
+                Some(10_000.0),
+                -1_000.0,
+                withdrawn.as_of,
+                3_000,
+                crate::DEFAULT_MAX_CLOCK_SKEW_MS,
+            ),
+            PortfolioDecision::Allowed
+        );
+        assert_eq!(
+            evaluate_account_risk_at(
+                &snapshot(),
+                &reservations(),
+                100.0,
+                10.0,
+                &limits(),
+                Some(10_000.0),
+                f64::NAN,
+                snapshot().as_of,
+                3_000,
+                crate::DEFAULT_MAX_CLOCK_SKEW_MS,
+            ),
+            PortfolioDecision::Blocked {
+                reason: "account_limits_invalid"
+            }
+        );
+    }
+
+    #[test]
+    fn zero_disables_each_account_limit_consistently() {
+        let mut snap = snapshot();
+        snap.account_value_usd = 1_000.0;
+        snap.margin_used_usd = 900.0;
+        snap.notional_usd = 9_000_000.0;
+        snap.open_positions = 50;
+        let zero_limits = AccountRiskLimits {
+            max_notional_usd: 0.0,
+            max_margin_utilization: 0.0,
+            max_open_positions: 0,
+            max_daily_loss_pct: 0.0,
+        };
+        assert_eq!(
+            evaluate_account_risk(
+                &snap,
+                &reservations(),
+                100_000.0,
+                100.0,
+                &zero_limits,
+                Some(10_000.0),
+            ),
+            PortfolioDecision::Allowed
+        );
+        // With daily loss enabled the same huge loss blocks, proving the check
+        // was disabled only by the zero value.
+        let mut loss_limits = zero_limits;
+        loss_limits.max_daily_loss_pct = 0.01;
+        assert_eq!(
+            evaluate_account_risk(
+                &snap,
+                &reservations(),
+                100.0,
+                100.0,
+                &loss_limits,
+                Some(10_000.0)
+            ),
+            PortfolioDecision::Blocked {
+                reason: "account_daily_loss_limit"
             }
         );
     }

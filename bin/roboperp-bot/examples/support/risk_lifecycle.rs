@@ -187,6 +187,7 @@ async fn observe_lifecycle(
         cooldown_candles: 1,
         fee_bps: fees.taker.as_f64() * 10_000.0,
         slippage_bps: 2.0,
+        stop_gap_bps: risk_engine::DEFAULT_STOP_GAP_BPS,
         thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.02,

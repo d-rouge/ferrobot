@@ -453,7 +453,9 @@ impl PaperVenue {
         };
         let order_quantity = domain::quantity::quantize_quantity(
             requested_size.min(depth),
-            position.size_decimals.unwrap_or(self.config.size_decimals),
+            position
+                .size_decimals
+                .ok_or_else(|| invalid("paper position is missing size precision"))?,
         )
         .map_err(|e| invalid(&e.0))?;
         if depth <= 0.0 || order_quantity <= 0.0 {
@@ -818,7 +820,13 @@ impl ExecutionClient for PaperVenue {
                     .map_err(|e| ExchangeError::MalformedInput { message: e.0 })?
                 {
                     let remaining = position.quantity - fill.sz;
-                    let tolerance = quantity_tolerance(position.size_decimals.unwrap_or(5));
+                    let size_decimals =
+                        position
+                            .size_decimals
+                            .ok_or_else(|| ExchangeError::MalformedInput {
+                                message: "paper position is missing size precision".to_string(),
+                            })?;
+                    let tolerance = quantity_tolerance(size_decimals);
                     if remaining <= tolerance {
                         return Ok(Decimal::ZERO);
                     }

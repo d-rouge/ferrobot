@@ -219,7 +219,11 @@ pub fn paper_exit_quantity(
     if partial_exit_ratio >= 1.0 || protection_generation.unwrap_or(0) > 0 {
         return Ok(quantity);
     }
-    let decimals = size_decimals.unwrap_or(5);
+    let Some(decimals) = size_decimals else {
+        return Err(FillError(
+            "Missing size precision for paper partial exit".to_string(),
+        ));
+    };
     let quantized = quantize_quantity(quantity * partial_exit_ratio, decimals)?;
     let tolerance = quantity_tolerance(decimals);
     if quantized <= 0.0 || quantity - quantized <= tolerance {
@@ -479,6 +483,7 @@ mod tests {
     fn partial_exit_ratio_quantizes_the_first_trigger() {
         let full = paper_exit_quantity(0.1, Some(5), None, 1.0).unwrap();
         assert_eq!(full, 0.1);
+        assert!(paper_exit_quantity(0.1, None, None, 0.5).is_err());
 
         let half = paper_exit_quantity(0.1, Some(5), None, 0.5).unwrap();
         assert!((half - 0.05).abs() < 1e-9);

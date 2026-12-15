@@ -59,6 +59,14 @@ impl QualificationVenue for RejectProtection<'_> {
         QualificationVenue::account_snapshot(self.0).await
     }
 
+    async fn net_transfers_between(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Decimal, ExchangeError> {
+        QualificationVenue::net_transfers_between(self.0, start_ms, end_ms).await
+    }
+
     async fn entry_limit_price(
         &self,
         symbol: &Symbol,

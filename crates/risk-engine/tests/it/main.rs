@@ -3,10 +3,10 @@
 use domain::model::{BookLevel, MarketQuote};
 use domain::Decimal;
 use risk_engine::{
-    executable_close_price, Direction, EntryReview, ExitReview, OpenRiskPosition, PerpetualRisk,
-    PositionRiskDecision, RiskConfig, RiskDay, RiskDecision, RiskQuote, RiskSchedule, RiskSignal,
-    RiskState, RiskTrigger, StopLoss, DEFAULT_MAX_CLOCK_SKEW_MS, DEFAULT_THIN_BOOK_BPS,
-    MAX_CLOCK_SKEW_LIMIT_MS,
+    evaluate, executable_close_price, Direction, EntryReview, ExitReview, OpenRiskPosition,
+    PerpetualRisk, PositionRiskDecision, RiskConfig, RiskDay, RiskDecision, RiskQuote,
+    RiskSchedule, RiskSignal, RiskState, RiskTrigger, StopLoss, DEFAULT_MAX_CLOCK_SKEW_MS,
+    DEFAULT_THIN_BOOK_BPS, MAX_CLOCK_SKEW_LIMIT_MS, MAX_DATA_AGE_MS,
 };
 
 const MIDNIGHT: i64 = 1_800_057_600_000;
@@ -23,6 +23,7 @@ fn config() -> RiskConfig {
         cooldown_candles: 2,
         fee_bps: 0.0,
         slippage_bps: 0.0,
+        stop_gap_bps: 0.0,
         thin_book_bps: DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.01,
@@ -313,6 +314,15 @@ fn rejects_policy_limits_that_could_silently_disable_controls() {
         bad.max_clock_skew_ms = bad_skew;
         assert!(PerpetualRisk::new(bad, 3_000).is_err());
     }
+    for bad_gap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 10_000.0] {
+        let mut bad = config();
+        bad.stop_gap_bps = bad_gap;
+        assert!(PerpetualRisk::new(bad, 3_000).is_err());
+    }
+    for bad_age in [0, -1, MAX_DATA_AGE_MS + 1, i64::MAX] {
+        assert!(PerpetualRisk::new(config(), bad_age).is_err());
+    }
+    assert!(PerpetualRisk::new(config(), MAX_DATA_AGE_MS).is_ok());
     let mut at_limit = config();
     at_limit.max_clock_skew_ms = MAX_CLOCK_SKEW_LIMIT_MS;
     assert!(PerpetualRisk::new(at_limit, 3_000).is_ok());
@@ -498,5 +508,194 @@ fn thin_book_larger_than_band_or_displayed_depth_reduces_or_closes_instead_of_re
     assert!(
         matches!(close_decision, PositionRiskDecision::Close { .. }),
         "expected Close on thin book breaching budget, got {close_decision:?}"
+    );
+}
+
+#[test]
+fn opening_day_with_unrealized_loss_reduces_operating_capital_and_daily_limit() {
+    let mut day = RiskDay::open(
+        MIDNIGHT,
+        Decimal::from(1000),
+        Decimal::from(-100),
+        Decimal::from(1000),
+    )
+    .unwrap();
+    assert_eq!(day.opening_equity(), Decimal::from(900));
+    assert_eq!(day.operating_capital(), Decimal::from(900));
+    // 1% of 900 is 9: a $10 loss latches the day, whereas the old settled
+    // balance (1000) would have allowed up to a $10 loss.
+    assert!(day
+        .update_loss_latch(MIDNIGHT + BAR, Decimal::from(890), Decimal::ZERO, 0.01)
+        .unwrap());
+    let winning = RiskDay::open(
+        MIDNIGHT,
+        Decimal::from(1000),
+        Decimal::from(100),
+        Decimal::from(1000),
+    )
+    .unwrap();
+    assert_eq!(winning.operating_capital(), Decimal::from(1000));
+}
+
+#[test]
+fn legacy_evaluate_validates_configuration_and_never_accepts_nan_limits() {
+    let open = MIDNIGHT + BAR;
+    let close = open + BAR;
+    let signal = RiskSignal {
+        id: format!("BTC:{open}:LONG"),
+        market: "BTC".into(),
+        direction: Direction::Long,
+        candle_open_time: open,
+        candle_close_time: close,
+        entry_interval_ms: BAR,
+        atr: None,
+        stop_loss: StopLoss::Price(90.0),
+        take_profit: None,
+    };
+    let quote = RiskQuote {
+        market: Some("BTC".into()),
+        sz_decimals: Some(5),
+        timestamp: close,
+        bid: 99.0,
+        ask: 100.0,
+        bid_size: 10.0,
+        ask_size: 10.0,
+    };
+    let state = RiskState {
+        balance: 1000.0,
+        position: None,
+        opened_at: Vec::new(),
+        closed_trades: Vec::new(),
+        processed_signals: Vec::new(),
+        last_closed_at: None,
+        peak_balance: None,
+        capital_usd: None,
+    };
+    assert!(matches!(
+        evaluate(&signal, &quote, &state, &config()).unwrap(),
+        RiskDecision::Allowed { .. }
+    ));
+    for hostile in [f64::NAN, f64::INFINITY] {
+        let mut bad = config();
+        bad.max_margin_utilization = hostile;
+        assert!(evaluate(&signal, &quote, &state, &bad).is_err());
+        let mut bad = config();
+        bad.max_daily_loss = hostile;
+        assert!(evaluate(&signal, &quote, &state, &bad).is_err());
+    }
+    let mut zero_loss = config();
+    zero_loss.max_daily_loss = 0.0;
+    assert!(evaluate(&signal, &quote, &state, &zero_loss).is_err());
+}
+
+#[test]
+fn missing_size_precision_is_rejected_and_reduction_uses_position_grid() {
+    let open = MIDNIGHT + BAR;
+    let close = open + BAR;
+    let signal = RiskSignal {
+        id: format!("BTC:{open}:LONG"),
+        market: "BTC".into(),
+        direction: Direction::Long,
+        candle_open_time: open,
+        candle_close_time: close,
+        entry_interval_ms: BAR,
+        atr: None,
+        stop_loss: StopLoss::Price(90.0),
+        take_profit: None,
+    };
+    let mut quote = RiskQuote {
+        market: Some("BTC".into()),
+        sz_decimals: None,
+        timestamp: close,
+        bid: 99.0,
+        ask: 100.0,
+        bid_size: 10.0,
+        ask_size: 10.0,
+    };
+    let state = RiskState {
+        balance: 1000.0,
+        position: None,
+        opened_at: Vec::new(),
+        closed_trades: Vec::new(),
+        processed_signals: Vec::new(),
+        last_closed_at: None,
+        peak_balance: None,
+        capital_usd: None,
+    };
+    let error = evaluate(&signal, &quote, &state, &config()).unwrap_err();
+    assert!(error.to_string().contains("size precision"), "{error}");
+
+    // A non-BTC market with 4-decimal precision sizes on its own grid.
+    quote.sz_decimals = Some(4);
+    let mut eth_signal = signal;
+    eth_signal.market = "ETH".into();
+    eth_signal.id = format!("ETH:{open}:LONG");
+    let mut eth_quote = quote;
+    eth_quote.market = Some("ETH".into());
+    let mut eth_config = config();
+    eth_config.market = "ETH".into();
+    let RiskDecision::Allowed { plan } =
+        evaluate(&eth_signal, &eth_quote, &state, &eth_config).unwrap()
+    else {
+        panic!("expected ETH entry");
+    };
+    let scaled = plan.quantity * 10_000.0;
+    assert!(
+        (scaled - scaled.round()).abs() < 1e-6,
+        "quantity {}",
+        plan.quantity
+    );
+
+    // Reduce quantities round up on the position's 4-decimal grid, not 5.
+    let policy = PerpetualRisk::new(eth_config, 3_000).unwrap();
+    let mut review = open_review();
+    review.position.market = "ETH".into();
+    review.position.size_decimals = 4;
+    review.position.net_cash_pnl = Decimal::from(-10);
+    review.executable_close_price = Decimal::from(137);
+    let PositionRiskDecision::Reduce { request } = policy.review_open(&review).unwrap() else {
+        panic!("expected a reduction");
+    };
+    assert_eq!(request.quantity, Decimal::new(2128, 4));
+}
+
+#[test]
+fn larger_stop_gap_reduces_approved_quantity_and_advances_reduction() {
+    let mut low = config();
+    low.risk_per_trade = 0.01;
+    low.stop_gap_bps = 0.0;
+    let mut high = low.clone();
+    high.stop_gap_bps = 500.0;
+    let low_policy = PerpetualRisk::new(low, 3_000).unwrap();
+    let high_policy = PerpetualRisk::new(high, 3_000).unwrap();
+    let RiskDecision::Allowed { plan: low_plan } = low_policy
+        .review_entry(&entry(1000.0, 1000))
+        .unwrap()
+        .decision
+    else {
+        panic!("expected low-gap entry");
+    };
+    let RiskDecision::Allowed { plan: high_plan } = high_policy
+        .review_entry(&entry(1000.0, 1000))
+        .unwrap()
+        .decision
+    else {
+        panic!("expected high-gap entry");
+    };
+    assert!(high_plan.quantity < low_plan.quantity);
+
+    let mut review = open_review();
+    review.position.net_cash_pnl = Decimal::ZERO;
+    review.executable_close_price = Decimal::from(105);
+    assert_eq!(
+        low_policy.review_open(&review).unwrap(),
+        PositionRiskDecision::Hold
+    );
+    assert!(
+        matches!(
+            high_policy.review_open(&review).unwrap(),
+            PositionRiskDecision::Reduce { .. }
+        ),
+        "higher stop gap must trigger a reduction where the lower gap holds"
     );
 }

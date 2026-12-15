@@ -1063,6 +1063,11 @@ impl RiskRuntime {
         let approved_trade_budget = self
             .approved_budget(&position.trade_id)
             .ok_or_else(|| error("approved trade budget is unavailable"))?;
+        let Some(size_decimals) = position.size_decimals else {
+            return Ok(PositionRiskDecision::Reconcile {
+                reason: "size_precision_unverified",
+            });
+        };
         if self
             .policy
             .is_fresh(observations.now_ms, observations.quote_as_of_ms)
@@ -1083,7 +1088,7 @@ impl RiskRuntime {
                 entry_price: position.entry_price,
                 net_cash_pnl,
                 approved_trade_budget,
-                size_decimals: position.size_decimals.unwrap_or(5),
+                size_decimals,
             },
             executable_close_price: observations.executable_close_price,
             stop_trigger: observations.stop_trigger,

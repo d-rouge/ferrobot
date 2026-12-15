@@ -664,11 +664,17 @@ pub(super) async fn review_exchange_open(
             snapshot.detail
         ));
     }
+    let expected_stop = exchange_port::PositionProtection {
+        direction: position.direction,
+        quantity: position.quantity,
+        stop_trigger: protection.stop_trigger,
+        target_trigger: None,
+    };
     let covered = orders
         .iter()
         .find(|order| {
             order.client_order_id == protection.stop
-                && order.trigger_price == Some(protection.stop_trigger)
+                && exchange_port::covers(order, &expected_stop, protection.stop_trigger)
         })
         .ok_or("risk review requires reconciliation: stop trigger changed")?;
     let risk_direction = match position.direction {

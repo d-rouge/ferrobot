@@ -29,7 +29,7 @@ async fn spot_delta(
 async fn hyperliquid_testnet_spot_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let (account, secret) = live_credentials().ok_or("missing testnet credentials")?;
     let mut provider = HyperliquidAdapter::new(account, SecretString::new(secret), true, "BTC")?
-        .with_slippage_bps(50.0);
+        .with_slippage_bps(50.0)?;
     let symbol = Symbol::new("HYPE/USDC", "testnet", "spot");
     provider.select(&symbol).await?;
     assert_eq!(provider.carry().await?, exchange_port::Carry::None);

@@ -114,6 +114,7 @@ impl PaperRuntimeConfig {
             || self.risk.market != self.market
             || self.paper.market != self.market
             || self.max_data_age_ms <= 0
+            || self.max_data_age_ms > risk_engine::MAX_DATA_AGE_MS
             || self.seed_capital <= Decimal::ZERO
             || self.entry_interval_ms <= 0
             || self.schedule.watchdog_interval_ms <= 0
@@ -2062,17 +2063,18 @@ impl PaperRuntime {
                 && order.reduce_only
                 && order.trigger_price.is_some()
         });
-        let tolerance = Decimal::try_from(quantity_tolerance(
-            position
-                .size_decimals
-                .unwrap_or(self.config.paper.size_decimals),
-        ))
-        .map_err(|_| "invalid quantity tolerance".to_string())?;
-        let stop_verified = stop_order.is_some_and(|order| {
-            order
-                .size
-                .checked_add(tolerance)
-                .is_some_and(|covered| covered >= position.quantity)
+        let tolerance = position
+            .size_decimals
+            .map(|decimals| Decimal::try_from(quantity_tolerance(decimals)))
+            .transpose()
+            .map_err(|_| "invalid quantity tolerance".to_string())?;
+        let stop_verified = tolerance.is_some_and(|tolerance| {
+            stop_order.is_some_and(|order| {
+                order
+                    .size
+                    .checked_add(tolerance)
+                    .is_some_and(|covered| covered >= position.quantity)
+            })
         });
         let stop_covered_quantity = if stop_verified {
             position.quantity
@@ -2343,21 +2345,22 @@ impl PaperRuntime {
             .open_orders(&self.symbol)
             .await
             .map_err(|error| error.to_string())?;
-        let tolerance = Decimal::try_from(quantity_tolerance(
-            residual
-                .size_decimals
-                .unwrap_or(self.config.paper.size_decimals),
-        ))
-        .map_err(|_| "invalid quantity tolerance".to_string())?;
-        let stop_verified = orders.iter().any(|order| {
-            order.client_order_id == ClientOrderId::new(stop_id.clone())
-                && order.is_trigger
-                && order.reduce_only
-                && order.trigger_price.is_some()
-                && order
-                    .size
-                    .checked_add(tolerance)
-                    .is_some_and(|covered| covered >= residual.quantity)
+        let tolerance = residual
+            .size_decimals
+            .map(|decimals| Decimal::try_from(quantity_tolerance(decimals)))
+            .transpose()
+            .map_err(|_| "invalid quantity tolerance".to_string())?;
+        let stop_verified = tolerance.is_some_and(|tolerance| {
+            orders.iter().any(|order| {
+                order.client_order_id == ClientOrderId::new(stop_id.clone())
+                    && order.is_trigger
+                    && order.reduce_only
+                    && order.trigger_price.is_some()
+                    && order
+                        .size
+                        .checked_add(tolerance)
+                        .is_some_and(|covered| covered >= residual.quantity)
+            })
         });
         if stop_verified {
             self.lock().inner.last_protection_verified_at_ms = observed_at_ms;
@@ -2641,7 +2644,10 @@ fn build_exit_event(
         .quantity
         .checked_sub(fill.quantity)
         .ok_or_else(|| "paper fill exceeds position".to_string())?;
-    let tolerance = Decimal::try_from(quantity_tolerance(position.size_decimals.unwrap_or(5)))
+    let size_decimals = position
+        .size_decimals
+        .ok_or_else(|| "paper position is missing size precision".to_string())?;
+    let tolerance = Decimal::try_from(quantity_tolerance(size_decimals))
         .map_err(|_| "invalid quantity tolerance".to_string())?;
     let closing = residual_quantity <= tolerance;
     let residual_position = if closing {

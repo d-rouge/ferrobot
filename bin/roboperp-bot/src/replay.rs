@@ -212,6 +212,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
         cooldown_candles: 2,
         fee_bps: 4.5,
         slippage_bps: 2.0,
+        stop_gap_bps: 2.0,
         thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.0025,

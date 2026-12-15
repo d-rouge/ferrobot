@@ -11,7 +11,7 @@ use domain::Decimal;
 use journal::{replay, EventType, ExitReason, JournalEvent, OpenPosition};
 use paper_venue::{BookLevel, Candle, FundingEntry, LedgerPosition, MarketQuote};
 use risk_engine::{
-    conservative_funding_debit_per_unit, evaluate_account_risk, executable_close_price,
+    conservative_funding_debit_per_unit, evaluate_account_risk_at, executable_close_price,
     AccountRiskLimits, Direction as RiskDirection, PerpetualRisk, PortfolioSnapshot,
     ReservationTotals, RiskConfig, RiskQuote, RiskSignal, RiskState, StopLoss,
 };
@@ -36,6 +36,7 @@ fn risk_config() -> RiskConfig {
         cooldown_candles: 2,
         fee_bps: 4.5,
         slippage_bps: 2.0,
+        stop_gap_bps: 2.0,
         thin_book_bps: risk_engine::DEFAULT_THIN_BOOK_BPS,
         max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
         risk_per_trade: 0.0025,
@@ -82,6 +83,18 @@ fn malformed_risk_config() -> Result<(), String> {
             return Err(format!(
                 "out-of-range clock-skew tolerance accepted: {hostile}"
             ));
+        }
+    }
+    for hostile in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 10_000.0] {
+        let mut config = risk_config();
+        config.stop_gap_bps = hostile;
+        if PerpetualRisk::new(config, 3_000).is_ok() {
+            return Err(format!("invalid stop-gap margin accepted: {hostile}"));
+        }
+    }
+    for hostile in [0_i64, -1, risk_engine::MAX_DATA_AGE_MS + 1, i64::MAX] {
+        if PerpetualRisk::new(risk_config(), hostile).is_ok() {
+            return Err(format!("out-of-range max_data_age_ms accepted: {hostile}"));
         }
     }
     let mut zero_skew = risk_config();
@@ -184,13 +197,17 @@ fn portfolio_overflow_and_nan_limits() -> Result<(), String> {
         max_open_positions: u32::MAX,
         max_daily_loss_pct: f64::NAN,
     };
-    let decision = evaluate_account_risk(
+    let decision = evaluate_account_risk_at(
         &snapshot,
         &reservations,
         f64::NAN,
         f64::INFINITY,
         &limits,
         Some(f64::NAN),
+        f64::NAN,
+        snapshot.as_of,
+        0,
+        risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
     );
     check(
         matches!(decision, risk_engine::PortfolioDecision::Blocked { .. }),
@@ -396,6 +413,29 @@ fn malformed_safety_inputs() -> Result<(), String> {
         !snapshot.permits_entries(),
         "malformed_safety_inputs",
         "NaN exposure permits entries",
+    )?;
+    let legacy = classify(&ClassifyInput {
+        venue_size: Some(0.1),
+        venue_error: None,
+        ledger_available: true,
+        journal_position: Some(safety::LedgerPosition {
+            quantity: 0.1,
+            direction: Direction::Long,
+            size_decimals: None,
+            stop: 90.0,
+            target: None,
+            stop_trigger: None,
+            target_trigger: None,
+            price_tick_size: None,
+            protective_client_order_ids: vec!["stop".into()],
+        }),
+        db_error: None,
+        open_orders: Some(Vec::new()),
+    });
+    check(
+        !legacy.permits_entries(),
+        "malformed_safety_inputs",
+        "missing size precision permits entries",
     )
 }
 
@@ -453,6 +493,11 @@ fn malformed_paper_exit_quantity() -> Result<(), String> {
         ok.is_ok() || ok.is_err(),
         "malformed_paper_exit_quantity",
         "hostile precision must not panic",
+    )?;
+    check(
+        paper_venue::paper_exit_quantity(1.0, None, Some(0), 0.5).is_err(),
+        "malformed_paper_exit_quantity",
+        "missing size precision was accepted",
     )
 }
 

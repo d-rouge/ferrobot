@@ -14,6 +14,7 @@
 pub mod account_guard;
 pub mod cadence;
 pub mod controller_http;
+pub mod exchange_policy;
 pub mod paper_runtime;
 pub mod protection_policy;
 pub mod qualification;

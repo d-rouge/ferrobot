@@ -39,6 +39,7 @@ use hypersdk::Address;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::RoundingStrategy;
 use secrecy::SecretString;
+use serde_json::Value;
 use tokio::sync::{mpsc, watch, OnceCell};
 
 use crate::transport::{
@@ -181,6 +182,31 @@ impl HyperliquidAdapter {
             matches!((matching.next(), matching.next()), (Some(rate), None) if rate.funding_rate.is_zero()),
         )
     }
+    /// Signed net external USDC transfers (deposits, withdrawals, vault and
+    /// account transfers) affecting this account between `start_ms` and
+    /// `end_ms`, inclusive. The amount is read from the venue's non-funding
+    /// ledger and is independent of any bot-internal capital allocation.
+    pub async fn net_transfers_between(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Decimal, ExchangeError> {
+        if start_ms < 0 || end_ms < start_ms {
+            return Err(invalid("invalid non-funding ledger window"));
+        }
+        let start =
+            u64::try_from(start_ms).map_err(|_| invalid("invalid non-funding ledger window"))?;
+        let end =
+            u64::try_from(end_ms).map_err(|_| invalid("invalid non-funding ledger window"))?;
+        let updates = self
+            .connection
+            .user_non_funding_ledger_updates(self.connection.account(), start, end)
+            .await
+            .map_err(TransportError::into_exchange_error)?;
+        let account = self.connection.account().to_string();
+        net_transfer_sum(&updates, start, end, &account)
+    }
+
     /// A definitive zero fill requires a terminal venue status with the full
     /// original size remaining. An unknown client ID is inconclusive.
     pub async fn order_definitively_unfilled(
@@ -325,15 +351,28 @@ impl HyperliquidAdapter {
     }
 
     /// Override the entry slippage band (basis points, default 2).
-    pub fn with_slippage_bps(mut self, slippage_bps: f64) -> Self {
+    /// Non-finite, negative or >= 10,000 bps values are rejected.
+    pub fn with_slippage_bps(mut self, slippage_bps: f64) -> Result<Self, ExchangeError> {
+        if !slippage_bps.is_finite() || !(0.0..10_000.0).contains(&slippage_bps) {
+            return Err(invalid("slippage_bps is outside the accepted range"));
+        }
         self.slippage_bps = slippage_bps;
-        self
+        Ok(self)
     }
 
-    /// Override the maximum accepted age of an order-book snapshot (0 disables).
-    pub fn with_quote_max_age(mut self, max_age: Duration) -> Self {
+    /// The configured entry slippage band in basis points.
+    pub fn slippage_bps(&self) -> f64 {
+        self.slippage_bps
+    }
+
+    /// Override the maximum accepted age of an order-book snapshot. Zero is
+    /// rejected so the freshness check cannot be silently disabled.
+    pub fn with_quote_max_age(mut self, max_age: Duration) -> Result<Self, ExchangeError> {
+        if max_age.is_zero() {
+            return Err(invalid("quote_max_age must be positive"));
+        }
         self.quote_max_age = max_age;
-        self
+        Ok(self)
     }
 
     /// Override the tolerated lead of a venue timestamp ahead of the local
@@ -503,8 +542,8 @@ impl HyperliquidAdapter {
 
     /// Top-of-book quote plus the venue snapshot timestamp.
     ///
-    /// Validates the book identity, freshness (unless `with_quote_max_age` is
-    /// zero), ordering, positive prices and that the book is not crossed.
+    /// Validates the book identity, freshness, ordering, positive prices and
+    /// that the book is neither crossed nor locked.
     /// `bid_size`/`ask_size` cover only the slippage band, while
     /// `bid_levels`/`ask_levels` carry the full displayed depth.
     pub async fn top_of_book_quote(
@@ -531,10 +570,10 @@ impl HyperliquidAdapter {
             .await
             .map_err(TransportError::into_exchange_error)?;
 
-        if !book.coin.is_empty() && book.coin != self.market {
+        if book.coin != self.market {
             return Err(ExchangeError::Protocol {
                 message: format!(
-                    "l2Book returned coin {} for requested {}",
+                    "l2Book returned coin `{}` for requested {}",
                     book.coin, self.market
                 ),
             });
@@ -588,9 +627,11 @@ impl HyperliquidAdapter {
                 .ok_or_else(|| ExchangeError::MalformedInput {
                     message: "empty Hyperliquid ask book".to_string(),
                 })?;
-        if best_bid > best_ask {
+        if best_bid >= best_ask {
             return Err(ExchangeError::Protocol {
-                message: format!("crossed Hyperliquid book: bid {best_bid} > ask {best_ask}"),
+                message: format!(
+                    "crossed or locked Hyperliquid book: bid {best_bid} >= ask {best_ask}"
+                ),
             });
         }
 
@@ -1047,6 +1088,108 @@ fn order_side(side: Side) -> OrderSide {
         Side::Bid => OrderSide::Buy,
         Side::Ask => OrderSide::Sell,
     }
+}
+
+fn parse_ledger_decimal(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+fn ledger_delta_amount(delta: &Value, account: &str) -> Result<Decimal, ExchangeError> {
+    let ledger_type =
+        delta
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ExchangeError::Protocol {
+                message: "non-funding ledger update is missing its type".into(),
+            })?;
+    let usdc = delta
+        .get("usdc")
+        .and_then(parse_ledger_decimal)
+        .ok_or_else(|| ExchangeError::Protocol {
+            message: "non-funding ledger update has an invalid usdc amount".into(),
+        })?;
+    let fee = match delta.get("fee") {
+        Some(value) => parse_ledger_decimal(value).ok_or_else(|| ExchangeError::Protocol {
+            message: "non-funding ledger update has an invalid fee".into(),
+        })?,
+        None => Decimal::ZERO,
+    };
+    if fee < Decimal::ZERO {
+        return Err(ExchangeError::Protocol {
+            message: "non-funding ledger update has a negative fee".into(),
+        });
+    }
+    let amount = usdc.abs();
+    let net_inflow = amount
+        .checked_sub(fee)
+        .filter(|value| *value >= Decimal::ZERO)
+        .ok_or_else(|| overflow("non-funding ledger transfer"))?;
+    let gross_outflow = amount
+        .checked_add(fee)
+        .ok_or_else(|| overflow("non-funding ledger transfer"))?;
+    match ledger_type {
+        "deposit" | "cDeposit" => Ok(net_inflow),
+        "withdraw" | "cWithdraw" | "vaultDeposit" => Decimal::ZERO
+            .checked_sub(gross_outflow)
+            .ok_or_else(|| overflow("non-funding ledger transfer")),
+        "vaultWithdraw" => Ok(net_inflow),
+        "internalTransfer"
+        | "subAccountTransfer"
+        | "subAccountSpotTransfer"
+        | "spotTransfer"
+        | "send" => {
+            let incoming = delta
+                .get("destination")
+                .and_then(Value::as_str)
+                .is_some_and(|destination| destination.eq_ignore_ascii_case(account));
+            if incoming {
+                Ok(net_inflow)
+            } else {
+                Decimal::ZERO
+                    .checked_sub(gross_outflow)
+                    .ok_or_else(|| overflow("non-funding ledger transfer"))
+            }
+        }
+        other => Err(ExchangeError::Protocol {
+            message: format!("unsupported non-funding ledger update type `{other}`"),
+        }),
+    }
+}
+
+fn net_transfer_sum(
+    updates: &[Value],
+    start_time: u64,
+    end_time: u64,
+    account: &str,
+) -> Result<Decimal, ExchangeError> {
+    let mut total = Decimal::ZERO;
+    for update in updates {
+        let time = update
+            .get("time")
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_i64().and_then(|time| u64::try_from(time).ok()))
+            })
+            .ok_or_else(|| ExchangeError::Protocol {
+                message: "non-funding ledger update has an invalid timestamp".into(),
+            })?;
+        if time < start_time || time > end_time {
+            continue;
+        }
+        let delta = update.get("delta").ok_or_else(|| ExchangeError::Protocol {
+            message: "non-funding ledger update is missing its delta".into(),
+        })?;
+        let amount = ledger_delta_amount(delta, account)?;
+        total = total
+            .checked_add(amount)
+            .ok_or_else(|| overflow("non-funding ledger transfers"))?;
+    }
+    Ok(total)
 }
 
 fn aggregate_fees(

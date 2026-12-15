@@ -267,7 +267,19 @@ pub fn classify(input: &ClassifyInput) -> ExposureSnapshot {
     }
 
     let journal_size = signed(position);
-    let tolerance = quantity_tolerance(position.size_decimals.unwrap_or(5));
+    let Some(size_decimals) = position.size_decimals else {
+        return ExposureSnapshot {
+            status: ExposureStatus::Unverified,
+            venue_size: Some(venue_size),
+            journal_size: Some(journal_size),
+            protection: Protection::default(),
+            accounting_pending: false,
+            orders_verified,
+            residual_orders: false,
+            detail: "missing_size_precision".to_string(),
+        };
+    };
+    let tolerance = quantity_tolerance(size_decimals);
     if venue_size.signum() != journal_size.signum() || (venue_size - journal_size).abs() > tolerance
     {
         return ExposureSnapshot {
@@ -317,11 +329,11 @@ pub fn classify(input: &ClassifyInput) -> ExposureSnapshot {
     let target_price = position.target_trigger.or(position.target);
     let stop = protective
         .first()
-        .map(|id| covered(open, id, stop_price, position, venue_size))
+        .map(|id| covered(open, id, stop_price, position, venue_size, size_decimals))
         .unwrap_or(false);
     let target = target_price
         .zip(protective.get(1))
-        .is_some_and(|(price, id)| covered(open, id, price, position, venue_size));
+        .is_some_and(|(price, id)| covered(open, id, price, position, venue_size, size_decimals));
     let protected = stop && (position.target.is_none() || target);
     ExposureSnapshot {
         status: if protected {
@@ -353,6 +365,7 @@ fn covered(
     intended_price: f64,
     position: &LedgerPosition,
     venue_size: f64,
+    size_decimals: u8,
 ) -> bool {
     let Some(order) = open
         .iter()
@@ -379,7 +392,7 @@ fn covered(
     {
         return false;
     }
-    let tolerance = quantity_tolerance(position.size_decimals.unwrap_or(5));
+    let tolerance = quantity_tolerance(size_decimals);
     if order.size + tolerance < venue_size.abs() {
         return false;
     }
@@ -621,5 +634,14 @@ mod tests {
         let snapshot = classify(&input);
         assert!(snapshot.protection.stop, "{snapshot:?}");
         assert_eq!(snapshot.status, ExposureStatus::Protected);
+    }
+    #[test]
+    fn missing_size_precision_is_unverified_and_does_not_permit_entries() {
+        let mut input = input();
+        input.journal_position.as_mut().unwrap().size_decimals = None;
+        let snapshot = classify(&input);
+        assert_eq!(snapshot.status, ExposureStatus::Unverified);
+        assert_eq!(snapshot.detail, "missing_size_precision");
+        assert!(!snapshot.permits_entries());
     }
 }

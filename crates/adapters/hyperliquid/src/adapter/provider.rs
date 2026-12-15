@@ -65,6 +65,54 @@ fn protocol(message: &str) -> ExchangeError {
     }
 }
 
+fn validate_funding_interval_hours(hours: u32) -> Result<u32, ExchangeError> {
+    if !(1..=24).contains(&hours) {
+        return Err(protocol("implausible funding interval"));
+    }
+    Ok(hours)
+}
+
+/// Read the Hyperliquid funding interval for `market` from a
+/// `predictedFundings` reply shaped `[[coin, [[venue, {..}], ..]], ..]`.
+/// Only the `HlPerp` venue applies; other venues (Binance, Bybit) settle on
+/// their own schedules.
+fn parse_funding_interval_hours(payload: &Value, market: &str) -> Result<u32, ExchangeError> {
+    let coins = payload
+        .as_array()
+        .ok_or_else(|| protocol("malformed predicted funding response"))?;
+    let mut found: Option<u32> = None;
+    for entry in coins {
+        let Some([coin, venues]) = entry.as_array().map(Vec::as_slice) else {
+            continue;
+        };
+        if coin.as_str() != Some(market) {
+            continue;
+        }
+        let venues = venues
+            .as_array()
+            .ok_or_else(|| protocol("malformed predicted funding venues"))?;
+        for venue in venues {
+            let Some([name, data]) = venue.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            if name.as_str() != Some("HlPerp") {
+                continue;
+            }
+            let hours = data
+                .get("fundingIntervalHours")
+                .and_then(Value::as_u64)
+                .and_then(|hours| u32::try_from(hours).ok())
+                .ok_or_else(|| protocol("invalid funding interval"))?;
+            let hours = validate_funding_interval_hours(hours)?;
+            if found.is_some_and(|previous| previous != hours) {
+                return Err(protocol("conflicting funding intervals"));
+            }
+            found = Some(hours);
+        }
+    }
+    found.ok_or_else(|| protocol("missing funding interval"))
+}
+
 fn catalog(meta: SpotMeta, network: &str) -> Result<Vec<Spot>, ExchangeError> {
     let mut tokens = HashMap::new();
     for token in meta.tokens {
@@ -206,6 +254,15 @@ impl HyperliquidAdapter {
         })
     }
 
+    async fn funding_interval_hours(&self) -> Result<u32, ExchangeError> {
+        let payload = self
+            .connection
+            .info(json!({"type":"predictedFundings"}))
+            .await
+            .map_err(TransportError::into_exchange_error)?;
+        parse_funding_interval_hours(&payload, &self.market)
+    }
+
     pub(super) async fn spot_available(&self, coin: &str) -> Result<Decimal, ExchangeError> {
         let balances = self
             .connection
@@ -280,6 +337,11 @@ impl Provider for HyperliquidAdapter {
     }
 
     async fn select(&mut self, symbol: &Symbol) -> Result<(), ExchangeError> {
+        if self.connection.active_subscriptions() > 0 {
+            return Err(invalid(
+                "cannot change market while subscriptions are active",
+            ));
+        }
         if self
             .paper
             .as_ref()
@@ -346,15 +408,33 @@ impl Provider for HyperliquidAdapter {
             .iter()
             .position(|row| row.name == self.market && !row.is_delisted)
             .ok_or_else(|| invalid("no funding market"))?;
-        let rate = contexts
+        let context = contexts
             .get(index)
-            .and_then(|ctx| ctx.get("funding"))
+            .ok_or_else(|| protocol("missing funding context"))?;
+        let rate: Decimal = context
+            .get("funding")
             .and_then(Value::as_str)
             .and_then(|value| value.parse().ok())
             .ok_or_else(|| protocol("missing or invalid funding rate"))?;
+        // Hyperliquid clamps funding well below this bound; a larger value is
+        // a malformed or hostile response, not a tradable rate.
+        if rate.abs() > Decimal::new(5, 2) {
+            return Err(protocol("implausible funding rate"));
+        }
+        let interval_hours = match context.get("fundingIntervalHours") {
+            Some(value) => validate_funding_interval_hours(
+                value
+                    .as_u64()
+                    .and_then(|hours| u32::try_from(hours).ok())
+                    .ok_or_else(|| protocol("invalid funding interval"))?,
+            )?,
+            None => self.funding_interval_hours().await?,
+        };
         Ok(Carry::Funding {
             rate,
-            interval_seconds: 3600,
+            interval_seconds: u64::from(interval_hours)
+                .checked_mul(3_600)
+                .ok_or_else(|| protocol("funding interval overflow"))?,
         })
     }
 
@@ -426,5 +506,25 @@ impl Provider for HyperliquidAdapter {
             return Err(protocol("stale or non-contiguous candle history"));
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn funding_interval_is_read_from_the_live_predicted_fundings_shape() {
+        // Captured from the public mainnet `predictedFundings` endpoint.
+        let payload = json!([
+            ["BTC", [
+                ["BinPerp", {"fundingRate": "0.0000326", "nextFundingTime": 1797350400000_u64, "fundingIntervalHours": 8}],
+                ["HlPerp", {"fundingRate": "0.0000064633", "nextFundingTime": 1797336000000_u64, "fundingIntervalHours": 1}],
+                ["BybitPerp", {"fundingRate": "0.0", "nextFundingTime": 1797350400000_u64, "fundingIntervalHours": 8}]
+            ]]
+        ]);
+        assert_eq!(parse_funding_interval_hours(&payload, "BTC").unwrap(), 1);
+        assert!(parse_funding_interval_hours(&payload, "ETH").is_err());
     }
 }

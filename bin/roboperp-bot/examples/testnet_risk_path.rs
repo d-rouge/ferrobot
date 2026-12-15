@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (account, secret) = read_secrets()?;
     let adapter = HyperliquidAdapter::new(account.clone(), SecretString::new(secret), true, "BTC")?
-        .with_slippage_bps(100.0);
+        .with_slippage_bps(100.0)?;
     let uri = std::env::var("MONGODB_URI")
         .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
     let store = MongoStore::connect(&uri).await?;

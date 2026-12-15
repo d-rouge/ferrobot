@@ -46,6 +46,8 @@ pub struct AccountGuardRequest<'a> {
     pub margin_usd: f64,
     pub limits: AccountRiskLimits,
     pub daily_start_equity_usd: Option<f64>,
+    /// Signed net external transfers since the daily baseline (inflows positive).
+    pub daily_net_transfers_usd: f64,
     pub now_ms: i64,
     pub max_snapshot_age_ms: i64,
     pub max_clock_skew_ms: i64,
@@ -81,6 +83,7 @@ pub(crate) async fn reserve_using_snapshot(
     load_snapshot: impl AsyncFnOnce() -> Result<AccountSnapshot, ExchangeError>,
 ) -> Result<AccountGuardOutcome, String> {
     if request.reservation_id.is_empty()
+        || !request.daily_net_transfers_usd.is_finite()
         || request.now_ms < 0
         || request.max_snapshot_age_ms < 0
         || !risk_engine::valid_clock_skew_ms(request.max_clock_skew_ms)
@@ -194,6 +197,7 @@ async fn reserve_locked(
         request.margin_usd,
         &request.limits,
         daily_start,
+        request.daily_net_transfers_usd,
         now,
         request.max_snapshot_age_ms,
         request.max_clock_skew_ms,
