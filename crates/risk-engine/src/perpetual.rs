@@ -128,7 +128,7 @@ pub struct PerpetualRisk {
     max_data_age_ms: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryReview {
     pub now_ms: i64,
@@ -238,7 +238,7 @@ impl RiskSchedule {
 
 /// Remaining exposure from a confirmed fill and journal. Net cash P&L includes
 /// prior partial closes, paid fees and settled funding for the entire trade.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRiskPosition {
     pub trade_id: String,
@@ -251,7 +251,7 @@ pub struct OpenRiskPosition {
     pub size_decimals: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExitReview {
     /// Stable and unique for this trade across retries of the same event.

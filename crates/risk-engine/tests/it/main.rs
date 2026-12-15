@@ -699,3 +699,43 @@ fn larger_stop_gap_reduces_approved_quantity_and_advances_reduction() {
         "higher stop gap must trigger a reduction where the lower gap holds"
     );
 }
+
+fn reserialized<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+    serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+}
+
+#[test]
+fn recorded_review_inputs_reproduce_the_same_decisions() {
+    let policy = PerpetualRisk::new(config(), 3_000).unwrap();
+
+    // Values without a short decimal form exercise the f64 round trip.
+    let mut sized = entry(1010.0 / 3.0 + 700.0, 1010);
+    sized.signal.stop_loss = StopLoss::Price(100.0 - 0.1 - 0.2 - 1.0 / 7.0 * 50.0);
+    sized.quote.bid = 99.0 + 1.0 / 3.0;
+    sized.quote.ask_size = 0.1 + 0.2;
+    sized.next_funding_debit_per_unit = Decimal::from_str_exact("0.000123456789").unwrap();
+    let mut blocked = entry(993.0, 990);
+    blocked.signal.stop_loss = StopLoss::Distance(std::f64::consts::PI);
+
+    for review in [sized, blocked] {
+        let original = policy.review_entry(&review).unwrap();
+        let replayed = policy.review_entry(&reserialized(&review)).unwrap();
+        assert_eq!(replayed.decision, original.decision);
+        assert_eq!(
+            replayed.approved_trade_budget,
+            original.approved_trade_budget
+        );
+    }
+
+    let mut reduce = open_review();
+    reduce.executable_close_price = Decimal::from_str_exact("91.123456789").unwrap();
+    reduce.next_funding_debit_per_unit = Decimal::from_str_exact("0.5").unwrap();
+    for review in [open_review(), reduce] {
+        let recorded = reserialized(&review);
+        assert_eq!(recorded, review);
+        assert_eq!(
+            policy.review_open(&recorded).unwrap(),
+            policy.review_open(&review).unwrap()
+        );
+    }
+}

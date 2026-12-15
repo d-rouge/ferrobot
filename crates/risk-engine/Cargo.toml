@@ -13,5 +13,8 @@ exchange-port = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
