@@ -49,4 +49,4 @@ Paper execution can apply a `RiskExit` with `PaperVenue::execute_risk_exit`. It 
 
 Exchange execution applies S1–S8 through the shared runtime used by `--mode exchange` and the testnet qualifier. It stores intents under the active lease, reconciles by client ID, reserves account-wide capacity and publishes verified state to the controller. During operator pause, the runtime continues managing existing positions and their protection.
 
-The [risk backlog](RISK-BACKLOG.md) records the automated checks, MongoDB tests and testnet evidence.
+The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the testnet evidence, known limits and cutover checks.

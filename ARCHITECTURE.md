@@ -306,7 +306,7 @@ The reconciliation states map to operator-visible conditions as follows:
 
 **Paper venue.** Paper exits follow the same rule with simulated triggers: closed-candle OHLC is checked against the stop/target, a partial exit records `REDUCE` and requires a new protection generation for the residual, unreadable exit history blocks entries, and a journal position that outlives the candle window is reported as accounting pending or unverified rather than flat.
 
-The operational exchange binary and qualifier share durable intents and exchange-first reconciliation. The binary reviews book updates and runs a watchdog independently of strategy candles and Play/Pause. Checkpoints bind risk and safety state to the current MongoDB lease and revision. The [risk backlog](RISK-BACKLOG.md) records the qualification evidence for the shared path.
+The operational exchange binary and qualifier share durable intents and exchange-first reconciliation. The binary reviews book updates and runs a watchdog independently of strategy candles and Play/Pause. Checkpoints bind risk and safety state to the current MongoDB lease and revision. The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the evidence for the shared path.
 
 ### Scope guard
 
@@ -331,9 +331,9 @@ Cooldown counts complete closed bars of the strategy's entry timeframe after the
 This guard is **exchange-only** and must be reproduced exactly:
 
 1. Take a short MongoDB mutex scoped to venue, network and account.
-2. Read and verify fresh `clearinghouse_state` (account value, margin, notional, positions, unrealized P&L) and the account's first verified equity for the UTC day.
+2. Read and verify fresh `clearinghouse_state` (account value, margin, notional, positions, unrealized P&L) and the account's first verified equity for the UTC day, stored with the venue time it was observed at.
 3. Sum unexpired in-flight reservations under the mutex.
-4. Enforce `MAX_ACCOUNT_NOTIONAL_USD`, `MAX_MARGIN_UTILIZATION`, `MAX_ACCOUNT_OPEN_POSITIONS`, `MAX_ACCOUNT_DAILY_LOSS`.
+4. Enforce `MAX_ACCOUNT_NOTIONAL_USD`, `MAX_MARGIN_UTILIZATION`, `MAX_ACCOUNT_OPEN_POSITIONS`, `MAX_ACCOUNT_DAILY_LOSS`. The daily loss subtracts the net deposits, withdrawals and transfers recorded by `userNonFundingLedgerUpdates` after the stored baseline observation; a ledger read failure or an unclassified USDC movement blocks entries.
 5. Insert a TTL reservation in the fenced majority transaction. Release it after verified reconciliation or expiry.
 6. A venue read failure **blocks entries**.
 
@@ -550,21 +550,16 @@ Disconnects, ambiguous writes, gap recovery, the 5,000-bar history limit and
 keyless paper routing were exercised locally, not by these live runs. Passing
 both round trips does not qualify every pair or authorize mainnet.
 
-The [Hyperliquid review](REVIEW-HYPERLIQUID.md) now carries a per-finding
-resolution table; the [Execution Plane review](REVIEW-EXECUTION-PLANE.md)
-tracks integration and qualification gaps.
-
 Remaining items:
 
-1. **Live wiring.** `bin/roboperp-bot` still only implements `--mode replay`; it does not yet construct the Hyperliquid adapter because the live engine loop/portfolio guard wiring is not implemented (Phase 5, "register the factory" in §12).
-2. **Telemetry.** `ConnectionHealth` (connects/disconnects/reconnects/fallbacks/pending/last error) is exposed but not yet published to the `bots`/`bot_events` collections or the `/health` endpoint.
-3. **Account scope.** `UnifiedAccount` (verified live) and `Standard` are handled; `PortfolioMargin` and any HIP-3 DEX exposure are rejected explicitly rather than aggregated. Multi-DEX aggregation needs a venue-supported bulk endpoint (querying hundreds of DEXes per snapshot is not viable).
-4. **Shared contract suite.** As noted in §11.1, the shared suite assumes mock-compatible quote, minimum size and `is_position_tpsl: true`. Hyperliquid testnet reports `isPositionTpsl: false` for API-created `positionTpsl` orders (confirmed on both cross and isolated margin), so the dedicated live test is used; parameterizing the shared suite remains open.
-5. **Rate limiting.** Reads/actions are bounded by separate semaphores, a weighted token bucket (`webData3`=20, other info=2, actions=1), pending/route caps, an operation deadline and jittered backoff. The weights are conservative rather than the venue's exact table, and a peak-concurrency fixture is still missing.
-6. **Live coverage gaps.** The live test does not yet exercise `cancel_order` by `oid` or a trigger that actually fires (`protective_fills`); cancel-by-cloid, cancel-all, entry/exit fills and protection placement are covered. Integration tests cover cancel-by-oid.
-7. **Mainnet.** Not tested, and no mainnet order has been placed. Any mainnet action requires explicit operator authorization (AGENTS rule 4) and the shadow gate in §11.4.
-8. **Cross-process nonce exclusivity.** Nonces are shared per (network, signer) within a process; running two processes with the same signer is an operational rule, not enforced by the adapter.
-9. **Remaining review fixtures.** A peak-concurrency measurement (maximum in-flight requests under load), a partial fill followed by cancellation, and a partially rejected cancel in the live environment (HL-18) are still to add. Two-account routing, stalled consumer, 429 fallback, duplicate fill page and reconnect-during-write fixtures are covered.
+1. **Telemetry.** `ConnectionHealth` (connects/disconnects/reconnects/fallbacks/pending/last error) is exposed but not yet published to the `bots`/`bot_events` collections or the `/health` endpoint.
+2. **Account scope.** `UnifiedAccount` (verified live) and `Standard` are handled; `PortfolioMargin` and any HIP-3 DEX exposure are rejected explicitly rather than aggregated. Multi-DEX aggregation needs a venue-supported bulk endpoint (querying hundreds of DEXes per snapshot is not viable).
+3. **Shared contract suite.** As noted in §11.1, the shared suite assumes mock-compatible quote, minimum size and `is_position_tpsl: true`. Hyperliquid testnet reports `isPositionTpsl: false` for API-created `positionTpsl` orders (confirmed on both cross and isolated margin), so the dedicated live test is used; parameterizing the shared suite remains open.
+4. **Rate limiting.** Reads/actions are bounded by separate semaphores, a weighted token bucket (`webData3`=20, other info=2, actions=1), pending/route caps, an operation deadline and jittered backoff. The weights are conservative rather than the venue's exact table, and a peak-concurrency fixture is still missing.
+5. **Live coverage gaps.** The live test does not yet exercise `cancel_order` by `oid` or a trigger that actually fires (`protective_fills`); cancel-by-cloid, cancel-all, entry/exit fills and protection placement are covered. Integration tests cover cancel-by-oid.
+6. **Mainnet.** Not tested, and no mainnet order has been placed. Any mainnet action requires explicit operator authorization (AGENTS rule 4) and the shadow gate in §11.4.
+7. **Cross-process nonce exclusivity.** Nonces are shared per (network, signer) within a process; running two processes with the same signer is an operational rule, not enforced by the adapter.
+8. **Remaining adapter fixtures.** A peak-concurrency measurement (maximum in-flight requests under load), a partial fill followed by cancellation, and a partially rejected cancel in the live environment are still to add. Two-account routing, stalled consumer, 429 fallback, duplicate fill page and reconnect-during-write fixtures are covered.
 
 ### 11.2 Safety invariant tests
 

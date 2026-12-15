@@ -1458,6 +1458,9 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     use roboperp_bot::account_guard::{
         release_reservation, reserve_account_risk, AccountGuardRequest, AccountGuardScope,
     };
+    async fn no_transfers(_: i64, _: i64) -> Result<Decimal, exchange_port::ExchangeError> {
+        Ok(Decimal::ZERO)
+    }
     let client = MockExchange::default();
     let mock_now = 1_700_000_000_000_i64;
     let guard_account = format!("acct-guard-{suffix}");
@@ -1494,12 +1497,12 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         reservation_ttl_ms: 60_000,
         lock_ttl_ms: 5_000,
     };
-    let first = reserve_account_risk(&store, &client, &request("r1", 900.0))
+    let first = reserve_account_risk(&store, &client, &request("r1", 900.0), no_transfers)
         .await
         .unwrap();
     assert_eq!(first.decision, PortfolioDecision::Allowed);
     assert!(first.reservation_installed);
-    let retry = reserve_account_risk(&store, &client, &request("r1", 900.0))
+    let retry = reserve_account_risk(&store, &client, &request("r1", 900.0), no_transfers)
         .await
         .unwrap();
     assert_eq!(retry.decision, PortfolioDecision::Allowed);
@@ -1509,7 +1512,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         ..request("r1", 900.0)
     };
     assert_eq!(
-        reserve_account_risk(&store, &client, &stale_retry)
+        reserve_account_risk(&store, &client, &stale_retry, no_transfers)
             .await
             .unwrap()
             .decision,
@@ -1517,7 +1520,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
             reason: "account_snapshot_stale"
         }
     );
-    let blocked = reserve_account_risk(&store, &client, &request("r2", 200.0))
+    let blocked = reserve_account_risk(&store, &client, &request("r2", 200.0), no_transfers)
         .await
         .unwrap();
     assert_eq!(
@@ -1533,7 +1536,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     assert!(!release_reservation(&store, &guard_scope, "r1", mock_now)
         .await
         .unwrap());
-    let allowed = reserve_account_risk(&store, &client, &request("r2", 200.0))
+    let allowed = reserve_account_risk(&store, &client, &request("r2", 200.0), no_transfers)
         .await
         .unwrap();
     assert_eq!(allowed.decision, PortfolioDecision::Allowed);
@@ -1550,8 +1553,8 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     race_b.scope.scope_id = "another-scope";
     race_b.scope.account = &upper_case_account;
     let (a, b) = tokio::join!(
-        reserve_account_risk(&store, &client, &race_a),
-        reserve_account_risk(&store, &client, &race_b),
+        reserve_account_risk(&store, &client, &race_a, no_transfers),
+        reserve_account_risk(&store, &client, &race_b, no_transfers),
     );
     let a = a.unwrap();
     let b = b.unwrap();
@@ -1561,7 +1564,9 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     } else {
         (&race_b, &race_a)
     };
-    let refused = reserve_account_risk(&store, &client, loser).await.unwrap();
+    let refused = reserve_account_risk(&store, &client, loser, no_transfers)
+        .await
+        .unwrap();
     assert_eq!(
         refused.decision,
         PortfolioDecision::Blocked {
@@ -1574,7 +1579,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
             .unwrap()
     );
     assert!(
-        reserve_account_risk(&store, &client, winner)
+        reserve_account_risk(&store, &client, winner, no_transfers)
             .await
             .unwrap()
             .reservation_installed
@@ -1683,7 +1688,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     baseline.limits.max_daily_loss_pct = 0.05;
     let baseline_equity = client.account_snapshot().await.unwrap().account_value;
     assert!(
-        reserve_account_risk(&store, &client, &baseline)
+        reserve_account_risk(&store, &client, &baseline, no_transfers)
             .await
             .unwrap()
             .reservation_installed
@@ -1692,7 +1697,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     baseline.reservation_id = "daily-later";
     baseline.scope.bot_name = "another-bot";
     assert_eq!(
-        reserve_account_risk(&store, &client, &baseline)
+        reserve_account_risk(&store, &client, &baseline, no_transfers)
             .await
             .unwrap()
             .decision,
@@ -1700,6 +1705,54 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
             reason: "account_daily_loss_limit"
         }
     );
+
+    // Venue transfers count only after the stored baseline observation: a
+    // withdrawal recorded after it explains the equity drop, and the ledger is
+    // queried from the baseline time, not from midnight.
+    let window_account = format!("window-{suffix}");
+    let mut window = request("window-open", 10.0);
+    window.scope.account = &window_account;
+    window.limits.max_daily_loss_pct = 0.05;
+    client.set_equity(baseline_equity);
+    client.set_now(Timestamp(mock_now as u64));
+    assert!(
+        reserve_account_risk(&store, &client, &window, no_transfers)
+            .await
+            .unwrap()
+            .reservation_installed
+    );
+    let later = mock_now + 1_000;
+    client.set_now(Timestamp(later as u64));
+    client.set_equity(baseline_equity * Decimal::new(9, 1));
+    window.reservation_id = "window-later";
+    window.now_ms = later;
+    let queried = std::sync::Mutex::new(None);
+    let withdrawal = baseline_equity * Decimal::new(-1, 1);
+    let decision = reserve_account_risk(&store, &client, &window, async |start, end| {
+        *queried.lock().unwrap() = Some((start, end));
+        Ok(withdrawal)
+    })
+    .await
+    .unwrap()
+    .decision;
+    assert_eq!(decision, PortfolioDecision::Allowed);
+    assert_eq!(*queried.lock().unwrap(), Some((mock_now + 1, later)));
+    window.reservation_id = "window-unavailable";
+    assert_eq!(
+        reserve_account_risk(&store, &client, &window, async |_, _| {
+            Err(exchange_port::ExchangeError::Transport {
+                message: "ledger down".into(),
+            })
+        })
+        .await
+        .unwrap()
+        .decision,
+        PortfolioDecision::Blocked {
+            reason: "account_transfers_unavailable"
+        }
+    );
+    client.set_now(Timestamp(mock_now as u64));
+    client.set_equity(baseline_equity);
 
     // Whole-settings concurrency guard and runtime publication preserving settings.
     let settings_bot = format!("settings-{suffix}");
@@ -2903,14 +2956,25 @@ mod qualification_mocks {
                 .account_snapshot()
                 .await
                 .map_err(|error| error.to_string())?;
-            let start_equity = self
-                .daily_start_equity
-                .lock()
-                .unwrap()
-                .unwrap_or_else(|| snapshot.account_value.as_f64());
+            let as_of = i64::try_from(snapshot.as_of.0).unwrap();
+            // Mirror the account guard: a configured baseline is adjusted by
+            // the venue transfers recorded after it; without one the current
+            // snapshot is the baseline and no transfer applies.
+            let configured_start = *self.daily_start_equity.lock().unwrap();
+            let (start_equity, transfers) = match configured_start {
+                Some(start) => match venue.net_transfers_between(0, as_of).await {
+                    Ok(transfers) => (start, transfers.as_f64()),
+                    Err(_) => {
+                        return Ok(risk_engine::PortfolioDecision::Blocked {
+                            reason: "account_transfers_unavailable",
+                        })
+                    }
+                },
+                None => (snapshot.account_value.as_f64(), 0.0),
+            };
             Ok(risk_engine::evaluate_account_risk_at(
                 &risk_engine::PortfolioSnapshot {
-                    account_value_usd: start_equity,
+                    account_value_usd: snapshot.account_value.as_f64(),
                     margin_used_usd: snapshot.margin_used.as_f64(),
                     notional_usd: snapshot.notional.as_f64(),
                     unrealized_pnl_usd: snapshot.unrealized_pnl.as_f64(),
@@ -2923,7 +2987,7 @@ mod qualification_mocks {
                 request.margin_usd,
                 &request.limits,
                 Some(start_equity),
-                request.daily_net_transfers_usd,
+                transfers,
                 request.now_ms,
                 request.max_snapshot_age_ms,
                 request.max_clock_skew_ms,
@@ -3955,10 +4019,7 @@ mod qualification_mocks {
         )
         .await
         .expect_err("ledger lookup failure must block the entry");
-        assert!(
-            error.contains("account transfer ledger lookup failed"),
-            "{error}"
-        );
+        assert!(error.contains("account_transfers_unavailable"), "{error}");
         let state = venue.state.lock().unwrap();
         assert_eq!(state.position, Decimal::ZERO);
         assert!(!state

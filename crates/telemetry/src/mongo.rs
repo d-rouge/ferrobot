@@ -103,6 +103,14 @@ pub struct AccountReservationRecord {
     pub expires_at_ms: i64,
 }
 
+/// First verified account value of a UTC day and the venue time it was
+/// observed at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccountDailyBaseline {
+    pub equity_usd: f64,
+    pub as_of_ms: i64,
+}
+
 /// Ownership of one account-risk operation. Tokens are unique even when two
 /// attempts concern the same reservation.
 pub struct AccountRiskLock {
@@ -748,33 +756,54 @@ impl MongoStore {
 
     /// Keep the first verified account equity for each UTC day, shared across
     /// all bots on the account and preserved across process restarts.
+    /// Record, once per account and UTC day, the first verified account value
+    /// and the venue time it was observed at. Later calls return the stored
+    /// baseline unchanged. Account transfers must be measured from
+    /// `as_of_ms` onward: earlier movements are already part of the baseline.
     pub async fn account_daily_equity(
         &self,
         lock: &AccountRiskLock,
         utc_day: &str,
         equity: f64,
+        observed_at_ms: i64,
         now_ms: i64,
-    ) -> Result<f64, StoreError> {
-        if utc_day.is_empty() || !equity.is_finite() || equity <= 0.0 {
+    ) -> Result<AccountDailyBaseline, StoreError> {
+        if utc_day.is_empty() || !equity.is_finite() || equity <= 0.0 || observed_at_ms < 0 {
             return Err(error("invalid account daily equity"));
         }
         let mut session = self.fenced_account_risk_write(lock, now_ms).await?;
         let key = format!("{}:{utc_day}", lock.account_key);
-        let record = self.database.collection::<Document>(ACCOUNT_RISK_DAILY)
+        let record = self
+            .database
+            .collection::<Document>(ACCOUNT_RISK_DAILY)
             .find_one_and_update(
                 doc! { "_id": key },
-                doc! { "$setOnInsert": { "startingEquityUsd": equity, "verifiedAt": DateTime::from_millis(now_ms) } },
+                doc! { "$setOnInsert": {
+                    "startingEquityUsd": equity,
+                    "observedAt": DateTime::from_millis(observed_at_ms),
+                    "verifiedAt": DateTime::from_millis(now_ms),
+                } },
             )
             .return_document(ReturnDocument::After)
             .upsert(true)
             .session(&mut session)
             .await?
             .ok_or_else(|| error("account daily equity is unavailable"))?;
-        let equity = record
+        let equity_usd = record
             .get_f64("startingEquityUsd")
             .map_err(|_| error("account daily equity is invalid"))?;
+        // Baselines written before `observedAt` existed only carry the write
+        // time, which is at or after the snapshot they were taken from.
+        let as_of_ms = record
+            .get_datetime("observedAt")
+            .or_else(|_| record.get_datetime("verifiedAt"))
+            .map_err(|_| error("account daily equity time is invalid"))?
+            .timestamp_millis();
         session.commit_transaction().await?;
-        Ok(equity)
+        Ok(AccountDailyBaseline {
+            equity_usd,
+            as_of_ms,
+        })
     }
 
     /// Insert a TTL reservation idempotently by reservation id. A retry with

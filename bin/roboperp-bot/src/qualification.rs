@@ -488,11 +488,14 @@ impl QualificationPersistence for MongoStore {
         venue: &dyn QualificationVenue,
         request: &AccountGuardRequest<'_>,
     ) -> Result<PortfolioDecision, String> {
-        Ok(
-            reserve_using_snapshot(self, request, async || venue.account_snapshot().await)
-                .await?
-                .decision,
+        Ok(reserve_using_snapshot(
+            self,
+            request,
+            async || venue.account_snapshot().await,
+            async |start_ms, end_ms| venue.net_transfers_between(start_ms, end_ms).await,
         )
+        .await?
+        .decision)
     }
 
     async fn release_entry(
@@ -1039,18 +1042,6 @@ pub async fn run_exchange_entry(
     .await
 }
 
-fn utc_day_start_ms(at_ms: i64) -> Result<i64, String> {
-    let at =
-        chrono::DateTime::from_timestamp_millis(at_ms).ok_or("invalid account observation time")?;
-    let midnight = at
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .ok_or("invalid UTC day start")?
-        .and_utc()
-        .timestamp_millis();
-    Ok(midnight)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_entry_cycle(
     venue: &dyn QualificationVenue,
@@ -1322,15 +1313,6 @@ async fn run_entry_cycle(
     let guard_scope = scope.account_guard_scope(&scope_id);
     let reservation = reservation_id(&scope_id, &entry_cloid.0);
     let guard_now = clock.now_ms();
-    let day_start = utc_day_start_ms(guard_now)?;
-    let daily_net_transfers = venue
-        .net_transfers_between(day_start, guard_now)
-        .await
-        .map_err(|error| format!("account transfer ledger lookup failed: {error}"))?;
-    let daily_net_transfers_usd = daily_net_transfers.as_f64();
-    if !daily_net_transfers_usd.is_finite() {
-        return Err("account transfer total is not finite".into());
-    }
     let guard = AccountGuardRequest {
         scope: guard_scope.clone(),
         reservation_id: &reservation,
@@ -1340,8 +1322,9 @@ async fn run_entry_cycle(
             .ok_or("entry margin overflow")?
             .as_f64(),
         limits: portfolio_limits,
+        // The guard measures venue transfers from the stored daily baseline.
         daily_start_equity_usd: None,
-        daily_net_transfers_usd,
+        daily_net_transfers_usd: 0.0,
         now_ms: guard_now,
         max_snapshot_age_ms: 30_000,
         max_clock_skew_ms: config.max_clock_skew_ms,

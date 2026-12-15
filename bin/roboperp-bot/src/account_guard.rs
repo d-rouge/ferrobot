@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use domain::model::AccountSnapshot;
 use domain::trace::AccountSource;
+use domain::Decimal;
 use exchange_port::{ExchangeError, ExecutionClient};
 use risk_engine::{
     evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision, PortfolioSnapshot,
@@ -45,8 +46,11 @@ pub struct AccountGuardRequest<'a> {
     pub notional_usd: f64,
     pub margin_usd: f64,
     pub limits: AccountRiskLimits,
+    /// Caller-supplied daily baseline. `None` uses the account baseline stored
+    /// for the UTC day and measures transfers from the venue ledger.
     pub daily_start_equity_usd: Option<f64>,
-    /// Signed net external transfers since the daily baseline (inflows positive).
+    /// Signed net external transfers since a caller-supplied baseline
+    /// (inflows positive). Ignored when the stored baseline is used.
     pub daily_net_transfers_usd: f64,
     pub now_ms: i64,
     pub max_snapshot_age_ms: i64,
@@ -69,18 +73,29 @@ pub fn reservation_id(scope_id: &str, signal_id: &str) -> String {
 }
 
 /// Evaluate and reserve account-wide risk for an exchange client.
+///
+/// `load_transfers(start_ms, end_ms)` returns the signed net external
+/// transfers recorded by the venue ledger in that inclusive window.
 pub async fn reserve_account_risk(
     store: &MongoStore,
     client: &dyn ExecutionClient,
     request: &AccountGuardRequest<'_>,
+    load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, ExchangeError>,
 ) -> Result<AccountGuardOutcome, String> {
-    reserve_using_snapshot(store, request, async || client.account_snapshot().await).await
+    reserve_using_snapshot(
+        store,
+        request,
+        async || client.account_snapshot().await,
+        load_transfers,
+    )
+    .await
 }
 
 pub(crate) async fn reserve_using_snapshot(
     store: &MongoStore,
     request: &AccountGuardRequest<'_>,
     load_snapshot: impl AsyncFnOnce() -> Result<AccountSnapshot, ExchangeError>,
+    load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, ExchangeError>,
 ) -> Result<AccountGuardOutcome, String> {
     if request.reservation_id.is_empty()
         || !request.daily_net_transfers_usd.is_finite()
@@ -104,7 +119,15 @@ pub(crate) async fn reserve_using_snapshot(
         return Ok(outcome);
     };
 
-    let outcome = reserve_locked(store, request, &lock, started, load_snapshot).await;
+    let outcome = reserve_locked(
+        store,
+        request,
+        &lock,
+        started,
+        load_snapshot,
+        load_transfers,
+    )
+    .await;
     let now = elapsed_time(request.now_ms, started);
     let unlocked = store.release_account_risk_lock(&lock).await;
     if let Ok(outcome) = &outcome {
@@ -120,6 +143,7 @@ async fn reserve_locked(
     lock: &AccountRiskLock,
     started: Instant,
     load_snapshot: impl AsyncFnOnce() -> Result<AccountSnapshot, ExchangeError>,
+    load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, ExchangeError>,
 ) -> Result<AccountGuardOutcome, String> {
     let lock_ttl = Duration::from_millis(
         u64::try_from(request.lock_ttl_ms).map_err(|_| "invalid account lock duration")?,
@@ -158,6 +182,7 @@ async fn reserve_locked(
         reservations_before.margin_usd += record.margin_usd;
     }
 
+    let mut daily_net_transfers_usd = request.daily_net_transfers_usd;
     let daily_start = match request.daily_start_equity_usd {
         Some(equity) => Some(equity),
         None if request.limits.max_daily_loss_pct > 0.0
@@ -172,17 +197,37 @@ async fn reserve_locked(
             let observed = chrono::DateTime::from_timestamp_millis(snapshot.as_of)
                 .ok_or("invalid account snapshot time")?;
             if at.date_naive() == observed.date_naive() {
-                Some(
-                    store
-                        .account_daily_equity(
-                            lock,
-                            &at.date_naive().to_string(),
-                            snapshot.account_value_usd,
-                            now,
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?,
-                )
+                let baseline = store
+                    .account_daily_equity(
+                        lock,
+                        &at.date_naive().to_string(),
+                        snapshot.account_value_usd,
+                        snapshot.as_of,
+                        now,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // The stored baseline already contains every transfer up to
+                // its own observation; only later movements adjust the loss.
+                daily_net_transfers_usd = match transfer_window(baseline.as_of_ms, snapshot.as_of) {
+                    None => 0.0,
+                    Some(window) => {
+                        let transfers = match load_transfers(window.start_ms, window.end_ms).await {
+                            Ok(transfers) => transfers,
+                            Err(_) => return Ok(blocked("account_transfers_unavailable")),
+                        };
+                        let signed = if window.reversed {
+                            Decimal::ZERO.checked_sub(transfers)
+                        } else {
+                            Some(transfers)
+                        };
+                        match signed.map(|value| value.as_f64()) {
+                            Some(value) if value.is_finite() => value,
+                            _ => return Ok(blocked("account_transfers_unavailable")),
+                        }
+                    }
+                };
+                Some(baseline.equity_usd)
             } else {
                 None
             }
@@ -197,7 +242,7 @@ async fn reserve_locked(
         request.margin_usd,
         &request.limits,
         daily_start,
-        request.daily_net_transfers_usd,
+        daily_net_transfers_usd,
         now,
         request.max_snapshot_age_ms,
         request.max_clock_skew_ms,
@@ -223,6 +268,31 @@ async fn reserve_locked(
         reservation_installed,
         reservations_before,
         snapshot: Some(snapshot),
+    })
+}
+
+/// Ledger window between the stored daily baseline and the current snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransferWindow {
+    start_ms: i64,
+    end_ms: i64,
+    /// The current snapshot predates the baseline, so the transfers in the
+    /// window are in the baseline but not yet in the snapshot.
+    reversed: bool,
+}
+
+/// Transfers strictly after the earlier observation and up to the later one.
+/// Equal observation times need no ledger lookup.
+fn transfer_window(baseline_as_of_ms: i64, snapshot_as_of_ms: i64) -> Option<TransferWindow> {
+    let (earlier, later, reversed) = match baseline_as_of_ms.cmp(&snapshot_as_of_ms) {
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Less => (baseline_as_of_ms, snapshot_as_of_ms, false),
+        std::cmp::Ordering::Greater => (snapshot_as_of_ms, baseline_as_of_ms, true),
+    };
+    Some(TransferWindow {
+        start_ms: earlier.saturating_add(1),
+        end_ms: later,
+        reversed,
     })
 }
 
@@ -289,4 +359,27 @@ async fn publish_decision(
     let _ = store
         .publish_portfolio_state(request.scope.bot_name, &payload)
         .await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfers_are_counted_only_after_the_stored_baseline_observation() {
+        // Baseline observed at 05:00; movements before it are already in it.
+        let window = transfer_window(5_000, 9_000).unwrap();
+        assert_eq!(
+            (window.start_ms, window.end_ms, window.reversed),
+            (5_001, 9_000, false)
+        );
+        // Snapshot taken just before the baseline another bot recorded.
+        let window = transfer_window(9_000, 8_500).unwrap();
+        assert_eq!(
+            (window.start_ms, window.end_ms, window.reversed),
+            (8_501, 9_000, true)
+        );
+        assert_eq!(transfer_window(7_000, 7_000), None);
+    }
 }

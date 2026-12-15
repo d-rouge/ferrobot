@@ -57,6 +57,7 @@ struct MockState {
     asset_ctxs: std::sync::Mutex<Value>,
     predicted_fundings: std::sync::Mutex<Value>,
     ledger_updates: std::sync::Mutex<Value>,
+    abstraction: std::sync::Mutex<Value>,
     hang_action: std::sync::Mutex<bool>,
     http_status: AtomicU64,
     flood_bbo: std::sync::Mutex<usize>,
@@ -115,6 +116,7 @@ impl MockServer {
                 ]]
             ])),
             ledger_updates: std::sync::Mutex::new(json!([])),
+            abstraction: std::sync::Mutex::new(json!("disabled")),
             hang_action: std::sync::Mutex::new(false),
             http_status: AtomicU64::new(200),
             flood_bbo: std::sync::Mutex::new(0),
@@ -189,6 +191,10 @@ impl MockServer {
 
     fn set_predicted_fundings(&self, fundings: Value) {
         *self.state.predicted_fundings.lock().unwrap() = fundings;
+    }
+
+    fn set_abstraction(&self, mode: &str) {
+        *self.state.abstraction.lock().unwrap() = json!(mode);
     }
 
     fn set_ledger_updates(&self, updates: Value) {
@@ -539,7 +545,7 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
         }
         Some("l2Book") => state.l2_book.lock().unwrap().clone(),
         Some("fundingHistory") => state.funding_rates.lock().unwrap().clone(),
-        Some("userAbstraction") => json!("disabled"),
+        Some("userAbstraction") => state.abstraction.lock().unwrap().clone(),
         Some("webData3") => {
             json!({
                 "userState": {},
@@ -601,7 +607,32 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
             state.asset_ctxs.lock().unwrap().clone()
         ]),
         Some("predictedFundings") => state.predicted_fundings.lock().unwrap().clone(),
-        Some("userNonFundingLedgerUpdates") => state.ledger_updates.lock().unwrap().clone(),
+        Some("userNonFundingLedgerUpdates") => {
+            // Like the venue: inclusive time range, at most 500 entries per page.
+            let start = body.get("startTime").and_then(Value::as_u64).unwrap_or(0);
+            let end = body
+                .get("endTime")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            let updates = state.ledger_updates.lock().unwrap().clone();
+            let page: Vec<Value> = updates
+                .as_array()
+                .map(|updates| {
+                    updates
+                        .iter()
+                        .filter(|update| {
+                            update
+                                .get("time")
+                                .and_then(Value::as_u64)
+                                .is_none_or(|time| (start..=end).contains(&time))
+                        })
+                        .take(500)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!(page)
+        }
         Some("spotMeta") => json!({
             "universe": [{"name":"@7","index":7,"tokens":[12,0]}],
             "tokens": [{
@@ -2998,18 +3029,20 @@ async fn net_transfers_sum_deposits_withdrawals_and_transfers_in_the_utc_window(
         test_config(),
     )
     .expect("adapter");
+    let other = "0x0000000000000000000000000000000000000001";
     server.set_ledger_updates(json!([
         {"time": 500_u64, "hash": "0x0", "delta": {"type": "deposit", "usdc": "999.0"}},
         {"time": 1000_u64, "hash": "0x1", "delta": {"type": "deposit", "usdc": "100.0"}},
-        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "withdraw", "usdc": "40.0", "fee": "1.0"}},
-        {"time": 3000_u64, "hash": "0x3", "delta": {"type": "internalTransfer", "usdc": "10.0", "destination": "0x0000000000000000000000000000000000000001", "fee": "0.5"}},
-        {"time": 4000_u64, "hash": "0x4", "delta": {"type": "internalTransfer", "usdc": "25.0", "destination": TEST_ACCOUNT, "fee": "0.0"}},
+        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "withdraw", "usdc": "40.0", "nonce": 1, "fee": "1.0"}},
+        {"time": 3000_u64, "hash": "0x3", "delta": {"type": "internalTransfer", "usdc": "10.0", "user": TEST_ACCOUNT, "destination": other, "fee": "0.5"}},
+        {"time": 4000_u64, "hash": "0x4", "delta": {"type": "internalTransfer", "usdc": "25.0", "user": other, "destination": TEST_ACCOUNT, "fee": "0.0"}},
         {"time": 6000_u64, "hash": "0x5", "delta": {"type": "deposit", "usdc": "999.0"}}
     ]));
-    // 100 - (40 + 1) - (10 + 0.5) + 25 = 73.5, excluding entries outside [1000, 5000].
+    // Fees are ignored so the adjustment never hides a loss:
+    // 100 - 40 - 10 + 25 = 75, excluding entries outside [1000, 5000].
     assert_eq!(
         adapter.net_transfers_between(1000, 5000).await.unwrap(),
-        Decimal::new(735, 1)
+        Decimal::from(75)
     );
     assert_eq!(
         adapter.net_transfers_between(0, 999).await.unwrap(),
@@ -3017,13 +3050,53 @@ async fn net_transfers_sum_deposits_withdrawals_and_transfers_in_the_utc_window(
     );
     assert!(adapter.net_transfers_between(5000, 1000).await.is_err());
 
-    // Malformed or unknown ledger entries fail closed.
+    // Documented delta shapes without a `usdc` field, transfers to itself and
+    // trading results on a standard account.
     server.set_ledger_updates(json!([
-        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "mystery", "usdc": "10.0"}}
+        {"time": 1000_u64, "hash": "0xa", "delta": {"type": "vaultWithdraw", "vault": other, "user": TEST_ACCOUNT, "requestedUsd": "50.0", "commission": "1.0", "closingCost": "0.0", "basis": "40.0", "netWithdrawnUsd": "49.0"}},
+        {"time": 1001_u64, "hash": "0xb", "delta": {"type": "accountClassTransfer", "usdc": "30.0", "toPerp": false}},
+        {"time": 1002_u64, "hash": "0xc", "delta": {"type": "send", "user": TEST_ACCOUNT, "destination": TEST_ACCOUNT, "sourceDex": "spot", "destinationDex": "", "token": "USDC", "amount": "12.0", "usdcValue": "12.0", "fee": "0.0", "nativeTokenFee": "0.0", "nonce": 1, "feeToken": ""}},
+        {"time": 1003_u64, "hash": "0xd", "delta": {"type": "spotTransfer", "token": "HYPE", "amount": "3.0", "usdcValue": "90.0", "user": other, "destination": TEST_ACCOUNT, "fee": "0.0", "nativeTokenFee": "0.0", "nonce": null, "feeToken": ""}},
+        {"time": 1004_u64, "hash": "0xe", "delta": {"type": "liquidation", "liquidatedNtlPos": "100.0", "accountValue": "5.0", "leverageType": "Cross", "liquidatedPositions": []}},
+        {"time": 1005_u64, "hash": "0xf", "delta": {"type": "subAccountTransfer", "usdc": "7.0", "user": TEST_ACCOUNT, "destination": TEST_ACCOUNT}}
     ]));
-    assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
+    // 49 - 30 + 12 (spot -> perp self send) + 0 + 0 + 0 = 31.
+    assert_eq!(
+        adapter.net_transfers_between(1000, 5000).await.unwrap(),
+        Decimal::from(31)
+    );
+    // On a unified account spot USDC is the equity: class transfers and
+    // self sends are neutral, while USDC spot transfers from others count.
+    server.set_abstraction("unifiedAccount");
     server.set_ledger_updates(json!([
-        {"time": 2000_u64, "hash": "0x2", "delta": {"type": "deposit", "usdc": "not-a-number"}}
+        {"time": 1001_u64, "hash": "0xb", "delta": {"type": "accountClassTransfer", "usdc": "30.0", "toPerp": false}},
+        {"time": 1002_u64, "hash": "0xc", "delta": {"type": "send", "user": TEST_ACCOUNT, "destination": TEST_ACCOUNT, "sourceDex": "spot", "destinationDex": "", "token": "USDC", "amount": "12.0", "usdcValue": "12.0", "fee": "0.0", "nativeTokenFee": "0.0", "nonce": 1, "feeToken": ""}},
+        {"time": 1003_u64, "hash": "0xd", "delta": {"type": "spotTransfer", "token": "USDC", "amount": "8.0", "usdcValue": "8.0", "user": other, "destination": TEST_ACCOUNT, "fee": "0.0", "nativeTokenFee": "0.0", "nonce": null, "feeToken": ""}}
     ]));
-    assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
+    assert_eq!(
+        adapter.net_transfers_between(1000, 5000).await.unwrap(),
+        Decimal::from(8)
+    );
+    server.set_abstraction("disabled");
+
+    // A window with more entries than one venue page is read completely.
+    let many: Vec<Value> = (0..750_u64)
+        .map(|index| json!({"time": 10_000 + index, "hash": format!("0xp{index}"), "delta": {"type": "deposit", "usdc": "1.0"}}))
+        .collect();
+    server.set_ledger_updates(json!(many));
+    assert_eq!(
+        adapter.net_transfers_between(10_000, 20_000).await.unwrap(),
+        Decimal::from(750)
+    );
+
+    // Malformed, unknown or ambiguous USDC entries fail closed.
+    for delta in [
+        json!({"type": "mystery", "usdc": "10.0"}),
+        json!({"type": "deposit", "usdc": "not-a-number"}),
+        json!({"type": "borrowLend", "token": "USDC", "operation": "borrow", "amount": "5.0", "interestAmount": "0.0"}),
+        json!({"type": "accountClassTransfer", "usdc": "5.0"}),
+    ] {
+        server.set_ledger_updates(json!([{"time": 2000_u64, "hash": "0x2", "delta": delta}]));
+        assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
+    }
 }

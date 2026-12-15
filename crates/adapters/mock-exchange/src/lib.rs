@@ -122,6 +122,11 @@ impl MockExchange {
         state.balances.insert(asset.to_string(), amount);
     }
 
+    /// Set the venue time reported by account snapshots.
+    pub fn set_now(&self, now: Timestamp) {
+        self.lock().now = now;
+    }
+
     /// Set the account equity/margin fields.
     pub fn set_equity(&self, equity: Decimal) {
         let mut state = self.lock();

@@ -15,13 +15,12 @@ The Hyperliquid execution adapter is implemented on `hypersdk` with a
 WebSocket-first transport. See `ARCHITECTURE.md` §11.1.1–§11.1.2 for the
 transport policy, the implemented behaviour, and the current open items.
 
-The [Hyperliquid review](REVIEW-HYPERLIQUID.md) tracks broker defects and
-regression criteria. The [Execution Plane review](REVIEW-EXECUTION-PLANE.md)
-covers integration, safety, and parity checks. The
-[provider and risk review](REVIEW-PROVIDER-RISK.md) tracks open findings in the
-`Provider` contract, the Hyperliquid transport and the risk engine. The
-[daily audit plan](AUDIT-PLAN.md) describes how an agent reviews each trading day
-from the recorded decisions.
+The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the testnet
+evidence, the known limits of the provider and risk engine, and the cutover
+checks. The [daily audit plan](AUDIT-PLAN.md) describes how an agent will review
+each trading day from the recorded decisions. The
+[PaperBot audit follow-up](PAPERBOT-AUDIT-FOLLOWUP.md) tracks the open findings
+from the paper database audit.
 
 ### Common provider
 
@@ -104,7 +103,7 @@ The [shared risk contract](RISK-POLICY.md) defines per-bot sizing, the UTC loss 
 
 Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Supply `MONGODB_URI` for a replica set, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
 
-The [risk backlog](RISK-BACKLOG.md) records the acceptance tests and their evidence.
+The [pre-mainnet qualification record](RISK-QUALIFICATION.md) records the testnet evidence; the [checks](#checks) cover the automated tests.
 
 ## Checks
 
@@ -113,6 +112,16 @@ cargo xtask ci          # fmt, clippy, test, roots, layers, gap
 cargo xtask gap         # run the parity comparator (writes gap-report.json)
 cargo xtask roots       # verify crate-root forbid/deny attributes
 cargo xtask layers      # verify dependency layering
+cargo xtask corpus      # run the hostile-input sweep
+cargo xtask regen       # regenerate both traces (needs ../algo-trading/sampleBot built)
+```
+
+The reservation, fencing and takeover tests need an isolated local MongoDB
+replica set and run separately:
+
+```bash
+MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_risk_test?replicaSet=rs' \
+  cargo test --locked --offline -p roboperp-bot --test it -- --ignored
 ```
 
 The trace schema (`trace/v1`) is defined as `serde` types in
