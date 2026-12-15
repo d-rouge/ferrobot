@@ -27,6 +27,7 @@ use risk_engine::{
 };
 use strategies::{
     descriptor_hash, Analysis, Candle as StrategyCandle, EmaAtrPullback, EMA_ATR_DEFAULTS,
+    STRATEGY_ID,
 };
 
 /// 5-minute candle duration in milliseconds.
@@ -34,7 +35,6 @@ const CANDLE_MS: i64 = EmaAtrPullback::ENTRY_INTERVAL_MS;
 /// The deterministic clock anchor, aligned to the 5m grid.
 const BASE: i64 = 1_800_000_000_000;
 const MARKET: &str = "BTC";
-const STRATEGY_ID: &str = "ema-atr-pullback";
 const STOP_ATR_MULTIPLIER: f64 = 1.2;
 const TARGET_R_MULTIPLIER: f64 = 1.5;
 
