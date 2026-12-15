@@ -2378,6 +2378,63 @@ async fn paper_protective_fill_at_decision_time_journals_ohlc_evidence() {
 }
 
 #[tokio::test]
+async fn paper_partial_protective_fill_journals_reduce_with_ohlc_evidence() {
+    let mut config = paper_runtime_config();
+    config.paper.partial_exit_ratio = 0.5;
+    let runtime = PaperRuntime::new(config).unwrap();
+    open_paper_trade(&runtime).await;
+    let opened = runtime.position().expect("open paper trade").quantity;
+    let decision_time = PAPER_ENTRY_CLOSE + PROTECTION_INTERVAL;
+    runtime
+        .feed_candle(
+            "5m",
+            Candle {
+                open_time: PAPER_ENTRY_CLOSE,
+                close_time: decision_time,
+                open: 99.0,
+                high: 101.0,
+                low: 89.0,
+                close: 95.0,
+            },
+            decision_time,
+        )
+        .unwrap();
+    let result = runtime
+        .on_book("partial-stop", &paper_quote(99, 100), decision_time, None)
+        .await
+        .unwrap();
+    let PaperActionOutcome::ProtectionFill {
+        ref journal_event_id,
+        residual_quantity,
+        ..
+    } = result.outcome
+    else {
+        panic!("expected partial protective fill, got {:?}", result.outcome);
+    };
+    assert!(residual_quantity > Decimal::ZERO && residual_quantity < opened);
+    let events = runtime.journal_events();
+    let reduce = events
+        .iter()
+        .find(|event| event.event_id == *journal_event_id)
+        .expect("protective reduce");
+    assert_eq!(reduce.event_type, EventType::Reduce);
+    assert_eq!(
+        reduce.exit_price_source,
+        Some(journal::ExitPriceSource::TradeOhlc)
+    );
+    let candle = reduce
+        .trigger_candle
+        .as_ref()
+        .expect("trigger candle evidence");
+    assert_eq!(candle.close_time.0 as i64, decision_time);
+    assert_eq!(candle.close_time.0, reduce.timestamp.0);
+    assert_eq!(
+        runtime.position().map(|position| position.quantity),
+        Some(residual_quantity)
+    );
+}
+
+#[tokio::test]
 async fn paper_pause_blocks_entries_but_not_protection() {
     let runtime = PaperRuntime::new(paper_runtime_config()).unwrap();
     open_paper_trade(&runtime).await;
