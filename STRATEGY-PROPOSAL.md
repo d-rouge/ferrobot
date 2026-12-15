@@ -600,7 +600,7 @@ Each phase is delivered as small PRs with one concern each (`AGENTS.md` rule 8).
 
 ### Phase 0 — Lock decisions and housekeeping
 
-- Lock §24 decisions 1–6.
+- Lock §24 decisions 1–6 (done: §24.1).
 - Remove the duplicated `STRATEGY_ID` constant in `replay.rs` by using the one in `strategies::descriptor`.
 
 ### Phase 1 — Foundations
@@ -690,14 +690,52 @@ Each phase is delivered as small PRs with one concern each (`AGENTS.md` rule 8).
 | Separate TS/JS evaluator for the GUI | Rejected | Two implementations diverge |
 | Compiled only | Rejected | Every lab iteration would need a release; it cannot meet the import-without-rebuild goal |
 
-## 24. Decisions to lock before implementation
+## 24. Decisions
 
-1. Anchor and checkpoint policy (cadence, storage, restart behaviour).
-2. Indicator specifications for Tier 1, especially the RSI/ADX/CHOP edge cases and VWAP session handling.
-3. Exact contract types and their placement in `domain`.
-4. Action precedence, independence and rejection-feedback semantics.
-5. Trace schema version for non-EMA/ATR strategies.
-6. Dataset format, storage location and validator rules.
+### 24.1 Locked in Phase 0
+
+These decisions are binding for Phases 1–2. Changing one needs a PR that updates this section.
+
+1. **Anchor and checkpoints.**
+   - The anchor is `activation_candle - history_bars` on the primary timeframe. For each secondary timeframe it is the last candle that closed at or before that point. The anchor is recorded in settings, journal and trace.
+   - **Checkpoint cadence:** a checkpoint is written after every step that emits an action, every 12 primary candles, and on graceful shutdown.
+   - **Storage:** MongoDB collection `strategy_checkpoints`, written under the active lease and keyed by `(activation_id, candle_id)`. Each record holds the state hash, the canonical serialized state and the engine version. The latest 3 are kept per activation.
+   - **Restart:** restore the latest checkpoint whose hash verifies and whose engine version matches, then fold forward over the missing candles. Otherwise replay from the anchor. If the candles needed are unavailable, the strategy is `not_ready`: entries are blocked while protection and risk reviews continue. The runtime never re-anchors silently.
+   - The candle cache keeps only the required bars plus one hour, so checkpoints are the normal restart path. Replay from the anchor relies on the persisted candles (decision 6).
+2. **Tier 1 indicator specifications** are those in §9.3 and §9.6, including these edge cases:
+   - **RSI:** `avg_loss = 0` gives 100; both averages zero gives 50.
+   - **DMI:** equal up and down moves give 0 for both `+DM` and `-DM`. For DX, `+DI + -DI = 0` gives 0.
+   - **CHOP:** a zero range gives *missing*.
+   - **Standard deviation:** population, computed in two passes.
+   - **VWAP:** `hlc3` source; volume is the venue candle volume in base units; reset at 00:00 UTC computed with `chrono`. An incomplete session starts from its first candle, and zero cumulative volume gives *missing*. A gap inside the session is a data error.
+   - The existing `ema/v1` and `atr/v1` keep their current semantics bit-for-bit.
+3. **Contract types** live in a new `domain::strategy` module: `StepInput`, `Decision`, `Action`, `TradeContext`, `PendingEntryContext`, `RecentTradeSummary`, `StrategyCapabilities`, `StrategyDescriptor` and `StrategyIdentity`.
+   - Prices and indicator values in these types are `f64`, as in the strategy math. The runtime converts them to `Decimal` with instrument tick rounding at the risk boundary, as it does today.
+   - Stop and target specifications are domain types (`StopSpec::{Price, Distance}`, `TargetSpec::{Price, RiskMultiple}`). The runtime maps them to `risk_engine::StopLoss`/`TakeProfit`, because `domain` (L0) cannot depend on `risk-engine` (L2).
+4. **Action semantics** are as in §10.3:
+   - Precedence: `Exit` > `Reduce` > `UpdateProtection` > `CancelEntry` > `Enter`.
+   - At most one action of each kind per decision. Incompatible combinations are validation errors, recorded and not executed.
+   - Each action is validated and executed independently through risk/safety.
+   - Rejections reach the strategy in the next `StepInput.rejections`.
+   - Actions are idempotent per `(activation_id, candle_id, action kind)`.
+   - Protection updates are monotonic.
+5. **Trace schema.**
+   - `trace/v1` is frozen for the EMA/ATR parity strategy.
+   - Every other strategy writes `trace/v2`, a superset of v1 that adds:
+     - a strategy identity block: content hash, parameter hash, descriptor hash, engine version, anchor;
+     - per-step decisions with bounded diagnostics;
+     - state hashes at checkpoints.
+   - The comparator supports both versions. A v2 trace never claims parity with the `sampleBot` oracle.
+6. **Datasets.**
+   - **MVP format:** NDJSON, one file per `(market, timeframe, source, UTC day)`, plus a `manifest.json`. The manifest holds the sha256 of each file, the covered range, the source, the validator version and the detected gaps.
+   - **Dataset identity:** the sha256 of the canonical manifest.
+   - **Storage location:** `datasets/`, gitignored, for local runs.
+   - **Validator rules:** the same OHLC validation as `market-data`; finite values; `volume >= 0`; strictly increasing, contiguous `open_time` on the timeframe grid; gaps reported, never filled.
+   - The audit plan's `audit_candles` (AUDIT-PLAN §4.1) uses the same record shape, so audited days can be exported as lab datasets.
+   - Parquet can replace NDJSON later without changing the dataset identity rules.
+
+### 24.2 Still open
+
 7. Lab fill-model defaults (slippage, post-only queue assumption, fees).
 8. Package schema for L1, signing scheme and key-management model.
 9. Qualification gate thresholds.
