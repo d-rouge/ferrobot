@@ -336,6 +336,10 @@ pub struct ReconStatePayload {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorShape {
     Transport,
+    /// The request may have reached the venue but no definitive outcome is known.
+    Ambiguous,
+    /// The venue reply did not match the expected protocol.
+    Protocol,
     #[serde(rename = "http_5xx")]
     Http5xx,
     RateLimit,

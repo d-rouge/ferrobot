@@ -5,11 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Hyperliquid adapter: REST, WebSocket, EIP-712 signing"
+description = "Hyperliquid adapter on hypersdk: WebSocket-first transport, EIP-712 signing, reconnect handling"
 
 [dependencies]
 domain = { workspace = true }
 exchange-port = { workspace = true }
+hypersdk = { workspace = true }
+futures = { workspace = true }
+url = { workspace = true }
+rust_decimal = { workspace = true }
+sha2 = { workspace = true }
+secrecy = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+paper-venue = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+sha1 = "0.10"
+base64 = "0.22"
 
 [lints]
 workspace = true

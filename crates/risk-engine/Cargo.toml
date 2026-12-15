@@ -10,6 +10,8 @@ description = "Pre-trade checks and the account-wide portfolio guard"
 [dependencies]
 domain = { workspace = true }
 exchange-port = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true

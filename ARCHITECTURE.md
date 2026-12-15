@@ -5,7 +5,7 @@ This document defines the structure of the repository dedicated to trading-bot e
 The goal of the architecture is twofold:
 
 1. Keep strategy logic, risk management, execution safety, and telemetry to MongoDB/Controller **completely broker-independent**, so a new exchange (DEX or CEX) is added by implementing one isolated adapter and validating it through a standardized contract-test suite.
-2. **Reach functional parity with the existing NestJS `sampleBot`** before any cutover. The current system's value is concentrated in its execution-safety invariants, funding accounting, paper-fill model, journal/event-sourcing, and the controller contract — not in the broker trait itself. This document therefore treats those as first-class requirements, not implementation details, and specifies them explicitly so the Rust port does not silently regress them.
+2. Verify execution safety, funding accounting, fills, event sourcing and the controller contract before cutover. Keep deterministic replay against the original NestJS SampleBot to detect regressions in historical execution behavior. Qualify changes to risk decisions against the [Rust risk policy](RISK-POLICY.md).
 
 > **Language note:** this repository is maintained in English. This document replaces the earlier Italian draft and is the source of truth.
 
@@ -42,7 +42,7 @@ roboperp-engine/
 ├── crates/
 │   ├── domain/                   # Normalized domain types (Order, Position, Balance, Candle,
 │   │                             #   Symbol, Fill, FundingCharge, AccountSnapshot, TradeEvent)
-│   ├── exchange-port/            # Async traits (ExecutionClient, MarketDataStream)
+│   ├── exchange-port/            # Provider, ExecutionClient, MarketDataStream and contract tests
 │   │                             #   + Contract Test Suite + shared error taxonomy
 │   ├── safety/                   # Execution safety state machine (intent, ownership, reconciliation,
 │   │                             #   scope guard, quantity, runtime state)
@@ -54,7 +54,7 @@ roboperp-engine/
 │   ├── strategies/               # Pure strategy logic + JSON Schema validation + catalog
 │   ├── telemetry/                # MongoDB client (bots, bot_events, heartbeat) + internal HTTP API
 │   └── adapters/                 # Broker-specific implementations
-│       ├── hyperliquid/          # Hyperliquid (REST + WebSocket + EIP-712 signing)
+│       ├── hyperliquid/          # Hyperliquid (hypersdk WebSocket-first transport + EIP-712 signing)
 │       └── mock-exchange/        # In-memory adapter for contract tests and E2E
 └── bin/
     └── roboperp-bot/             # Entrypoint: reads .env, instantiates adapter + engine
@@ -109,7 +109,12 @@ The domain types must cover the full execution surface, not just order/position/
 
 ## 3. Broker Contract (`crates/exchange-port`)
 
-Every adapter implements two traits. The trait below is a superset of the current `ExecutionVenue` interface; the original generic `place_order`/`get_account_state` surface is preserved but expanded so the safety layer can rely on the same guarantees it has today.
+The public session implements [`Provider`](crates/exchange-port/src/provider.rs),
+which extends `MarketDataStream` and returns an `ExecutionClient` through
+`execution()`. The two lower-level interfaces below can also be used independently
+by mocks and simulators. Use the [Rust declarations](crates/exchange-port/src/traits.rs)
+for exact signatures and the [implementation checklist](#14-checklist-for-adding-a-new-broker)
+for the complete session contract.
 
 ```rust
 #[async_trait]
@@ -228,7 +233,8 @@ pub trait MarketDataStream: Send + Sync {
 
 Every adapter maps broker errors into a shared enum that distinguishes:
 
-* **Retryable** — rate limit (`429`, exhausted), transport error without a response, venue `5xx`, transient network failure.
+* **Retryable** — rate limit (`429`, exhausted), transport, protocol or venue `5xx` errors for safe reads or provably undelivered requests.
+* **Ambiguous** — a write may have arrived. Enter `SUBMISSION_UNKNOWN`, reconcile by the original client ID and do not submit a replacement intent.
 * **Fatal** — insufficient margin, invalid order/parameter, malformed strategy input, other `4xx`.
 
 This taxonomy is what lets the evaluation/execution layer classify a failure by **shape, not message text**. In the current system the market-data adapter rewrites every failure as `Hyperliquid request failed (<label>)`; the port must persist the **cause chain and the classification** in `bot_events`, otherwise an order-book outage and a bad request look identical. Fatal errors consume the candle; retryable errors are retried inside the validity window only.
@@ -261,6 +267,47 @@ This is the critical section. These invariants exist today in `sampleBot/src/saf
 * It verifies protective coverage: the open venue position must be matched by open protective orders; a missing or stale protection is a safety event.
 * A venue read failure during reconciliation does **not** derive state from the journal; it reports the unverified condition and alerts.
 
+### Exit protection and connection loss
+
+Every open position requires a protective stop. An entry can also request a resting take-profit order. Strategies can emit a separate `StrategyExit` for an existing trade when a configured condition occurs on a closed candle, such as an adverse moving-average crossover. The signal identifies the trade, position side, and candle close. The executor uses a reduce-only IOC against the closing side of the book. A `CLOSE` or `REDUCE` journal event records the resulting fill with reason `STRATEGY`. The protective stop stays in place through a strategy exit, including for any residual position after a partial fill.
+
+In live mode the venue evaluates native protective triggers. A live strategy exit requires the durable intent, fencing and reconciliation invariants above. The Rust paper venue simulates strategy exits using the book after checking the closed candle history for any earlier or simultaneous protective trigger. After the journal records a partial fill, the caller can continue the same exit against the residual using the preceding order ID. Retrying an attempt returns its recorded fill.
+
+**Invariant: no unverified naked exposure.** Every confirmed entry fill MUST be followed by either confirmed protection or a reduce-only close. The engine MUST verify coverage of the required stop and any configured resting target before continuing normal operation. Opening an entry and placing its protection are two venue operations, so the interval between the fill and the protection confirmation is itself a safety-critical state.
+
+The required sequence is:
+
+1. Persist the durable intent before the entry IOC (S1).
+2. Submit the IOC. A possibly delivered request with no definitive reply becomes `SUBMISSION_UNKNOWN` and is reconciled by `client_order_id`; it is never resubmitted (S2).
+3. After a confirmed fill, place stop and target and confirm that **both legs are visible among the venue's open orders**. A batch acknowledgement alone is not proof of coverage.
+4. If coverage cannot be confirmed, treat the position as `Unprotected` or `DegradedProtected`: block new entries, alert, retry protection inside the validity window, and otherwise submit a reduce-only close. A confirmed fill without confirmed protection is an emergency, not a warning.
+5. After a partial protective fill (`REDUCE`), place protection for the residual with a new generation of client order IDs. Keep the previous IDs for reconciliation until the residual is confirmed protected.
+6. Run reconciliation independently of candles and Play. Derive exposure from the venue position plus open protective orders, never from the journal alone (S5).
+
+The reconciliation states map to operator-visible conditions as follows:
+
+| Condition | State | Required behaviour |
+|---|---|---|
+| Venue position and both protective legs verified | `PROTECTED` | Normal operation. |
+| Stop present, target missing | `DEGRADED_PROTECTED` | Block entries, alert, restore the missing leg; flatten if it cannot be restored. |
+| Position open with no registered protection | `UNPROTECTED` | Block entries, alert, place protection immediately; if that fails, reduce-only close. |
+| Venue or protective-order read failed | `UNVERIFIED` | Block entries, alert, retry the read; never derive flat from the journal. |
+| Venue flat while the journal position is still open | `FLAT` with accounting pending | Do not treat the trade as closed until the journal is reconciled. |
+| Venue and journal size or sign differ beyond tolerance | `DIVERGED` | Block entries, alert, reconcile before any new action. |
+
+**Connection and API failure.** The retry decision is made by error shape, not message text:
+
+* A request that was definitely not delivered MAY be retried inside the validity window.
+* A request that may have reached the venue without a definitive reply is `Ambiguous`. It is not retryable; it becomes `SUBMISSION_UNKNOWN`, blocks new entries for that intent, and is resolved by reconciling fills and order status by `client_order_id`.
+* Retryable reads (`Transport`, `RateLimit`, venue `5xx`, `Protocol`) use bounded backoff. Fatal errors (`Http4xx`, `InsufficientMargin`, `InvalidOrder`, `MalformedInput`) consume the candle and do not retry.
+* If the venue is unreachable and protection was already confirmed, the native stop/target remain the position's defence and the venue can close it without the bot. If protection was not confirmed, the engine MUST keep the exposure `UNVERIFIED` or `UNPROTECTED`; it MUST NOT assume the position is flat.
+* `/health` reports readiness plus verified exposure and stays not-ready while exposure or coverage is unverified; `/live` continues to report process liveness.
+* An emergency cancel removes protective orders. It MUST NOT be used while a position is open unless it is paired with a reduce-only close, because it creates naked exposure.
+
+**Paper venue.** Paper exits follow the same rule with simulated triggers: closed-candle OHLC is checked against the stop/target, a partial exit records `REDUCE` and requires a new protection generation for the residual, unreadable exit history blocks entries, and a journal position that outlives the candle window is reported as accounting pending or unverified rather than flat.
+
+The operational exchange binary and qualifier share durable intents and exchange-first reconciliation. The binary reviews book updates and runs a watchdog independently of strategy candles and Play/Pause. Checkpoints bind risk and safety state to the current MongoDB lease and revision. The [risk backlog](RISK-BACKLOG.md) records the qualification evidence for the shared path.
+
 ### Scope guard
 
 Controller scope changes require: flat journals in every market/mode, no unresolved intent, a fresh flat safety snapshot, and exchange-verified zero position and open orders. The bot applies the same cross-scope guard to entries. Quantity comparisons use half a quantum.
@@ -275,15 +322,19 @@ Two layers, mirroring the current system.
 
 Before any order reaches the venue, enforce: max drawdown, leverage cap, global exposure, spread limit, and ATR/price limits. Any violation pauses entries **before sizing**. Optional notional, margin, drawdown, spread, and ATR/price limits pause entries before sizing.
 
+The [per-bot perpetual risk contract](RISK-POLICY.md) defines UTC opening equity, settled funding, entry sizing and event-driven review while exposed. The entry budget is the smallest of the configured fraction of the bot's current operating balance, the daily loss limit and the remaining daily loss budget. Leverage determines the margin requirement. Sizing includes estimated fees, slippage and the funding reserve. The entry signal supplies an absolute stop price or a distance from the entry price. A take profit is optional and may be specified as an absolute price or a multiple of the stop distance. A strategy may use ATR to calculate the stop distance.
+
+Cooldown counts complete closed bars of the strategy's entry timeframe after the last position close. The entry signal supplies this timeframe and its candle boundaries. The v1 parity scenario uses the reference pre-trade policy and the EMA/ATR strategy's five-minute entry timeframe with a fixed target.
+
 ### 5.2 Account-wide portfolio guard (exchange-only)
 
 This guard is **exchange-only** and must be reproduced exactly:
 
-1. Read `clearinghouse_state` (account value, margin, notional, positions, unrealized P&L).
-2. Take a short MongoDB mutex.
-3. Sum unexpired in-flight reservations (TTL).
+1. Take a short MongoDB mutex scoped to venue, network and account.
+2. Read and verify fresh `clearinghouse_state` (account value, margin, notional, positions, unrealized P&L) and the account's first verified equity for the UTC day.
+3. Sum unexpired in-flight reservations under the mutex.
 4. Enforce `MAX_ACCOUNT_NOTIONAL_USD`, `MAX_MARGIN_UTILIZATION`, `MAX_ACCOUNT_OPEN_POSITIONS`, `MAX_ACCOUNT_DAILY_LOSS`.
-5. Insert a TTL reservation on success.
+5. Insert a TTL reservation in the fenced majority transaction. Release it after verified reconciliation or expiry.
 6. A venue read failure **blocks entries**.
 
 `/status.portfolio` reports the last decision. A passing check is a gate, not a loss cap; a paper snapshot is never treated as exchange evidence. Query `user_abstraction` before interpreting balances: the unified account shares collateral between spot and perpetuals, and a zero perpetual `withdrawable` can coexist with usable unified USDC. Respect both holds and maintenance availability without double subtraction or counting shared funds twice.
@@ -402,30 +453,122 @@ Four independent layers, in increasing fidelity.
 
 ### 11.1 Contract tests (per broker)
 
-The shared suite in `crates/exchange-port/src/contract_tests.rs` validates adapter mechanics against testnet (or a mock server in CI):
+Production readiness is per provider, network and advertised market. All
+applicable gates below are mandatory. A missing testnet run is **unverified**,
+not a pass. Never use real funds for qualification.
+
+1. Implement `exchange_port::Provider` and run `run_provider_tests` against a
+   local translation of **provider-v1**. The shared data in `contract_tests.rs`
+   specifies HYPE/USDC cash, BTC perpetual, maker rebate, different taker
+   rates, negative hourly funding and three 5-minute closes. Verify identity,
+   failed selection atomicity, market-specific costs, exact depth and ordering.
+   The Hyperliquid harness adds sparse spot indices, a non-first funding
+   context, out-of-order and duplicate bars, an open bar, wrong-symbol data,
+   gaps, stale tails and excessive depth.
+2. Prove execution semantics below with the shared suite or a venue-specific
+   harness. Include long/short side inversion, adverse and favorable slippage,
+   partial fills, missing protection legs, rejected leverage, spot inventory
+   holds and simulation without signed requests. An unsupported capability
+   must be advertised as such and rejected before submission.
+3. Inject socket loss with a pending read and a pending write, HTTP 429,
+   slow consumers, reconnect without fresh closed bars and an unrecoverable
+   gap. Require bounded work, no duplicate writes or bars, contiguous recovery
+   or explicit degradation. Require fmt, clippy, tests, roots and layers.
+4. On an explicitly authorized isolated testnet account verify account/agent
+   binding and repeat the supported trading lifecycle for every enabled
+   product. Verify fills, fees, open protections and cancellations from venue
+   evidence and prove cleanup against the starting inventory. Local fixtures
+   alone cannot certify a venue.
+
+The separate `run_all_execution_tests` suite in `crates/exchange-port/src/contract_tests.rs` **submits and cancels orders**. Run it against a compatible isolated mock, never a production account. Its scenarios are:
 
 1. **Auth and account state** — credentials valid, `get_account_state()` coherent (`equity >= 0`), network actually Testnet/Mainnet (guards against accidental real-account sends).
 2. **Instrument normalization and precision** — valid `tick_size`/`step_size`, correct price/quantity rounding without venue precision errors.
-3. **Limit order lifecycle** — place a far-from-market limit, verify active, cancel, verify gone.
+3. **Resting order lifecycle** — place a protective pair, verify visibility, cancel by venue and client ID, verify removal.
 4. **Idempotency and `client_order_id`** — the adapter associates the bot's `client_order_id` with the venue order, allowing tracking across disconnects.
 5. **Market order and position sync** — place a minimum-size market order, verify `get_positions()` reflects it, close with `reduce_only = true`, verify flat.
 6. **Emergency stop** — `cancel_all_orders()` removes all open orders with one call.
-7. **Market data stream continuity** — subscribe, verify `domain::Candle` delivery, exercise reconnection.
+7. **Subscription** — verify subscription creation. The adapter must separately test actual delivery, continuity and reconnection.
 
-Example adapter test entry point (`crates/adapters/hyperliquid/tests/contract.rs`):
+The suite is currently exercised against `mock-exchange` in CI. Some of its assumptions are mock-specific (a synthetic quote around the mock price, a `min_order_size` that also satisfies the venue notional minimum, and `is_position_tpsl: true`). The Hyperliquid adapter therefore has a dedicated live test (§11.1.1) for the real venue; parameterizing the shared suite for quote-following venues is tracked in §11.1.2.
+
+Example adapter test entry point (`crates/adapters/hyperliquid/tests/it/main.rs`):
 
 ```rust
 #[tokio::test]
-#[ignore = "Requires testnet credentials in .env"]
-async fn verify_hyperliquid_contract() {
-    let client = HyperliquidAdapter::from_env().expect("missing testnet config");
-    exchange_port::contract_tests::run_all_execution_tests(&client, Symbol::from("BTC-PERP")).await;
+#[ignore = "requires testnet credentials"]
+async fn hyperliquid_testnet_roundtrip_places_protects_and_closes() {
+    let adapter = HyperliquidAdapter::new(account, secret, true, "BTC").expect("testnet config");
+    // one protected IOC, fills by cloid, position TP/SL, cancel, reduce-only close, flat.
+    live_roundtrip(&adapter, &Symbol::from("BTC")).await.expect("roundtrip");
 }
 ```
 
+### 11.1.1 Hyperliquid transport policy
+
+The Hyperliquid adapter uses the [`hypersdk`](https://github.com/infinitefield/hypersdk) crate for the wire protocol (EIP-712 signing, typed responses, HTTP and WebSocket clients). Transport is **WebSocket-first**:
+
+- account state, orders, fills, funding, order-book reads, signed actions and market-data subscriptions go over the socket (`post` requests and channel subscriptions);
+- provider metadata (`meta`/`spotMeta`), fees and funding use WebSocket-first info requests; low-level SDK metadata helpers remain HTTP;
+- reads retry on a bounded exponential backoff and fall back to HTTP `/info`; signed actions fall back to `/exchange` by resending the *same* signed body, so a retry cannot double-execute (the venue rejects a replayed nonce);
+- `hypersdk` owns the inner reconnect loop (capped backoff plus ping/pong); the adapter supervisor rebuilds the socket when the event stream ends or live requests keep timing out, fails in-flight requests explicitly on disconnect instead of hanging, and replays subscriptions across reconnects. `hypersdk` already replays subscriptions on its internal reconnect; the supervisor re-registers them only because a full rebuild creates a fresh socket with an empty subscription set.
+- A signed action that may have been delivered but whose reply was lost becomes `ExchangeError::Ambiguous`: it is never resent with a fresh nonce; the queued socket command is dropped by rebuilding the connection and the caller reconciles by `cloid`. A read that loses its reply is retried safely.
+- In-flight work is bounded by read/action semaphores (actions keep a reserve), a pending-request cap, a route cap and bounded per-route buffers; every logical operation has one deadline, retry backoff carries bounded jitter, and a weighted token bucket (`webData3` counts 20, other info 2, actions 1) throttles requests proactively before the venue returns 429.
+- The candle stream seeds from `candleSnapshot`, fills gaps and reconnects to a contiguous series, deduplicates by open time, and exposes `MarketDataState` (`Connecting`/`Live`/`GapFilling`/`Degraded`/`Closed`). An unresolved gap closes the stream instead of delivering a silent hole.
+- Quotes validate coin, freshness, ordering, positive prices and crossed books; prices are rounded with the venue `PriceTick` (5 significant figures plus the size-decimal cap) in `Decimal`, and trigger stop/target are validated and rounded separately from the IOC band.
+- Account reads verify the abstraction mode (a failed lookup is an error, not "standard"), reject `PortfolioMargin`, and detect HIP-3 exposure through `webData3` and reject it instead of silently returning a main-DEX-only snapshot. Unified equity is `spot USDC + perp unrealized P&L`, with `hold` subtracted exactly once.
+- Nonces are allocated per (network, signer) for the whole process; running two processes with the same signer remains an operational exclusivity requirement.
+- `ConnectionHealth` exposes connects/disconnects/reconnects/HTTP fallbacks/pending requests/last error for telemetry.
+- fill windows are paginated with deduplication; a full page is no longer "no fills", and fill totals are checked against the order size and fee token.
+
+Tuning is exposed through `ConnectionConfig` (request timeout, connect wait, retry count and backoff bounds, HTTP fallback, reconnect delays, forced-rebuild threshold, TCP connect timeout, operation deadline, in-flight/pending/route limits) and `Endpoints` (custom node/proxy/test server, `ws://` included).
+
+Dependency: `hypersdk = "0.4"` (workspace), which requires Rust 1.94.1+; the workspace `rust-version` tracks that.
+
+This behaviour is covered by `crates/adapters/hyperliquid/tests/it/main.rs`, which runs a local WebSocket and HTTP server and exercises connect, post/reply correlation, subscription replay, forced reconnect, disconnect failure, HTTP fallback, subscription errors, signed actions and IOC placement.
+
+Account semantics follow §5: a unified account keeps its collateral on the spot ledger, so `equity = spot USDC total + perp unrealized P&L`, `withdrawable = spot total - spot hold`, and the perp `accountValue`/`hold` is never counted twice. A failed `userAbstraction` lookup is an error, not evidence of a standard account. The agent key signs; every account query uses the owning account address, and `testnet_check` verifies that the key derives the configured agent address.
+
+### 11.1.2 Hyperliquid status and known limitations
+
+**Hyperliquid testnet, 2026-12-14.** Both explicitly requested runs passed.
+These are observations, not prices, fees or timings to assert in future tests.
+
+| Product and test | Observed result | Final venue evidence |
+| --- | --- | --- |
+| BTC perpetual, [protected round trip](crates/adapters/hyperliquid/tests/it/main.rs) | Started flat with no BTC orders. Set 1x, opened a long IOC, reconciled the client ID, checked margin and positions, verified both reduce-only triggers, cancelled them and closed reduce-only. | Zero BTC position and no open BTC orders. The triggers were cancelled, not fired. |
+| HYPE/USDC cash, [spot round trip](crates/adapters/hyperliquid/tests/it/provider.rs) | Bought 0.13 HYPE at 100.99 and sold 0.12 at 99.98 USDC. Reconciled both fills; fees were 0.00919009 and 0.00839832 USDC equivalent. | No open orders for the pair. Inventory increased by 0.009909 HYPE, below the 0.01 HYPE lot. This is not a zero balance. |
+
+The spot test caps the buy at 15 testnet USDC including the price band and
+estimated taker fee. It sells only the newly available quantity rounded down
+to a whole lot. Cash spot has no funding, leveraged shorts or native reduce-only
+position TP/SL. On any failed run, inspect orders, fills and inventory before
+retrying; do not assume cleanup succeeded. The [run commands](README.md#hyperliquid-adapter-quick-start)
+select one product at a time.
+
+Disconnects, ambiguous writes, gap recovery, the 5,000-bar history limit and
+keyless paper routing were exercised locally, not by these live runs. Passing
+both round trips does not qualify every pair or authorize mainnet.
+
+The [Hyperliquid review](REVIEW-HYPERLIQUID.md) now carries a per-finding
+resolution table; the [Execution Plane review](REVIEW-EXECUTION-PLANE.md)
+tracks integration and qualification gaps.
+
+Remaining items:
+
+1. **Live wiring.** `bin/roboperp-bot` still only implements `--mode replay`; it does not yet construct the Hyperliquid adapter because the live engine loop/portfolio guard wiring is not implemented (Phase 5, "register the factory" in §12).
+2. **Telemetry.** `ConnectionHealth` (connects/disconnects/reconnects/fallbacks/pending/last error) is exposed but not yet published to the `bots`/`bot_events` collections or the `/health` endpoint.
+3. **Account scope.** `UnifiedAccount` (verified live) and `Standard` are handled; `PortfolioMargin` and any HIP-3 DEX exposure are rejected explicitly rather than aggregated. Multi-DEX aggregation needs a venue-supported bulk endpoint (querying hundreds of DEXes per snapshot is not viable).
+4. **Shared contract suite.** As noted in §11.1, the shared suite assumes mock-compatible quote, minimum size and `is_position_tpsl: true`. Hyperliquid testnet reports `isPositionTpsl: false` for API-created `positionTpsl` orders (confirmed on both cross and isolated margin), so the dedicated live test is used; parameterizing the shared suite remains open.
+5. **Rate limiting.** Reads/actions are bounded by separate semaphores, a weighted token bucket (`webData3`=20, other info=2, actions=1), pending/route caps, an operation deadline and jittered backoff. The weights are conservative rather than the venue's exact table, and a peak-concurrency fixture is still missing.
+6. **Live coverage gaps.** The live test does not yet exercise `cancel_order` by `oid` or a trigger that actually fires (`protective_fills`); cancel-by-cloid, cancel-all, entry/exit fills and protection placement are covered. Integration tests cover cancel-by-oid.
+7. **Mainnet.** Not tested, and no mainnet order has been placed. Any mainnet action requires explicit operator authorization (AGENTS rule 4) and the shadow gate in §11.4.
+8. **Cross-process nonce exclusivity.** Nonces are shared per (network, signer) within a process; running two processes with the same signer is an operational rule, not enforced by the adapter.
+9. **Remaining review fixtures.** A peak-concurrency measurement (maximum in-flight requests under load), a partial fill followed by cancellation, and a partially rejected cancel in the live environment (HL-18) are still to add. Two-account routing, stalled consumer, 429 fallback, duplicate fill page and reconnect-during-write fixtures are covered.
+
 ### 11.2 Safety invariant tests
 
-Tests for every invariant S1–S8: intent-before-IOC ordering, `SUBMISSION_UNKNOWN` blocks entries, fencing-epoch enforcement, majority-acknowledged intent writes, exchange-first reconciliation (never journal-derived), unverified-position-never-flat, mode isolation of ledgers, and scope-guard conditions. These tests run against `mock-exchange` and the real MongoDB driver (not only mocks) because the current system found that whole-settings guards and BSON key-order sensitivity only surface against real MongoDB.
+Tests for every invariant S1–S8: intent-before-IOC ordering, `SUBMISSION_UNKNOWN` blocks entries, fencing-epoch enforcement, majority-acknowledged intent writes, exchange-first reconciliation (never journal-derived), unverified-position-never-flat, mode isolation of ledgers, and scope-guard conditions. Protection-lifecycle tests must cover a confirmed fill whose stop/target confirmation fails (entries blocked, reduce-only close required), a partial protective fill that leaves the residual without a new protection generation, and an ambiguous entry that is never resubmitted. These tests run against `mock-exchange` and the real MongoDB driver (not only mocks) because the current system found that whole-settings guards and BSON key-order sensitivity only surface against real MongoDB.
 
 ### 11.3 Paper-model parity tests
 
@@ -433,7 +576,9 @@ Deterministic replay of a common historical window must reproduce the existing p
 
 ### 11.4 Shadow / dry-run gate
 
-Before any mainnet cutover, run the Rust engine in **shadow mode**: same market, same inputs, same settings as the running `sampleBot`, with the journal and funding reconciled side-by-side. Cutover is allowed only when the shadow run is flat and matching across a full qualification window, signed off by an operator. A successful testnet action does not imply mainnet authorization.
+Before any mainnet cutover, run the Rust engine in paper shadow mode over a complete qualification window with one captured market-input stream and one fixed settings snapshot. Reconcile the Rust journal, fills, exposures and funding against the [per-bot risk policy](RISK-POLICY.md). Compare common execution and accounting outcomes with SampleBot as a historical baseline. A difference is acceptable when the qualification demonstrates the intended Rust policy decision and accounts for its fills, residual and settled funding. In particular, a budget-triggered reduction after funding is expected when the Rust policy requires it. Record and investigate every unexplained difference.
+
+The engineering qualification requires verified flat ending state and scenario evidence for the applicable venue and product. The mainnet cutover requires separate operator sign-off. [Risk qualification record](RISK-QUALIFICATION.md)
 
 ### 11.5 Research gate (separate)
 
@@ -478,7 +623,7 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 2. Smoke-test against a local controller.
 
 ### Phase 5 — Hyperliquid adapter and strategy (Week 5)
-1. Implement `crates/adapters/hyperliquid` (local key handling with `secrecy`, EIP-712 signing, REST + WebSocket).
+1. Implement `crates/adapters/hyperliquid` (local key handling with `secrecy`, EIP-712 signing and the WebSocket-first transport via `hypersdk`).
 2. Pass all contract tests on Hyperliquid testnet.
 3. Port the EMA/ATR pullback strategy into `crates/strategies` and wire `crates/risk-engine`.
 
@@ -491,24 +636,122 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 
 ## 14. Checklist for Adding a New Broker
 
-Add a new exchange (e.g. `bybit` or `binance`) without touching the rest of the system:
+### 14.1 Create the adapter
 
-1. **Create the crate** — add `crates/adapters/<broker>` to the workspace `Cargo.toml`.
-2. **Implement the traits** — implement `ExecutionClient` and `MarketDataStream`, mapping broker errors into `ExchangeError` with the retryable/fatal distinction.
-3. **Register the factory** — add the `"<broker>"` branch in `bin/roboperp-bot/src/main.rs`.
-4. **Validate the contract** — run `exchange_port::contract_tests` on the broker's testnet and pass all tests.
-5. **Verify funding and account semantics** — implement `funding_charges`, `account_snapshot`, and `user_abstraction` handling (unified account) per Sections 3 and 5.
-6. **Deploy** — add a `compose.yaml` service pointing at the same image with `BROKER=<broker>`.
+1. Add `crates/adapters/<broker>` to the [workspace](Cargo.toml) and register
+   its name and allowed dependencies in [xtask](xtask/src/checks.rs). The only
+   runtime workspace dependencies are `domain` and `exchange-port`. Apply the
+   crate-root lint policy in [AGENTS.md](AGENTS.md).
+2. Keep transport, native message decoding, market selection and execution
+   separate. Use WebSocket where supported, bounded queues, deadlines, backoff
+   with jitter and rate limits. Never fall back to another network. Map failures
+   to [`ExchangeError`](crates/exchange-port/src/error.rs), not string matches
+   in strategy code.
+3. Provide separate execution and keyless paper construction. Bind network,
+   account and mode at construction. Keep private keys out of metadata, errors,
+   logs and fixtures. Return the simulator through `execution()` in paper mode;
+   reuse `PaperVenue` via `PaperExecution::market()` rather than importing the
+   simulator into the adapter's runtime dependencies.
+
+### 14.2 Required functions
+
+Implement every row. The session and execution client may be separate types.
+Use `Decimal` for prices, quantities and rates, and Unix milliseconds for
+timestamps. A venue limitation is not a successful no-op: advertise it where
+the model permits, document it and reject incompatible requests before writing.
+
+| Interface | Required methods | Acceptance criteria |
+| --- | --- | --- |
+| `Provider` | `details`, `execution` | Report provider, account, symbol including network/product, mode, socket status, reconnects and HTTP fallbacks. Route writes only to the selected client. |
+| `Provider` | `pairs`, `select` | List active base/quote pairs, leverage cap and native protection support. Validate the complete symbol. Failed selection leaves the session unchanged; existing streams retain their symbol. |
+| `Provider` | `fees`, `carry` | Return account maker/taker fractions including rebates. Distinguish no carry, signed funding with interval, and overnight rate. Missing data is not zero. |
+| `Provider` | `quote`, `history` | Return a fresh, ordered two-sided book with executable depth and observation time. Return exactly the requested number of contiguous closed bars, oldest first, or an error. |
+| `MarketDataStream` | `subscribe_candles` | Deliver the requested symbol and timeframe only. Resubscribe and backfill missing closed bars without duplicates; stop the stream on an unresolved gap. |
+| `ExecutionClient` | `broker_name`, `get_instrument_info`, `prepare_market` | Identify the broker; expose tick, step, precision, minimums and leverage cap. Apply allowed leverage and return size precision. |
+| `ExecutionClient` | `available_usd`, `position_size`, `get_account_state`, `get_positions`, `account_snapshot` | Reconcile available funds, holds, positions, equity, margin and notional without double counting. Distinguish venue and journal evidence. |
+| `ExecutionClient` | `execute_ioc`, `order_fills`, `find_order_fills` | Respect price band, quantity precision, side and reduce-only. Preserve client IDs, aggregate partial fills and fees, and distinguish absent fills from incomplete evidence. |
+| `ExecutionClient` | `open_orders`, `place_protection`, `protective_fills` | Return resting orders, place stop then target, verify both legs and track their fills. A partial acknowledgement is not successful protection. |
+| `ExecutionClient` | `funding_charges` | Return actual signed charges by settlement time, separate from the current indicative rate. Positive means paid. |
+| `ExecutionClient` | `cancel_order`, `cancel_by_client_order_ids`, `cancel_all_orders` | Respect venue ID, client IDs and symbol/account scope respectively. Verify residual orders and surface partial failures. |
+
+**Reuse, do not reimplement by default:** [`Provider`](crates/exchange-port/src/provider.rs)
+supplies `trade` (position direction, IOC, signed slippage), `set_leverage`
+(strategy and venue caps) and `protections` (stop and target by client ID,
+with missing legs represented individually). `slippage_bps` is a shared free
+function. Test these paths through the provider, not just the underlying SDK.
+Cash spot uses product `"spot"`; the default close sells available inventory
+instead of submitting a perpetual reduce-only order.
+
+### 14.3 Tests to add in `tests/it/main.rs`
+
+Use one integration binary with scenario modules. The [shared suites](crates/exchange-port/src/contract_tests.rs)
+are functions, **not automatically run for a new crate**. Call them from
+`#[tokio::test]` and propagate contract failures.
+
+1. **Read-only provider contract.** Call `run_provider_tests(&mut provider)`
+   in `Mode::Execution` against a local server, without live credentials.
+   Translate the following `provider-v1` rows to native responses; never
+   hard-code these values in production. The suite selects spot, then perp,
+   rejects a different network and requests BTC history.
+
+   | Product | Base / quote | Maker | Taker | Carry |
+   | --- | --- | ---: | ---: | --- |
+   | Spot, max 1x | HYPE / USDC | 0.0004 | 0.0007 | `None` |
+   | Perpetual | BTC / USDC | -0.00001 | 0.00045 | -0.00002 every 3,600 seconds |
+
+   Serve three `5m` closes `[101, 99, 100]` at open times `HISTORY_END - 3 * HISTORY_STEP`
+   through `HISTORY_END - HISTORY_STEP` (`HISTORY_END = 1710000000000`,
+   `HISTORY_STEP = 300000` ms). Reject zero depth. Add negative tests for
+   gaps, stale tails, wrong symbols, conflicting duplicates and over-limit
+   depth, plus a successful maximum-depth request. See the [fixture translation](crates/adapters/hyperliquid/tests/it/provider.rs).
+   The current helper assumes both products. A single-product adapter needs
+   equivalent supported-product tests and explicit rejection of the other
+   product; record the coverage difference rather than faking a listing.
+2. **Execution contract.** Call `run_all_execution_tests(&client, symbol)`
+   on a compatible local mock implementing both lower-level traits, or map
+   each [§11.1 scenario](#111-contract-tests-per-broker) to a venue-specific
+   test when wire IDs, order minimums or trigger flags differ. Verify both
+   close directions, partial fills, fee currency, signed slippage, leverage
+   limits, missing protection legs, cancellation residuals and spot holds.
+3. **Transport and paper.** Inject disconnects during reads and writes, lost
+   acknowledgements, 429s, slow consumers and missing bars. Assert bounded
+   retries, no duplicate writes and ordered recovery even without a new closed
+   bar. Exercise a paper trade with real adapter data from the mock server;
+   assert a ledger fill and **zero signed requests**.
+4. **Live testnet.** Add a separate `#[ignore]` test for each advertised
+   product, pinned to testnet. Require operator authorization, an isolated
+   account, sufficient funds and a bounded notional. Record starting inventory
+   and orders; reconcile fills, fees and final state independently. Fail on
+   residual orders or unexplained exposure. Document any sub-lot remainder.
+
+### 14.4 Qualification record
+
+Run the local checks below with the actual package name. `cargo xtask ci`
+is the workspace gate, not a substitute for the ignored live tests.
+
+```bash
+broker=hyperliquid  # replace with the new crate name
+cargo fmt --check -p "$broker"
+cargo clippy -p "$broker" --all-targets -- -D warnings
+cargo test -p "$broker"
+cargo xtask roots
+cargo xtask layers
+```
+
+Record the revision, network, product, pair, mode, tests run, failures,
+unsupported capabilities and final inventory/order checks. Mark unrun gates
+**unverified**. Keep adapter qualification separate from bot factory wiring,
+deployment and the shadow run (§11.4); no test grants mainnet approval.
 
 ---
 
 ## 15. Reproducible Gap Measurement
 
-The port is not judged by feeling. The gap is measured as the difference between two deterministic event traces produced from one immutable fixture, and each crate's completion is a number in `gap-report.json`, not a claim. This section defines the harness that makes the shadow gate (§11.4) and the port strategy (§12) mechanically verifiable.
+The replay gap measures differences between two deterministic traces produced from the same immutable fixture. The comparator records the results in `gap-report.json`. This gate verifies historical execution behavior and supplies evidence for the policy-based shadow qualification in §11.4.
 
 ### 15.1 Principle
 
-Differential (golden-master) testing. A reference oracle — the existing NestJS `sampleBot` run in paper mode over a deterministic replay — and the engine under test — `roboperp-bot` in `replay` mode — consume the same immutable input corpus and each emit a trace in a shared, versioned schema. A comparator aligns the two traces and reports, per category, how many events are matched, mismatched, missing, or extra.
+The historical SampleBot oracle in paper replay and `roboperp-bot` in `replay` mode consume the same immutable fixture and emit a trace in a shared, versioned schema. The comparator aligns the traces and reports matched, mismatched, missing and extra events by category.
 
 ### 15.2 Input fixture (immutable corpus)
 
@@ -615,4 +858,4 @@ The port is complete when the comparator in §15 reports an **all-zero `gap-repo
 * The journal, capital allocations, and replay rules are event-sourced and mode-isolated.
 * The portfolio guard and unified-account handling match the current `risk` + `account-risk` behavior.
 * The controller contract (`bots`, `bot_events`, HTTP API, whole-settings guards) is reproduced against real MongoDB.
-* A shadow run against the running NestJS bot matches across a full qualification window, and the cutover carries operator sign-off.
+* The paper shadow reconciles execution and funding with the Rust policy across a full qualification window. The cutover carries operator sign-off.

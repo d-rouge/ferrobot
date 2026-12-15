@@ -13,13 +13,14 @@
 
 mod checks;
 mod compare;
+mod corpus;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::process::{Command, ExitCode};
 
 use compare::GapCounts;
-use domain::trace::{Category, TraceEvent};
+use domain::trace::{Category, Engine, TraceEvent};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
     };
     match command {
         "gap" => run_gap(&args),
+        "regen" => run_regen(),
         "roots" => finish(checks::run_roots()),
         "layers" => finish(checks::run_layers()),
         "corpus" => run_corpus(),
@@ -62,9 +64,10 @@ fn print_help() {
     println!("usage: cargo xtask <command>");
     println!("commands:");
     println!("  gap     Run the parity comparator (writes gap-report.json)");
+    println!("  regen   Regenerate the engine + oracle traces from source");
     println!("  roots   Verify crate-root forbid/deny attributes");
     println!("  layers  Verify dependency layering");
-    println!("  corpus  Hostile-input sweep corpus (not implemented)");
+    println!("  corpus  Run the hostile-input sweep corpus");
     println!("  ci      Run fmt, clippy, test, roots, layers");
     println!("  help    Show this help");
 }
@@ -82,8 +85,23 @@ fn run_gap(args: &[String]) -> ExitCode {
 }
 
 fn run_gap_inner(fixture: &str) -> Result<u64, String> {
-    let oracle = load_trace(&format!("traces/{fixture}/samplebot.ndjson"))?;
-    let engine = load_trace(&format!("traces/{fixture}/roboperp.ndjson"))?;
+    validate_fixture_manifest(std::path::Path::new("fixtures"), fixture)?;
+    let oracle = load_trace_with_engine(
+        &format!("traces/{fixture}/samplebot.ndjson"),
+        Engine::Samplebot,
+    )?;
+    let engine = load_trace_with_engine(
+        &format!("traces/{fixture}/roboperp.ndjson"),
+        Engine::Roboperp,
+    )?;
+    // Regenerate the Rust trace from the build under test. A committed trace
+    // that differs from the current build is stale and fails the gate.
+    let regenerated = regenerate_engine_trace()?;
+    if engine != regenerated {
+        return Err(format!(
+            "stale roboperp trace for fixture {fixture}: regenerate traces/v1/roboperp.ndjson from the build under test"
+        ));
+    }
 
     let counts = compare::compare(&oracle, &engine);
     let (total_oracle, total_wrong) = totals(&counts);
@@ -104,8 +122,81 @@ fn run_gap_inner(fixture: &str) -> Result<u64, String> {
 }
 
 fn run_corpus() -> ExitCode {
-    eprintln!("corpus: not implemented (no hostile-input sweep corpus exists)");
-    ExitCode::FAILURE
+    match run_corpus_inner() {
+        Ok(count) => {
+            println!("corpus: OK ({count} hostile-input cases, no panics)");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("corpus: FAILED: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_corpus_inner() -> Result<usize, String> {
+    corpus::run()
+}
+
+/// Regenerate the engine (`roboperp.ndjson`) and oracle (`samplebot.ndjson`)
+/// traces from source. The oracle runs in the sibling `algo-trading` repo.
+fn run_regen() -> ExitCode {
+    let mut failed = false;
+
+    let engine = Command::new("cargo")
+        .args(["run", "-q", "-p", "roboperp-bot", "--", "--mode", "replay"])
+        .output();
+    match engine {
+        Ok(output) if output.status.success() => {
+            if let Err(e) = std::fs::write("traces/v1/roboperp.ndjson", &output.stdout) {
+                eprintln!("regen: write roboperp.ndjson: {e}");
+                failed = true;
+            }
+        }
+        Ok(output) => {
+            eprintln!(
+                "regen: engine replay failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            failed = true;
+        }
+        Err(e) => {
+            eprintln!("regen: could not run engine replay: {e}");
+            failed = true;
+        }
+    }
+
+    let oracle = Command::new("node")
+        .arg("emit-replay-trace.mjs")
+        .current_dir("../algo-trading/sampleBot")
+        .output();
+    match oracle {
+        Ok(output) if output.status.success() => {
+            if let Err(e) = std::fs::write("traces/v1/samplebot.ndjson", &output.stdout) {
+                eprintln!("regen: write samplebot.ndjson: {e}");
+                failed = true;
+            }
+        }
+        Ok(output) => {
+            eprintln!(
+                "regen: oracle failed (is ../algo-trading/sampleBot built?): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            failed = true;
+        }
+        Err(e) => {
+            eprintln!("regen: could not run node oracle (is node installed?): {e}");
+            failed = true;
+        }
+    }
+
+    if failed {
+        eprintln!("regen: FAILED");
+        ExitCode::FAILURE
+    } else {
+        println!("regen: OK (traces/v1/roboperp.ndjson, traces/v1/samplebot.ndjson)");
+        ExitCode::SUCCESS
+    }
 }
 
 fn run_ci() -> ExitCode {
@@ -137,6 +228,13 @@ fn run_ci() -> ExitCode {
     if let Err(msg) = checks::run_roots() {
         eprintln!("roots: {msg}");
         failed = true;
+    }
+    match run_corpus_inner() {
+        Ok(count) => println!("corpus: OK ({count} hostile-input cases, no panics)"),
+        Err(message) => {
+            eprintln!("corpus: FAILED: {message}");
+            failed = true;
+        }
     }
     if let Err(msg) = checks::run_layers() {
         eprintln!("layers: {msg}");
@@ -173,8 +271,12 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-fn load_trace(path: &str) -> Result<Vec<TraceEvent>, String> {
+fn load_trace_with_engine(path: &str, expected: Engine) -> Result<Vec<TraceEvent>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    parse_trace(&text, path, expected)
+}
+
+fn parse_trace(text: &str, label: &str, expected: Engine) -> Result<Vec<TraceEvent>, String> {
     let mut events = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -182,13 +284,119 @@ fn load_trace(path: &str) -> Result<Vec<TraceEvent>, String> {
             continue;
         }
         let event: TraceEvent =
-            serde_json::from_str(line).map_err(|e| format!("{path}:{i}: parse: {e}"))?;
-        event
-            .validate()
-            .map_err(|e| format!("{path}:{i}: validate: {e}"))?;
+            serde_json::from_str(line).map_err(|e| format!("{label}:{}: parse: {e}", i + 1))?;
         events.push(event);
     }
+    compare::validate_trace(&events, expected, label)?;
     Ok(events)
+}
+
+fn regenerate_engine_trace() -> Result<Vec<TraceEvent>, String> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|root| root.join("Cargo.toml"))
+        .ok_or_else(|| "could not resolve repository root".to_string())?;
+    let output = Command::new("cargo")
+        .args([
+            "run",
+            "--quiet",
+            "--manifest-path",
+            manifest.to_str().unwrap_or("Cargo.toml"),
+            "-p",
+            "roboperp-bot",
+            "--",
+            "--mode",
+            "replay",
+        ])
+        .output()
+        .map_err(|e| format!("could not regenerate roboperp trace: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "roboperp replay failed while regenerating trace: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|e| format!("regenerated trace is not utf-8: {e}"))?;
+    parse_trace(&text, "regenerated roboperp", Engine::Roboperp)
+}
+
+fn validate_fixture_manifest(root: &std::path::Path, fixture: &str) -> Result<(), String> {
+    let dir = root.join(fixture);
+    let manifest_path = ["manifest.sha256", "sha256", "MANIFEST.sha256"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| format!("fixtures/{fixture}: missing sha256 manifest"))?;
+    validate_manifest_file(&dir, &manifest_path)
+}
+
+fn validate_manifest_file(
+    dir: &std::path::Path,
+    manifest_path: &std::path::Path,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let canonical_dir =
+        std::fs::canonicalize(dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+    let mut entries = 0usize;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let expected = parts
+            .next()
+            .ok_or_else(|| format!("{}:{}: missing hash", manifest_path.display(), index + 1))?;
+        let relative = parts
+            .next()
+            .ok_or_else(|| format!("{}:{}: missing path", manifest_path.display(), index + 1))?
+            .trim_start_matches('*');
+        if parts.next().is_some()
+            || expected.len() != 64
+            || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "{}:{}: malformed manifest entry",
+                manifest_path.display(),
+                index + 1
+            ));
+        }
+        let target = dir.join(relative);
+        let canonical_target = std::fs::canonicalize(&target).map_err(|e| {
+            format!(
+                "{}: missing fixture file {relative}: {e}",
+                manifest_path.display()
+            )
+        })?;
+        if !canonical_target.starts_with(&canonical_dir) {
+            return Err(format!(
+                "{}: fixture path escapes the fixture directory: {relative}",
+                manifest_path.display()
+            ));
+        }
+        let bytes = std::fs::read(&canonical_target)
+            .map_err(|e| format!("read {}: {e}", target.display()))?;
+        let digest = Sha256::digest(&bytes);
+        let mut actual = String::new();
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(actual, "{byte:02x}");
+        }
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "{}: manifest mismatch for {relative} (expected {expected}, got {actual})",
+                manifest_path.display()
+            ));
+        }
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err(format!("{}: manifest is empty", manifest_path.display()));
+    }
+    Ok(())
 }
 
 fn totals(counts: &BTreeMap<Category, GapCounts>) -> (u64, u64) {
@@ -232,4 +440,41 @@ fn build_report(
         "gap": gap,
         "categories": categories,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_manifest_detects_valid_missing_and_corrupted_files() {
+        use sha2::{Digest, Sha256};
+        let dir =
+            std::env::temp_dir().join(format!("roboperp-fixture-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_err());
+        let fixture_dir = dir.join("v1");
+        std::fs::create_dir(&fixture_dir).unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_err());
+        let fixture_file = fixture_dir.join("fixture.json");
+        std::fs::write(&fixture_file, b"{\"a\":1}").unwrap();
+        let digest = Sha256::digest(b"{\"a\":1}");
+        let mut hash = String::new();
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hash, "{byte:02x}");
+        }
+        let manifest = fixture_dir.join("manifest.sha256");
+        std::fs::write(&manifest, format!("{hash}  fixture.json\n")).unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_ok());
+        std::fs::write(&manifest, format!("{}  fixture.json\n", "0".repeat(64))).unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_err());
+        std::fs::write(&manifest, "deadbeef fixture.json\n").unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_err());
+        std::fs::write(&manifest, "").unwrap();
+        assert!(validate_fixture_manifest(&dir, "v1").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

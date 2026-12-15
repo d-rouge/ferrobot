@@ -9,6 +9,8 @@ description = "Broker boundary traits, shared error taxonomy, and the contract t
 
 [dependencies]
 domain = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

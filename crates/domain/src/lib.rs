@@ -25,7 +25,18 @@
 //!    [`trace`] and the JSON Schema in `schema/trace-v1.schema.json` must stay
 //!    in lockstep, and a test enforces that.
 
+pub mod model;
 pub mod precision;
+pub mod quantity;
 pub mod trace;
 
 pub use rust_decimal::Decimal;
+pub use rust_decimal::RoundingStrategy as DecimalRounding;
+
+// Re-export the operational model so callers can write `domain::Symbol`, etc.
+pub use model::{
+    AccountSnapshot, AccountState, Balance, BookLevel, Candle, ClientOrderFill, ClientOrderId,
+    Fill, FillTotals, FundingCharge, InstrumentInfo, MarketQuote, NewOrder, OpenOrderSnapshot,
+    OrderAck, OrderId, OrderSide, Position, Protection, ProtectionLeg, ProtectionOrderIds,
+    ProtectionRequest, ProtectiveFill, RiskExit, StrategyExit, Symbol, Timestamp,
+};

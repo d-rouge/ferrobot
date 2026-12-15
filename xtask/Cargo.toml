@@ -9,8 +9,13 @@ description = "Repository tooling: ci, gap, roots, layers, corpus"
 
 [dependencies]
 domain = { workspace = true }
+journal = { workspace = true }
+risk-engine = { workspace = true }
+paper-venue = { workspace = true }
+safety = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

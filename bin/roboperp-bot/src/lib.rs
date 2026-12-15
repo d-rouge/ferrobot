@@ -1,0 +1,21 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing
+)]
+
+//! Reusable execution-plane runtime modules and the `roboperp-bot` binary.
+
+pub mod account_guard;
+pub mod cadence;
+pub mod controller_http;
+pub mod paper_runtime;
+pub mod protection_policy;
+pub mod qualification;
+pub mod risk_runtime;
+pub mod runtime_status;

@@ -9,6 +9,41 @@
     clippy::indexing_slicing
 )]
 
-//! Pure strategy logic and the strategy catalog
+//! Pure strategy logic and the strategy catalog.
 //!
-//! Scaffolded but not yet implemented.
+//! Ported from `@algo-trading/strategies`. The EMA/ATR pullback strategy is
+//! deterministic and broker-independent: it consumes closed candles and emits
+//! a [`Signal`], with no network or exchange-specific dependencies.
+//!
+//! This crate is the one deliberate place the execution plane uses `f64`: the
+//! reference oracle computes indicators with IEEE-754 `double` (`number` in
+//! TypeScript), and zero-gap parity requires bit-identical EMA/ATR seeds.
+//! Indicator values are *not* "domain, risk or journal" values
+//! (`ARCHITECTURE.md` §2); the execution layer converts prices/quantities to
+//! `Decimal` at the boundary.
+
+mod descriptor;
+mod exits;
+mod indicators;
+mod parameters;
+mod strategy;
+
+pub use descriptor::{descriptor_hash, ema_atr_parameter_descriptor, STRATEGY_ID};
+pub use exits::{EmaCrossoverExit, ExitPosition, StrategyExitRule};
+pub use indicators::{atr, ema};
+pub use parameters::{
+    validate_ema_atr_parameters, EmaAtrParameters, StrategyError, EMA_ATR_DEFAULTS,
+};
+pub use strategy::{Analysis, Direction, EmaAtrPullback, Indicators, Reason, Signal};
+
+/// A closed candle, expressed with the same `f64` OHLC and millisecond times
+/// the reference strategy consumes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Candle {
+    pub open_time: i64,
+    pub close_time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}

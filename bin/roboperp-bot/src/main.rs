@@ -11,13 +11,62 @@
 
 //! `roboperp-bot`: the execution-plane entrypoint.
 //!
-//! Reads configuration, instantiates the broker adapter selected at runtime,
-//! and drives the engine. In `--mode replay` it emits a `trace/v1` stream for
-//! the parity harness. Scaffolded but not yet implemented.
+//! Runs the parity replay or evaluates the shared perpetual risk contract
+//! against supplied snapshots.
 
+mod exchange_cli;
+mod paper_cli;
+mod replay;
+mod risk_review;
+
+use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    println!("roboperp-bot: scaffolded, not yet implemented");
-    ExitCode::SUCCESS
+    let args: Vec<String> = env::args().collect();
+    let mode = flag_value(&args, "--mode").unwrap_or_else(|| "replay".to_string());
+    match mode.as_str() {
+        "replay" => match replay::run_replay() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("replay failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        "paper" => match paper_cli::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("paper runtime failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        "exchange" => match exchange_cli::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("exchange runtime failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        "risk-contract" | "risk-review" => match risk_review::run(&mode) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("risk interface failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            eprintln!("error: unknown mode `{other}`");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+    }
+    None
 }

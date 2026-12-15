@@ -1,0 +1,565 @@
+//! Shared contract test suite (`ARCHITECTURE.md` §11.1).
+//!
+//! Adapters validate their mechanics by running [`run_all_execution_tests`]
+//! against testnet or an in-memory mock. The suite is adapter-agnostic: it
+//! drives an [`ExecutionClient`] + [`MarketDataStream`] and returns a
+//! [`ContractTestError`] rather than panicking, so it can run both inside a
+//! `#[tokio::test]` and as a CI gate.
+
+use core::fmt;
+
+use domain::model::{ClientOrderId, Direction, MarketQuote, OrderId, Symbol, Timestamp};
+use domain::precision::{round_down, round_to_nearest, within_half_quantum};
+use domain::trace::Timeframe;
+use domain::Decimal;
+
+use crate::{Carry, Fees, Market, Mode, Provider};
+use crate::{ExchangeError, ExecutionClient, MarketDataStream};
+
+/// A contract assertion failure, with a human-readable explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractTestError(pub String);
+
+impl fmt::Display for ContractTestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContractTestError {}
+
+impl From<String> for ContractTestError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ContractTestError {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+fn check(condition: bool, message: impl Into<String>) -> Result<(), ContractTestError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(ContractTestError(message.into()))
+    }
+}
+
+fn exchange_err(context: &str, error: ExchangeError) -> ContractTestError {
+    ContractTestError(format!("{context}: {error}"))
+}
+
+/// A simple two-sided quote for IOC execution.
+fn sample_quote() -> MarketQuote {
+    MarketQuote {
+        bid: Decimal::new(100, 0),
+        ask: Decimal::new(1005, 1),
+        bid_size: Decimal::from(1),
+        ask_size: Decimal::from(1),
+        bid_levels: None,
+        ask_levels: None,
+    }
+}
+
+/// Offline provider-v1 dataset. Map these normalized records to the adapter's
+/// native fixture format. The 5m history ends at HISTORY_END (exclusive).
+pub const HISTORY_END: Timestamp = Timestamp(1_710_000_000_000);
+pub const HISTORY_STEP: u64 = 300_000;
+pub const HISTORY_CLOSES: [u32; 3] = [101, 99, 100];
+
+/// Read-only contract against a local fixture; deliberately never submits orders.
+pub async fn run_provider_tests(provider: &mut dyn Provider) -> Result<(), ContractTestError> {
+    let original = provider.details();
+    check(
+        !original.provider.is_empty()
+            && !original.account.is_empty()
+            && !original.symbol.network.is_empty()
+            && original.mode == Mode::Execution,
+        "incomplete execution identity",
+    )?;
+    for (kind, base, fees, carry) in [
+        (
+            Market::Spot,
+            "HYPE",
+            Fees {
+                maker: Decimal::new(4, 4),
+                taker: Decimal::new(7, 4),
+            },
+            Carry::None,
+        ),
+        (
+            Market::Perpetual,
+            "BTC",
+            Fees {
+                maker: Decimal::new(-1, 5),
+                taker: Decimal::new(45, 5),
+            },
+            Carry::Funding {
+                rate: Decimal::new(-2, 5),
+                interval_seconds: 3600,
+            },
+        ),
+    ] {
+        let pairs = provider
+            .pairs(kind)
+            .await
+            .map_err(|e| exchange_err("pairs", e))?;
+        let pair = pairs
+            .iter()
+            .find(|p| p.base == base && p.quote == "USDC")
+            .ok_or("missing test pair")?;
+        check(
+            pair.symbol.network == original.symbol.network
+                && pair.max_leverage >= 1
+                && (kind != Market::Spot || pair.max_leverage == 1),
+            "invalid market metadata",
+        )?;
+        provider
+            .select(&pair.symbol)
+            .await
+            .map_err(|e| exchange_err("select", e))?;
+        let selected = provider.details();
+        check(
+            selected.symbol == pair.symbol
+                && selected.account == original.account
+                && selected.provider == original.provider
+                && selected.mode == original.mode,
+            "selection changed session identity",
+        )?;
+        check(
+            provider.fees().await.map_err(|e| exchange_err("fees", e))? == fees,
+            "wrong market fees",
+        )?;
+        check(
+            provider
+                .carry()
+                .await
+                .map_err(|e| exchange_err("carry", e))?
+                == carry,
+            "wrong carry",
+        )?;
+        let mut wrong = pair.symbol.clone();
+        wrong.network.push_str("-other");
+        check(
+            provider.select(&wrong).await.is_err() && provider.details().symbol == pair.symbol,
+            "failed selection retargeted the provider",
+        )?;
+    }
+    let timeframe = Timeframe("5m".into());
+    let bars = provider
+        .history(timeframe.clone(), HISTORY_CLOSES.len(), HISTORY_END)
+        .await
+        .map_err(|e| exchange_err("history", e))?;
+    check(bars.len() == HISTORY_CLOSES.len(), "wrong historical depth")?;
+    for (index, (bar, close)) in bars.iter().zip(HISTORY_CLOSES).enumerate() {
+        check(
+            bar.open_time.0 == HISTORY_END.0 - (bars.len() - index) as u64 * HISTORY_STEP
+                && bar.close_time < HISTORY_END
+                && bar.close == Decimal::from(close)
+                && bar.symbol == provider.details().symbol
+                && bar.timeframe == timeframe,
+            "wrong historical bar",
+        )?;
+    }
+    check(
+        provider.history(timeframe, 0, HISTORY_END).await.is_err(),
+        "zero depth accepted",
+    )
+}
+
+/// Run every execution contract test against `client` for `symbol`.
+pub async fn run_all_execution_tests<C>(client: &C, symbol: Symbol) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + MarketDataStream + ?Sized,
+{
+    test_auth_and_account_state(client, &symbol).await?;
+    test_instrument_precision(client, &symbol).await?;
+    test_client_order_id_association(client, &symbol).await?;
+    test_order_lifecycle(client, &symbol).await?;
+    test_market_order_and_position_sync(client, &symbol).await?;
+    test_emergency_stop(client, &symbol).await?;
+    test_market_data_subscription(client, &symbol).await?;
+    Ok(())
+}
+
+/// Contract test 1 (auth and account state): `get_account_state()` is coherent
+/// and `equity >= 0`.
+async fn test_auth_and_account_state<C>(
+    client: &C,
+    _symbol: &Symbol,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let state = client
+        .get_account_state()
+        .await
+        .map_err(|e| exchange_err("get_account_state", e))?;
+    check(
+        state.equity >= Decimal::ZERO,
+        "account equity must be non-negative",
+    )?;
+    Ok(())
+}
+
+/// Contract test 2 (instrument normalization and precision): valid
+/// `tick_size`/`step_size`, and rounding helpers produce exact quantum
+/// multiples.
+async fn test_instrument_precision<C>(client: &C, symbol: &Symbol) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let info = client
+        .get_instrument_info(symbol)
+        .await
+        .map_err(|e| exchange_err("get_instrument_info", e))?;
+
+    check(info.tick_size > Decimal::ZERO, "tick_size must be positive")?;
+    check(info.step_size > Decimal::ZERO, "step_size must be positive")?;
+    check(
+        info.min_order_size >= info.step_size,
+        "min_order_size must be at least one step",
+    )?;
+
+    // A price rounded to the tick must be an exact multiple of it.
+    let price = Decimal::new(10005, 2); // 100.05
+    let rounded = round_to_nearest(price, info.tick_size)
+        .map_err(|e| ContractTestError(format!("round_to_nearest: {e}")))?;
+    check(
+        within_half_quantum(rounded, price, info.tick_size),
+        "price rounding must stay within half a tick",
+    )?;
+
+    // A quantity rounded down to the step must never exceed the input.
+    let qty = Decimal::new(10005, 2);
+    let floored = round_down(qty, info.step_size)
+        .map_err(|e| ContractTestError(format!("round_down: {e}")))?;
+    check(
+        floored <= qty,
+        "quantity rounding must never round up (oversizing)",
+    )?;
+    Ok(())
+}
+
+/// Contract test 4 (idempotency and `client_order_id`): the adapter associates
+/// the bot's `client_order_id` with the venue order.
+async fn test_client_order_id_association<C>(
+    client: &C,
+    symbol: &Symbol,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let quote = sample_quote();
+    let qty = Decimal::new(1, 2); // 0.01
+    let cid = ClientOrderId::new("contract-entry");
+    let start = Timestamp(0);
+
+    let entry = client
+        .execute_ioc(symbol, Direction::Long, &quote, qty, false, cid.clone())
+        .await
+        .map_err(|e| exchange_err("execute_ioc(entry)", e))?;
+
+    let resolved = client
+        .find_order_fills(cid.clone(), start)
+        .await
+        .map_err(|e| exchange_err("find_order_fills", e))?
+        .ok_or_else(|| {
+            ContractTestError("find_order_fills returned None for a known fill".into())
+        })?;
+    check(
+        resolved.client_order_id == cid,
+        "resolved fill must echo the client_order_id",
+    )?;
+    check(
+        resolved.order_ids.contains(&entry.order_id),
+        "resolved fill must reference the venue order id",
+    )?;
+
+    let totals = client
+        .order_fills(entry.order_id, cid.clone(), start)
+        .await
+        .map_err(|e| exchange_err("order_fills", e))?;
+    check(
+        within_half_quantum(totals.quantity, qty, Decimal::new(1, 8)),
+        "order_fills quantity must match the submitted quantity",
+    )?;
+
+    // Close the entry so the account is left flat.
+    client
+        .execute_ioc(
+            symbol,
+            Direction::Short,
+            &quote,
+            qty,
+            true,
+            ClientOrderId::new("contract-exit"),
+        )
+        .await
+        .map_err(|e| exchange_err("execute_ioc(close)", e))?;
+    let flat = client
+        .position_size(symbol)
+        .await
+        .map_err(|e| exchange_err("position_size", e))?;
+    check(
+        within_half_quantum(flat, Decimal::ZERO, Decimal::new(1, 8)),
+        "account must be flat after the closing fill",
+    )?;
+    Ok(())
+}
+
+/// Contract test 3 (limit-order lifecycle): a resting protective order can be
+/// verified active and cancelled. The execution surface is IOC + native
+/// protection, so the "limit order" here is the stop/target resting order
+/// placed by `place_protection` (`ARCHITECTURE.md` §3, S1).
+async fn test_order_lifecycle<C>(client: &C, symbol: &Symbol) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let qty = Decimal::new(1, 2);
+    let stop = Decimal::new(95, 0);
+    let target = Decimal::new(105, 0);
+    let ids = [
+        ClientOrderId::new("contract-stop"),
+        ClientOrderId::new("contract-target"),
+    ];
+
+    let protection = client
+        .place_protection(
+            symbol,
+            Direction::Long,
+            qty,
+            stop,
+            target,
+            3,
+            "contract-trade",
+            Some(ids.clone()),
+        )
+        .await
+        .map_err(|e| exchange_err("place_protection", e))?;
+    check(
+        protection.client_order_ids == ids,
+        "place_protection must echo the provided client order ids",
+    )?;
+
+    let orders = client
+        .open_orders(symbol)
+        .await
+        .map_err(|e| exchange_err("open_orders", e))?;
+    check(
+        orders.len() >= 2,
+        "expected at least a stop and a target order",
+    )?;
+    check(
+        orders.iter().all(|o| o.is_trigger && o.is_position_tpsl),
+        "protective orders must be trigger/TPSL orders",
+    )?;
+
+    // Find the stop order's venue id from the open-orders snapshot.
+    let stop_order_id = orders
+        .iter()
+        .find(|o| o.client_order_id == ids[0])
+        .map(|o| o.order_id)
+        .ok_or_else(|| ContractTestError("missing stop order in snapshot".into()))?;
+    let target_order_id = orders
+        .iter()
+        .find(|o| o.client_order_id == ids[1])
+        .map(|o| o.order_id)
+        .ok_or_else(|| ContractTestError("missing target order in snapshot".into()))?;
+
+    // Cancel the stop by order id, the target by client order id.
+    client
+        .cancel_order(symbol, &OrderId(stop_order_id))
+        .await
+        .map_err(|e| exchange_err("cancel_order", e))?;
+    client
+        .cancel_by_client_order_ids(symbol, &[ids[1].clone()])
+        .await
+        .map_err(|e| exchange_err("cancel_by_client_order_ids", e))?;
+
+    let orders = client
+        .open_orders(symbol)
+        .await
+        .map_err(|e| exchange_err("open_orders(after cancel)", e))?;
+    check(
+        orders.is_empty()
+            || !orders
+                .iter()
+                .any(|o| o.order_id == stop_order_id || o.order_id == target_order_id),
+        "cancelled orders must no longer be open",
+    )?;
+    Ok(())
+}
+
+/// Contract test 5 (market order and position sync): a minimum-size IOC
+/// reflects in `get_positions()`, and a `reduce_only` close returns the
+/// account to flat.
+async fn test_market_order_and_position_sync<C>(
+    client: &C,
+    symbol: &Symbol,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let info = client
+        .get_instrument_info(symbol)
+        .await
+        .map_err(|e| exchange_err("get_instrument_info", e))?;
+    let quote = sample_quote();
+    let qty = info.min_order_size;
+
+    client
+        .execute_ioc(
+            symbol,
+            Direction::Long,
+            &quote,
+            qty,
+            false,
+            ClientOrderId::new("contract-sync-entry"),
+        )
+        .await
+        .map_err(|e| exchange_err("execute_ioc(entry)", e))?;
+
+    let positions = client
+        .get_positions()
+        .await
+        .map_err(|e| exchange_err("get_positions", e))?;
+    check(
+        positions
+            .iter()
+            .any(|p| p.symbol == *symbol && within_half_quantum(p.quantity, qty, info.step_size)),
+        "position must be reflected after the entry fill",
+    )?;
+
+    client
+        .execute_ioc(
+            symbol,
+            Direction::Short,
+            &quote,
+            qty,
+            true,
+            ClientOrderId::new("contract-sync-exit"),
+        )
+        .await
+        .map_err(|e| exchange_err("execute_ioc(close)", e))?;
+
+    let flat = client
+        .position_size(symbol)
+        .await
+        .map_err(|e| exchange_err("position_size", e))?;
+    check(
+        within_half_quantum(flat, Decimal::ZERO, info.step_size),
+        "account must be flat after a reduce_only close",
+    )?;
+    Ok(())
+}
+
+/// Contract test 6 (emergency stop): `cancel_all_orders()` removes every open
+/// order.
+async fn test_emergency_stop<C>(client: &C, symbol: &Symbol) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+{
+    let qty = Decimal::new(1, 2);
+    client
+        .place_protection(
+            symbol,
+            Direction::Long,
+            qty,
+            Decimal::new(95, 0),
+            Decimal::new(105, 0),
+            3,
+            "contract-a",
+            None,
+        )
+        .await
+        .map_err(|e| exchange_err("place_protection(a)", e))?;
+    client
+        .place_protection(
+            symbol,
+            Direction::Long,
+            qty,
+            Decimal::new(94, 0),
+            Decimal::new(106, 0),
+            3,
+            "contract-b",
+            None,
+        )
+        .await
+        .map_err(|e| exchange_err("place_protection(b)", e))?;
+
+    let before = client
+        .open_orders(symbol)
+        .await
+        .map_err(|e| exchange_err("open_orders", e))?;
+    check(before.len() >= 4, "expected four resting protective orders")?;
+
+    client
+        .cancel_all_orders(Some(symbol))
+        .await
+        .map_err(|e| exchange_err("cancel_all_orders", e))?;
+
+    let after = client
+        .open_orders(symbol)
+        .await
+        .map_err(|e| exchange_err("open_orders(after stop)", e))?;
+    check(
+        after.is_empty(),
+        "no open orders may remain after emergency stop",
+    )?;
+    Ok(())
+}
+
+/// Contract test 7 (market data stream continuity): subscribing for a valid
+/// symbol yields a live channel. Continuous delivery and reconnection are
+/// exercised by the adapter's own integration tests against a real (or mocked)
+/// feed.
+async fn test_market_data_subscription<C>(
+    client: &C,
+    symbol: &Symbol,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + MarketDataStream + ?Sized,
+{
+    let _receiver = client
+        .subscribe_candles(symbol, Timeframe("5m".to_string()))
+        .await
+        .map_err(|e| exchange_err("subscribe_candles", e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::model::Fill;
+
+    #[test]
+    fn slippage_is_signed_against_the_executable_side() -> Result<(), ExchangeError> {
+        let quote = sample_quote();
+        let fill = Fill {
+            price: Decimal::new(1001, 1),
+            quantity: Decimal::ONE,
+            order_id: 1,
+            client_order_id: None,
+            fee: None,
+            realized_pnl: None,
+        };
+        assert_eq!(
+            crate::slippage_bps(Direction::Short, &quote, &fill)?,
+            Decimal::from(-10)
+        );
+        assert!(crate::slippage_bps(Direction::Long, &quote, &fill)? < Decimal::ZERO);
+        let worse = Fill {
+            price: Decimal::from(99),
+            ..fill
+        };
+        assert_eq!(
+            crate::slippage_bps(Direction::Short, &quote, &worse)?,
+            Decimal::from(100)
+        );
+        Ok(())
+    }
+}

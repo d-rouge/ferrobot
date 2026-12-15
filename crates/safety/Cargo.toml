@@ -10,6 +10,10 @@ description = "Execution safety state machine: intent, ownership lease, reconcil
 [dependencies]
 domain = { workspace = true }
 exchange-port = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

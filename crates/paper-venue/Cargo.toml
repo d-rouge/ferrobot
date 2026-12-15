@@ -12,6 +12,11 @@ domain = { workspace = true }
 exchange-port = { workspace = true }
 journal = { workspace = true }
 market-data = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "macros", "rt"] }
 
 [lints]
 workspace = true

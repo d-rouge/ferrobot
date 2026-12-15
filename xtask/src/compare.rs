@@ -4,7 +4,7 @@
 //! many events are matched, mismatched, missing (in the oracle but not the
 //! engine) or extra (in the engine but not the oracle).
 
-use domain::trace::{Category, TraceEvent};
+use domain::trace::{Category, Engine, TraceEvent};
 use std::collections::BTreeMap;
 
 /// Per-category diff counts for the gap report.
@@ -34,19 +34,57 @@ fn equivalent(a: &TraceEvent, b: &TraceEvent) -> bool {
     a.schema == b.schema && a.category == b.category && a.cursor == b.cursor && a.body == b.body
 }
 
+/// Validate a loaded trace before comparison: non-empty, produced by the
+/// expected engine, internally valid and with unique event IDs.
+pub fn validate_trace(
+    events: &[TraceEvent],
+    expected_engine: Engine,
+    label: &str,
+) -> Result<(), String> {
+    if events.is_empty() {
+        return Err(format!("{label}: trace is empty"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for event in events {
+        event
+            .validate()
+            .map_err(|error| format!("{label}: event {} invalid: {error}", event.event_id))?;
+        if event.engine != expected_engine {
+            return Err(format!(
+                "{label}: event {} was produced by {:?}, expected {:?}",
+                event.event_id, event.engine, expected_engine
+            ));
+        }
+        if !seen.insert(event.event_id) {
+            return Err(format!("{label}: duplicate event_id {}", event.event_id));
+        }
+    }
+    Ok(())
+}
+
 /// Diff two traces, aligned by `event_id`, grouped by [`Category`].
+/// Duplicate IDs are never allowed to overwrite an earlier event: the
+/// duplicate is counted as wrong.
 pub fn compare(oracle: &[TraceEvent], engine: &[TraceEvent]) -> BTreeMap<Category, GapCounts> {
     let mut slots: BTreeMap<u64, (Option<&TraceEvent>, Option<&TraceEvent>)> = BTreeMap::new();
+    let mut counts: BTreeMap<Category, GapCounts> = BTreeMap::new();
     for event in oracle {
         let slot = slots.entry(event.event_id).or_insert((None, None));
-        slot.0 = Some(event);
+        if slot.0.is_some() {
+            counts.entry(event.category).or_default().mismatched += 1;
+        } else {
+            slot.0 = Some(event);
+        }
     }
     for event in engine {
         let slot = slots.entry(event.event_id).or_insert((None, None));
-        slot.1 = Some(event);
+        if slot.1.is_some() {
+            counts.entry(event.category).or_default().extra += 1;
+        } else {
+            slot.1 = Some(event);
+        }
     }
 
-    let mut counts: BTreeMap<Category, GapCounts> = BTreeMap::new();
     for (_, (o_slot, r_slot)) in slots {
         match (o_slot, r_slot) {
             (Some(o), Some(r)) => {
@@ -150,6 +188,39 @@ mod tests {
         let counts = compare(&oracle, &engine);
         let journal = counts.get(&Category::Journal).copied().unwrap();
         assert_eq!(journal.extra, 1);
+    }
+
+    #[test]
+    fn validation_rejects_empty_wrong_producer_and_duplicate_ids() {
+        assert!(validate_trace(&[], Engine::Roboperp, "engine").is_err());
+        let wrong = vec![event(Engine::Samplebot, 1, "c1", open_body())];
+        assert!(validate_trace(&wrong, Engine::Roboperp, "engine").is_err());
+        let duplicate = vec![
+            event(Engine::Roboperp, 1, "c1", open_body()),
+            event(Engine::Roboperp, 1, "c1", open_body()),
+        ];
+        assert!(validate_trace(&duplicate, Engine::Roboperp, "engine").is_err());
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_overwrite_and_count_as_wrong() {
+        let oracle = vec![
+            event(Engine::Samplebot, 1, "c1", open_body()),
+            event(Engine::Samplebot, 1, "c2", open_body()),
+        ];
+        let engine = vec![event(Engine::Roboperp, 1, "c1", open_body())];
+        let counts = compare(&oracle, &engine);
+        let journal = counts.get(&Category::Journal).copied().unwrap();
+        assert_eq!(journal.wrong(), 1);
+        let engine_duplicates = vec![
+            event(Engine::Roboperp, 1, "c1", open_body()),
+            event(Engine::Roboperp, 1, "c2", open_body()),
+        ];
+        let counts = compare(
+            &[event(Engine::Samplebot, 1, "c1", open_body())],
+            &engine_duplicates,
+        );
+        assert_eq!(counts.get(&Category::Journal).copied().unwrap().extra, 1);
     }
 
     #[test]

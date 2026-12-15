@@ -284,7 +284,7 @@
       "properties": {
         "kind": { "const": "ERROR_CLASSIFICATION" },
         "label": { "type": "string", "minLength": 1 },
-        "shape": { "enum": ["transport", "http_5xx", "rate_limit", "http_4xx", "malformed_input"] },
+        "shape": { "enum": ["transport", "ambiguous", "protocol", "http_5xx", "rate_limit", "http_4xx", "malformed_input"] },
         "classification": { "enum": ["retryable", "fatal"] },
         "cause_chain": { "type": "array", "items": { "type": "string" } },
         "candle_consumed": { "type": "boolean" },

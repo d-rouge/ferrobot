@@ -9,6 +9,7 @@ description = "Shared candle-history cache and renewable retention leases"
 
 [dependencies]
 domain = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

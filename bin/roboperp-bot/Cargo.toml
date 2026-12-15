@@ -8,6 +8,9 @@ publish.workspace = true
 description = "Entrypoint: env -> adapter -> engine"
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 domain = { workspace = true }
 exchange-port = { workspace = true }
 market-data = { workspace = true }
@@ -20,6 +23,14 @@ strategies = { workspace = true }
 telemetry = { workspace = true }
 hyperliquid = { workspace = true }
 mock-exchange = { workspace = true }
+secrecy = "0.8"
+chrono = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", "macros", "signal"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net"] }
 
 [lints]
 workspace = true

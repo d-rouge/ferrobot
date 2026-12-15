@@ -9,6 +9,7 @@ description = "Event-sourced execution ledger and replay"
 
 [dependencies]
 domain = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,0 +1,597 @@
+//! Hyperliquid process entrypoint. The exchange runtime owns writes and
+//! accounting, while closed candles are used only to generate entry signals.
+
+use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
+
+use domain::model::{Candle, Symbol, Timeframe};
+use domain::Decimal;
+use exchange_port::Provider;
+use hyperliquid::{HyperliquidAdapter, MarketDataState};
+use risk_engine::{AccountRiskLimits, Direction, RiskConfig, RiskSignal, StopLoss, TakeProfit};
+use roboperp_bot::controller_http::{spawn_controller_server, ControllerRouter};
+use roboperp_bot::qualification::{
+    maintain_exchange, run_exchange_entry, Clock, ExchangeEntry, QualificationPersistence,
+    QualificationScope, RunTracker, LEASE_TTL_MS,
+};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use strategies::{EmaAtrParameters, EmaAtrPullback};
+use telemetry::{ExecutionMode, MongoStore, Network};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+
+struct SystemClock;
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    bot_name: String,
+    network: Network,
+    market: String,
+    capital: Decimal,
+    risk: RiskConfig,
+    portfolio_limits: AccountRiskLimits,
+    strategy: StrategySettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution: Option<SavedExecution>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SavedExecution {
+    mode: ExecutionMode,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StrategySettings {
+    entry_timeframe: String,
+    trend_timeframe: String,
+    fast_period: u32,
+    slow_period: u32,
+    signal_period: u32,
+    atr_period: u32,
+    stop_atr_multiple: f64,
+    take_profit_r: Option<f64>,
+}
+
+impl StrategySettings {
+    fn build(&self, market: &str) -> Result<EmaAtrPullback, String> {
+        if !self.stop_atr_multiple.is_finite()
+            || self.stop_atr_multiple <= 0.0
+            || self
+                .take_profit_r
+                .is_some_and(|ratio| !ratio.is_finite() || ratio <= 0.0)
+        {
+            return Err("invalid strategy protection settings".into());
+        }
+        EmaAtrPullback::with_timeframes(
+            EmaAtrParameters {
+                fast_period: self.fast_period,
+                slow_period: self.slow_period,
+                signal_period: self.signal_period,
+                atr_period: self.atr_period,
+            },
+            market,
+            duration_ms(&self.trend_timeframe)?,
+            duration_ms(&self.entry_timeframe)?,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn risk_signal(&self, signal: strategies::Signal, strategy: &EmaAtrPullback) -> RiskSignal {
+        RiskSignal {
+            id: signal.id,
+            market: signal.market,
+            direction: match signal.direction {
+                strategies::Direction::Long => Direction::Long,
+                strategies::Direction::Short => Direction::Short,
+            },
+            candle_open_time: signal.candle.open_time,
+            candle_close_time: signal.candle.close_time,
+            entry_interval_ms: strategy.entry_duration_ms(),
+            atr: Some(signal.indicators.atr),
+            stop_loss: StopLoss::Distance(signal.indicators.atr * self.stop_atr_multiple),
+            take_profit: self.take_profit_r.map(TakeProfit::RiskMultiple),
+        }
+    }
+}
+
+fn duration_ms(timeframe: &str) -> Result<i64, String> {
+    let (value, factor) = if let Some(value) = timeframe.strip_suffix('m') {
+        (value, 60_000)
+    } else if let Some(value) = timeframe.strip_suffix('h') {
+        (value, 3_600_000)
+    } else if let Some(value) = timeframe.strip_suffix('d') {
+        (value, 86_400_000)
+    } else {
+        return Err("unsupported strategy timeframe".into());
+    };
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .and_then(|value| value.checked_mul(factor))
+        .ok_or_else(|| "invalid strategy timeframe".into())
+}
+
+struct CandleFeed {
+    rx: mpsc::Receiver<Candle>,
+    state: watch::Receiver<MarketDataState>,
+    history: BTreeMap<i64, strategies::Candle>,
+    interval_ms: i64,
+}
+
+impl CandleFeed {
+    async fn subscribe(
+        adapter: &HyperliquidAdapter,
+        symbol: &Symbol,
+        timeframe: &str,
+    ) -> Result<Self, String> {
+        let (rx, state) = adapter
+            .subscribe_candles_with_state(symbol, Timeframe(timeframe.into()))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            rx,
+            state,
+            history: BTreeMap::new(),
+            interval_ms: duration_ms(timeframe)?,
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        !self.rx.is_closed() && *self.state.borrow() == MarketDataState::Live
+    }
+
+    fn insert(&mut self, candle: Candle) -> Result<(), String> {
+        let open_time =
+            i64::try_from(candle.open_time.0).map_err(|_| "invalid exchange candle time")?;
+        let venue_close =
+            i64::try_from(candle.close_time.0).map_err(|_| "invalid exchange candle time")?;
+        let close_time = open_time
+            .checked_add(self.interval_ms)
+            .ok_or("invalid exchange candle time")?;
+        if venue_close != close_time && venue_close.checked_add(1) != Some(close_time) {
+            return Err("invalid exchange candle duration".into());
+        }
+        self.history.insert(
+            close_time,
+            strategies::Candle {
+                open_time,
+                close_time,
+                open: candle.open.as_f64(),
+                high: candle.high.as_f64(),
+                low: candle.low.as_f64(),
+                close: candle.close.as_f64(),
+            },
+        );
+        if self.history.len() > 500 {
+            self.history.pop_first();
+        }
+        Ok(())
+    }
+}
+
+fn active_settings(router: &ControllerRouter, bootstrap: &Settings) -> Result<Settings, String> {
+    let settings: Settings =
+        serde_json::from_value(router.settings()).map_err(|error| error.to_string())?;
+    if settings.bot_name != bootstrap.bot_name
+        || settings.market != bootstrap.market
+        || settings.network != bootstrap.network
+        || settings.capital != bootstrap.capital
+        || settings.strategy.entry_timeframe != bootstrap.strategy.entry_timeframe
+        || settings.strategy.trend_timeframe != bootstrap.strategy.trend_timeframe
+        || settings
+            .execution
+            .as_ref()
+            .is_some_and(|execution| execution.mode != ExecutionMode::Exchange)
+    {
+        return Err(
+            "settings change requires a flat, explicitly reconfigured exchange scope".into(),
+        );
+    }
+    Ok(settings)
+}
+
+fn merge_missing_settings(stored: &mut Value, defaults: &Value) {
+    if let (Some(stored), Some(defaults)) = (stored.as_object_mut(), defaults.as_object()) {
+        for (field, default) in defaults {
+            let value = stored.entry(field).or_insert_with(|| default.clone());
+            merge_missing_settings(value, default);
+        }
+    }
+}
+
+fn signal_for(
+    entry: &CandleFeed,
+    trend: &CandleFeed,
+    settings: &Settings,
+    last_evaluated: Option<i64>,
+    now: i64,
+) -> Result<Option<RiskSignal>, String> {
+    if !entry.is_live() || !trend.is_live() {
+        return Ok(None);
+    }
+    let Some((&close, _)) = entry.history.last_key_value() else {
+        return Ok(None);
+    };
+    if last_evaluated.is_some_and(|previous| close <= previous) {
+        return Ok(None);
+    }
+    let strategy = settings.strategy.build(&settings.market)?;
+    if close > now || now - close >= strategy.entry_duration_ms() {
+        return Ok(None);
+    }
+    let entry: Vec<_> = entry
+        .history
+        .range(..=close)
+        .map(|(_, candle)| *candle)
+        .collect();
+    let trend: Vec<_> = trend
+        .history
+        .range(..=close)
+        .map(|(_, candle)| *candle)
+        .collect();
+    Ok(strategy
+        .evaluate(&trend, &entry, now)
+        .map_err(|error| error.to_string())?
+        .map(|signal| settings.strategy.risk_signal(signal, &strategy)))
+}
+
+/// Venue clock-skew evidence for operators: latest `venue - local` estimate,
+/// the configured tolerance, whether the latest observation exceeded it and
+/// how many observations have exceeded it since start.
+fn clock_skew_status(adapter: &HyperliquidAdapter) -> Value {
+    json!({
+        "skewMs": adapter.clock_skew_ms(),
+        "maxMs": adapter.max_clock_skew_ms(),
+        "alarm": adapter.clock_skew_alarm(),
+        "alarmCount": adapter.clock_skew_alarm_count(),
+    })
+}
+
+async fn publish(
+    store: &MongoStore,
+    controller: &ControllerRouter,
+    bot: &str,
+    mut status: Value,
+    now: i64,
+) -> Result<(), String> {
+    if let Some(portfolio) = store
+        .load_bot_document(bot)
+        .await
+        .map_err(|error| error.to_string())?
+        .and_then(|bot| bot.get("runtime")?.get("portfolio").cloned())
+    {
+        if let Some(fields) = status.as_object_mut() {
+            fields.insert("lastPortfolioDecision".into(), portfolio.clone());
+        }
+        controller.update_portfolio(portfolio);
+    }
+    controller.update_effective_state(status.clone());
+    store
+        .publish_runtime_state(bot, &status, now)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn serve_exchange(
+    adapter: &HyperliquidAdapter,
+    store: &MongoStore,
+    scope: &mut QualificationScope<'_>,
+    settings: &Settings,
+    controller: &ControllerRouter,
+) -> Result<(), String> {
+    let symbol = Symbol::from(scope.market);
+    let mut entry =
+        CandleFeed::subscribe(adapter, &symbol, &settings.strategy.entry_timeframe).await?;
+    let mut trend =
+        CandleFeed::subscribe(adapter, &symbol, &settings.strategy.trend_timeframe).await?;
+    let mut book = adapter
+        .subscribe_book_updates()
+        .map_err(|error| error.to_string())?;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_book_review = Instant::now();
+    let mut last_evaluated = None;
+    let mut position_open = false;
+    let mut last_error = None;
+    let clock = SystemClock;
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    loop {
+        let review = tokio::select! {
+            result = &mut shutdown => {
+                result.map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+            _ = watchdog.tick() => {
+                if entry.rx.is_closed() {
+                    entry = CandleFeed::subscribe(adapter, &symbol, &settings.strategy.entry_timeframe).await?;
+                }
+                if trend.rx.is_closed() {
+                    trend = CandleFeed::subscribe(adapter, &symbol, &settings.strategy.trend_timeframe).await?;
+                }
+                true
+            }
+            update = book.changed() => {
+                if update.is_err() {
+                    book = adapter.subscribe_book_updates().map_err(|error| error.to_string())?;
+                }
+                position_open && last_book_review.elapsed() >= Duration::from_millis(500)
+            }
+            candle = entry.rx.recv(), if !entry.rx.is_closed() || !entry.rx.is_empty() => {
+                if let Some(candle) = candle {
+                    if let Err(error) = entry.insert(candle) {
+                        eprintln!("exchange entry candle rejected: {error}");
+                    }
+                }
+                false
+            }
+            candle = trend.rx.recv(), if !trend.rx.is_closed() || !trend.rx.is_empty() => {
+                if let Some(candle) = candle {
+                    if let Err(error) = trend.insert(candle) {
+                        eprintln!("exchange trend candle rejected: {error}");
+                    }
+                }
+                false
+            }
+        };
+        let active = match active_settings(controller, settings) {
+            Ok(active) => active,
+            Err(error) => {
+                controller.restore_operator_pause(true);
+                if last_error.as_ref() != Some(&error) {
+                    eprintln!("exchange settings rejected: {error}");
+                }
+                settings.clone()
+            }
+        };
+        if !review {
+            continue;
+        }
+        last_book_review = Instant::now();
+        let now = clock.now_ms();
+        let scope_id = scope.scope_id();
+        if matches!(
+            store
+                .renew_lease(&scope_id, scope.owner, scope.epoch, LEASE_TTL_MS, now)
+                .await,
+            Ok(false)
+        ) {
+            if let Ok(lease) = store
+                .acquire_lease(&scope_id, scope.owner, LEASE_TTL_MS, now)
+                .await
+            {
+                scope.epoch = lease.epoch;
+            }
+        }
+        let paused = controller.operator_paused();
+        let status = match maintain_exchange(
+            adapter,
+            store,
+            &clock,
+            scope,
+            &active.risk,
+            active.capital,
+            paused,
+        )
+        .await
+        {
+            Ok(status) => {
+                last_error = None;
+                status
+            }
+            Err(error) => {
+                if last_error.as_ref() != Some(&error) {
+                    eprintln!("exchange reconciliation pending: {error}");
+                }
+                last_error = Some(error);
+                json!({"entriesAllowed": false, "health": {"ready": false, "state": "NOT_READY", "reason": "exchange_reconciliation_pending", "online": false}})
+            }
+        };
+        if let Some(quantity) = status
+            .pointer("/health/verifiedExposure/snapshot/venue_size")
+            .and_then(Value::as_f64)
+        {
+            position_open = quantity != 0.0;
+        }
+        let ready = status.get("entriesAllowed").and_then(Value::as_bool) == Some(true);
+        let mut status = status;
+        if let Some(fields) = status.as_object_mut() {
+            fields.insert("clockSkew".into(), clock_skew_status(adapter));
+        }
+        publish(store, controller, scope.bot, status, now).await?;
+        if ready && !controller.operator_paused() {
+            match signal_for(&entry, &trend, &active, last_evaluated, now) {
+                Ok(Some(signal)) if !controller.operator_paused() => {
+                    let mut tracker = RunTracker::default();
+                    let entry = ExchangeEntry {
+                        signal: &signal,
+                        config: &active.risk,
+                        capital: active.capital,
+                        portfolio_limits: active.portfolio_limits,
+                        entries_paused: controller.operator_paused(),
+                        operator_paused: Some(&|| controller.operator_paused()),
+                    };
+                    if let Err(error) =
+                        run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
+                            .await
+                    {
+                        eprintln!("exchange entry cycle: {error}");
+                    }
+                    last_evaluated = Some(signal.candle_close_time);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("exchange strategy pending: {error}"),
+            }
+        }
+    }
+}
+
+async fn run_async(args: &[String]) -> Result<(), String> {
+    let config_file =
+        super::flag_value(args, "--config").ok_or("exchange mode requires --config <path>")?;
+    let settings: Settings =
+        serde_json::from_str(&fs::read_to_string(config_file).map_err(|error| error.to_string())?)
+            .map_err(|error| format!("invalid exchange configuration: {error}"))?;
+    settings.strategy.build(&settings.market)?;
+    risk_engine::PerpetualRisk::new(settings.risk.clone(), 30_000)
+        .map_err(|error| error.to_string())?;
+    if settings.bot_name.is_empty()
+        || settings.market != settings.risk.market
+        || settings.capital <= Decimal::ZERO
+    {
+        return Err("invalid exchange scope or capital".into());
+    }
+    let account = env::var("ROBOPER_HYPERLIQUID_ACCOUNT")
+        .map_err(|_| "exchange account is required")?
+        .to_ascii_lowercase();
+    let secret = SecretString::new(
+        env::var("ROBOPER_HYPERLIQUID_SECRET").map_err(|_| "exchange agent secret is required")?,
+    );
+    let mongo =
+        MongoStore::connect(&env::var("MONGODB_URI").map_err(|_| "MongoDB URI is required")?)
+            .await
+            .map_err(|_| "could not connect to MongoDB")?;
+    mongo
+        .install_account_reservation_ttl()
+        .await
+        .map_err(|error| error.to_string())?;
+    let adapter = HyperliquidAdapter::new(
+        &account,
+        secret,
+        settings.network == Network::Testnet,
+        &settings.market,
+    )
+    .map_err(|_| "invalid exchange credentials or market")?
+    .with_slippage_bps(settings.risk.slippage_bps)
+    .with_max_clock_skew_ms(settings.risk.max_clock_skew_ms)
+    .map_err(|error| error.to_string())?;
+    let now = SystemClock.now_ms();
+    let owner = format!("exchange-{}-{now}", std::process::id());
+    let mut scope = QualificationScope {
+        bot: &settings.bot_name,
+        account: &account,
+        network: settings.network.as_str(),
+        market: &settings.market,
+        owner: &owner,
+        epoch: 0,
+    };
+    let scope_id = scope.scope_id();
+    let lease = mongo
+        .acquire_lease(&scope_id, &owner, LEASE_TTL_MS, now)
+        .await
+        .map_err(|error| error.to_string())?;
+    scope.epoch = lease.epoch;
+    let result = async {
+        let configured = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
+        mongo
+            .register_bot_settings(scope.bot, &configured, now)
+            .await
+            .map_err(|error| error.to_string())?;
+        let stored = mongo
+            .load_bot_document(scope.bot)
+            .await
+            .map_err(|error| error.to_string())?;
+        let current = stored
+            .and_then(|bot| bot.get("settings").cloned())
+            .unwrap_or_else(|| configured.clone());
+        let mut effective = current.clone();
+        merge_missing_settings(&mut effective, &configured);
+        if effective != current
+            && !mongo
+                .update_bot_settings_guarded(scope.bot, &current, &effective, SystemClock.now_ms())
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            return Err("exchange settings were updated during startup".to_string());
+        }
+        let controller = Arc::new(ControllerRouter::exchange(
+            scope.bot,
+            effective,
+            mongo.clone(),
+        ));
+        if let Some(checkpoint) = mongo.load_checkpoint(&scope, SystemClock.now_ms()).await? {
+            controller.restore_operator_pause(checkpoint.safety.entries_paused);
+        }
+        if args.iter().any(|arg| arg == "--start-paused") {
+            controller.restore_operator_pause(true);
+        }
+        let listen = super::flag_value(args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
+        let mut server = spawn_controller_server(&listen, controller.clone())?;
+        eprintln!("controller HTTP listening on {}", server.local_url());
+        eprintln!(
+            "hyperliquid websocket connected: {}",
+            adapter.details().websocket_connected
+        );
+        let result = serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller).await;
+        server.shutdown();
+        result
+    }
+    .await;
+    let released = mongo
+        .release_lease(&scope_id, &owner, scope.epoch, SystemClock.now_ms())
+        .await;
+    result?;
+    released.map_err(|error| error.to_string())
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(run_async(args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::model::Timestamp;
+    use domain::trace::PriceSource;
+
+    #[test]
+    fn candle_feed_normalizes_inclusive_exchange_boundaries() -> Result<(), String> {
+        let (_, rx) = mpsc::channel(1);
+        let (_, state) = watch::channel(MarketDataState::Live);
+        let mut feed = CandleFeed {
+            rx,
+            state,
+            history: BTreeMap::new(),
+            interval_ms: 900_000,
+        };
+        let mut candle = Candle {
+            symbol: Symbol::from("BTC"),
+            timeframe: Timeframe("15m".into()),
+            open_time: Timestamp(900_000),
+            close_time: Timestamp(1_799_999),
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ONE,
+            source: PriceSource("exchange".into()),
+            observed_at: Timestamp(1_800_000),
+        };
+        feed.insert(candle.clone())?;
+        candle.close_time = Timestamp(1_800_000);
+        feed.insert(candle.clone())?;
+        assert_eq!(feed.history.len(), 1);
+        assert_eq!(
+            feed.history
+                .first_key_value()
+                .map(|(_, candle)| candle.close_time),
+            Some(1_800_000)
+        );
+        candle.close_time = Timestamp(1_799_998);
+        assert!(feed.insert(candle).is_err());
+        Ok(())
+    }
+}
