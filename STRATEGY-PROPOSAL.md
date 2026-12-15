@@ -1,6 +1,6 @@
 # Proposal: Strategy Lab, Indicator Library, Strategy Packages and Rule DSL
 
-**Status:** proposal / discussion draft, revision 2. No implementation is committed by this document.
+**Status:** revision 2, accepted as the working direction. Phase 0 is done (§20, decisions in §24.1). **Next: Phase 1**, following the PR sequence in §20.
 
 **Revision 2 changes:** the target is now a *strategy lab* (backtest and experiment environment) that runs the same Rust engine as the bot, with three strategy levels (parameters/composition packages, rule DSL, compiled Rust). Strategies use an explicit deterministic `step` state model instead of stateless window recomputation. Numeric and temporal semantics, action semantics, package compatibility, trust and qualification are now specified. The full starting indicator catalogue is in §9. The phases are reordered: lab and evidence come first, the DSL comes last.
 
@@ -598,18 +598,32 @@ Each one becomes an explicit parameter or a documented decision of the block:
 
 Each phase is delivered as small PRs with one concern each (`AGENTS.md` rule 8). Moving code and changing behaviour are separate PRs.
 
-### Phase 0 — Lock decisions and housekeeping
+### Phase 0 — Lock decisions and housekeeping (done)
 
-- Lock §24 decisions 1–6 (done: §24.1).
-- Remove the duplicated `STRATEGY_ID` constant in `replay.rs` by using the one in `strategies::descriptor`.
+- [x] Lock §24 decisions 1–6 (§24.1).
+- [x] Remove the duplicated `STRATEGY_ID` constant in `replay.rs` by using the one in `strategies::descriptor`.
+- [x] Prerequisites on the paper path: reconciled capital basis (PB-01) and exit trigger-candle provenance (PB-02) in Rust; serializable risk review inputs (AUDIT-PLAN PR-D4).
 
-### Phase 1 — Foundations
+### Phase 1 — Foundations (next)
 
-- Contract types in `domain`: `StepInput`, `Decision`, `Action`, `TradeContext`, `RecentTradeSummary`, capabilities, descriptor.
-- Step-model runtime with anchoring, checkpoints and state hashing.
-- Indicator library API, registry, batch/incremental forms; port `ema/v1` and `atr/v1` **unchanged**; add the rest of Tier 1 and the §9.5 primitives.
-- Volume propagation into strategy candles.
-- EMA/ATR as a compiled block (ring-buffer state); concrete strategy types removed from the runtimes; `trace/v1` parity unchanged.
+PR sequence. Every PR keeps `cargo xtask ci` green and `cargo xtask gap` at zero.
+
+1. **P1-1 · Contract types.** Add the `domain::strategy` types from §24.1 decision 3, with serde and canonical-serialization tests. No runtime uses them yet.
+2. **P1-2 · Indicator API (move only).** Add the `strategies::indicators` registry and batch/incremental API, and move `ema/v1` and `atr/v1` into it unchanged. Behaviour and descriptor hash stay identical.
+3. **P1-3 · Volume in strategy candles.** Add volume to `strategies::Candle` and carry it from `domain::Candle`. EMA/ATR does not read it.
+4. **P1-4 · Tier 1 indicators and primitives.** One PR per family:
+   - `sma`/`rma`/`stdev`;
+   - `tr`/`bollinger`;
+   - `rsi`;
+   - `adx`;
+   - `chop`;
+   - `vwap`/`volume_sma`;
+   - the §9.5 primitives.
+   Each PR has reference vectors, warmup, edge cases, batch/incremental bit-identity (`proptest`) and a hostile-input corpus entry. `libm` is added with the first transcendental function (`chop`).
+5. **P1-5 · Step runtime.** Add the `Strategy` trait, anchoring, state hashing and `strategy_checkpoints` persistence with the restart rules of §24.1 decision 1.
+6. **P1-6 · EMA/ATR on the step runtime.** Make EMA/ATR a compiled block with ring-buffer state, and remove the concrete `EmaAtrPullback` type from `exchange_cli`, `paper_cli`, `paper_runtime` and `replay`. `trace/v1` parity stays unchanged.
+
+AUDIT-PLAN PR-D6 follows P1-1, so strategy decisions are recorded with the new types.
 
 ### Phase 2 — Lab MVP (compiled strategies only)
 

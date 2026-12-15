@@ -10,6 +10,8 @@ This is a Cargo workspace. Two documents govern the work:
   reproducible gap-measurement harness.
 - `AGENTS.md` — engineering rules (Never crash, pure Rust with confirmed
   exceptions, testing discipline) and the `This repository` layout/checks.
+- `STRATEGY-PROPOSAL.md` — the strategy lab, indicator library, strategy
+  packages and their phased plan. It drives the next stage of work.
 
 The Hyperliquid execution adapter is implemented on `hypersdk` with a
 WebSocket-first transport. See `ARCHITECTURE.md` §11.1.1–§11.1.2 for the
@@ -21,6 +23,45 @@ checks. The [daily audit plan](AUDIT-PLAN.md) describes how an agent will review
 each trading day from the recorded decisions. The
 [PaperBot audit follow-up](PAPERBOT-AUDIT-FOLLOWUP.md) tracks the open findings
 from the paper database audit.
+
+## Status and next steps
+
+**Done.** The execution plane runs paper and Hyperliquid testnet with the
+shared risk policy, S1–S8 safety, the event-sourced journal and the controller
+API. BTC perpetual engineering qualification on testnet is complete
+([evidence](RISK-QUALIFICATION.md)). Replay parity with SampleBot is at zero gap.
+Phase 0 of the [strategy proposal](STRATEGY-PROPOSAL.md#20-phased-implementation-plan)
+is closed, the review inputs are serializable for the audit (PR-D4), and the
+Rust side of PB-01 and PB-02 is closed.
+
+**Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
+
+1. **Strategy, Phase 1 (main track).** Follow the PR sequence in
+   [STRATEGY-PROPOSAL §20](STRATEGY-PROPOSAL.md#phase-1--foundations-next). Start
+   with the `domain::strategy` contract types and the move of `ema/v1` and
+   `atr/v1` into `strategies::indicators` without behaviour change. `cargo xtask
+   gap` must stay at zero throughout.
+2. **Audit tracking, alongside Phase 1.** [AUDIT-PLAN](AUDIT-PLAN.md#6-piano-di-implementazione)
+   PR-D2 (`audit` crate), PR-D3 (persistence) and PR-D5 (recorder) can start now.
+   PR-D6 waits for the Phase 1 contract types, so `StrategyEvaluated` records
+   `Decision` rather than today's `Analysis`. `audit_candles` uses the dataset
+   record shape fixed in [STRATEGY-PROPOSAL §24.1](STRATEGY-PROPOSAL.md#241-locked-in-phase-0).
+3. **Strategy, Phase 2: lab MVP.** Make the paper runtime feed- and
+   clock-injectable, then add `--mode backtest` on content-addressed datasets.
+4. **Mainnet readiness, independent of the strategy track.**
+   - A real testnet transfer exercising the account guard's daily-loss
+     adjustment, then operator sign-off ([cutover review](RISK-QUALIFICATION.md#cutover-review)).
+   - PB-04: runtime readiness and freshness publication.
+   - PB-03: bot description from the effective mode.
+   - PB-05: intent fee and exit provenance on the Rust intent path.
+   - [ARCHITECTURE §13](ARCHITECTURE.md#13-implementation-roadmap) Phase 6:
+     container image and compose file.
+   - [ARCHITECTURE §11.1.2](ARCHITECTURE.md#1112-hyperliquid-status-and-known-limitations):
+     the open adapter items.
+5. **Node.js follow-ups** in the SampleBot repository: the unchecked Node.js
+   items in [PAPERBOT-AUDIT-FOLLOWUP](PAPERBOT-AUDIT-FOLLOWUP.md).
+
+No mainnet order is authorized by any of these steps (AGENTS rule 4).
 
 ### Common provider
 

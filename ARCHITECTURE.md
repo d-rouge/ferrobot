@@ -598,6 +598,11 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 
 ## 13. Implementation Roadmap
 
+**Status (2026-12-15).**
+- **Phases 1–5 are complete.** The remaining items are listed in §11.1.2, and the `bot_events` publication is planned in [AUDIT-PLAN](AUDIT-PLAN.md) PR-D7.
+- **Phase 6 is open.** There is no container image or compose file yet. The testnet shadow and controlled paper windows are recorded in [RISK-QUALIFICATION.md](RISK-QUALIFICATION.md). Mainnet cutover still needs the real-transfer check and operator sign-off.
+- Strategy work beyond the EMA/ATR port follows [STRATEGY-PROPOSAL.md](STRATEGY-PROPOSAL.md). The overall order of next steps is in the [README](README.md#status-and-next-steps).
+
 ### Phase 1 — Foundations and contracts (Week 1)
 1. Initialize the Cargo workspace and CI (GitHub Actions for `cargo check`, `cargo clippy`, `cargo test`).
 2. Implement `crates/domain` with the full type set and safe `Decimal` rounding (Section 2).
