@@ -1,6 +1,6 @@
 # Proposal: Strategy Lab, Indicator Library, Strategy Packages and Rule DSL
 
-**Status:** revision 2, accepted as the working direction. Phase 0 is done (§20, decisions in §24.1). **Next: Phase 1**, following the PR sequence in §20.
+**Status.** Revision 2 is the accepted working direction. Phase 0 and P1-1 through P1-4 are complete. P1-5, the common step runtime, is the next item. [Implementation status](#phase-1--foundations-in-progress)
 
 **Revision 2 changes:** the target is now a *strategy lab* (backtest and experiment environment) that runs the same Rust engine as the bot, with three strategy levels (parameters/composition packages, rule DSL, compiled Rust). Strategies use an explicit deterministic `step` state model instead of stateless window recomputation. Numeric and temporal semantics, action semantics, package compatibility, trust and qualification are now specified. The full starting indicator catalogue is in §9. The phases are reordered: lab and evidence come first, the DSL comes last.
 
@@ -59,7 +59,8 @@ The strategy never places orders, sizes positions, changes risk limits or bypass
 
 Useful existing foundations:
 
-- `crates/strategies` is pure and broker-independent. It exposes `EmaAtrPullback`, `Signal`, `Analysis`, `StrategyExitRule` and the EMA/ATR indicators.
+- `crates/strategies` is pure and broker-independent. It exposes `EmaAtrPullback`, `Signal`, `Analysis` and `StrategyExitRule`. The library also exposes versioned batch and incremental APIs for all Tier 1 indicators and §9.5 primitives.
+- `domain::strategy` holds the shared strategy contract. Strategy candles carry volume in base units when the feed provides it. Paper inputs and saved candles can omit volume.
 - `ema`/`atr` reproduce the `@algo-trading/strategies` indicators **bit-for-bit** in `f64`: EMA uses an SMA seed with the first value at index `period - 1`, ATR uses a Wilder seed with the first value at index `period`. Both recompute over the supplied candle window.
 - A parameter descriptor and canonical `descriptor_hash` already exist for the installed EMA/ATR strategy.
 - `risk_engine::RiskSignal` is the boundary between strategy and risk: direction, candle times, stop and target. It carries no quantity, leverage or exchange order payload.
@@ -71,9 +72,7 @@ Useful existing foundations:
 Current rigid points:
 
 - `EmaAtrPullback` is a concrete type in `exchange_cli`, `paper_cli`, `paper_runtime` and `replay`.
-- The catalog is effectively one hard-coded strategy. `STRATEGY_ID` is a constant in `strategies::descriptor` and is **duplicated** as a separate constant in `bin/roboperp-bot/src/replay.rs`.
-- Only EMA and ATR exist.
-- `strategies::Candle` carries OHLC but not volume, while `domain::Candle` includes volume.
+- The runtime catalog contains a single compiled strategy. The bot and replay share its `STRATEGY_ID` from `strategies`.
 - Timeframes are fixed constants (15m trend, 5m entry) with an override constructor.
 - The execution path is built around protected IOC entries and static stop/target protection. Resting post-only limit orders are not part of the execution contract.
 - `protection_policy` implements a specific fraction-based trailing/break-even policy with verified stop replacement, but not a generic strategy-driven protection action.
@@ -172,7 +171,7 @@ The existing EMA/ATR strategy recomputes indicators over the history window supp
 
 ## 8. Numeric and temporal semantics
 
-1. **Indicator and strategy math uses `f64`** (IEEE-754 binary64), matching the oracle. Domain, risk and journal values stay `Decimal`; conversion happens at the strategy→risk boundary with explicit rounding.
+1. **Indicator and strategy math uses `f64`** (IEEE-754 binary64), matching the oracle. The operational domain model and journal use `Decimal` for prices and quantities. The strategy contract carries proposed prices in `f64` and the risk boundary converts them with explicit instrument rounding.
 2. **Transcendental functions** (`ln`, `log10`, `exp`, `sqrt` beyond the IEEE-exact basic operations) come from one pinned pure-Rust implementation (the `libm` crate), not from the platform libm, so results do not depend on OS or CPU. `sqrt` is IEEE-exact and may use `f64::sqrt`.
 3. **No fused multiply-add** and no reassociation. Formulas are written in the documented operation order, and the code must keep that order.
 4. **Fixed reduction order.** Windowed sums are computed oldest → newest over the window at each step. Running add/subtract accumulators are **not** used, because they drift and are not associative. The cost is O(n) per step with n ≤ max lookback, which is acceptable.
@@ -278,6 +277,10 @@ Primitives are the building blocks used by L1 blocks and the L2 DSL. They carry 
 - Division by a zero range, zero volume or zero variance follows the rule documented in the table. When the table gives no rule, the result is *missing*, never non-finite.
 - Inputs with non-finite OHLCV, `high < low`, `close` outside `[low, high]`, or non-monotonic timestamps are rejected as a data error.
 - Each indicator documents its warmup as a function of its parameters. Chained indicators expose their total warmup, so the descriptor can compute `history_bars`.
+- CHOP also returns a missing value at period 1 because `log10(1)` is zero. ADX returns missing values at zero smoothed true range and leaves the DX average at its previous observation.
+- VWAP and the session primitive assign each candle to the session containing its open time. UTC weeks start on Monday. An activation session starts with the first candle supplied to its state. An intra-session gap is a data error.
+- Volume indicators distinguish a recorded zero volume from a missing volume. A zero cumulative VWAP volume produces a missing value, and a zero volume SMA produces a missing relative volume. Missing, negative or non-finite volume is a data error.
+- Pivot highs and lows use strict comparisons with the surrounding candles. Setup invalidation and timeout take precedence over a simultaneous arm signal. An armed setup keeps its original captured value.
 
 ### 9.7 Tier 3 — perpetual-market data (later)
 
@@ -598,32 +601,35 @@ Each one becomes an explicit parameter or a documented decision of the block:
 
 Each phase is delivered as small PRs with one concern each (`AGENTS.md` rule 8). Moving code and changing behaviour are separate PRs.
 
+Update the status here and the affected project documentation when each implementation step is completed.
+
 ### Phase 0 — Lock decisions and housekeeping (done)
 
 - [x] Lock §24 decisions 1–6 (§24.1).
 - [x] Remove the duplicated `STRATEGY_ID` constant in `replay.rs` by using the one in `strategies::descriptor`.
 - [x] Prerequisites on the paper path: reconciled capital basis (PB-01) and exit trigger-candle provenance (PB-02) in Rust; serializable risk review inputs (AUDIT-PLAN PR-D4).
 
-### Phase 1 — Foundations (next)
+### Phase 1 — Foundations (in progress)
 
 PR sequence. Every PR keeps `cargo xtask ci` green and `cargo xtask gap` at zero.
 
-1. **P1-1 · Contract types.** Add the `domain::strategy` types from §24.1 decision 3, with serde and canonical-serialization tests. No runtime uses them yet.
-2. **P1-2 · Indicator API (move only).** Add the `strategies::indicators` registry and batch/incremental API, and move `ema/v1` and `atr/v1` into it unchanged. Behaviour and descriptor hash stay identical.
-3. **P1-3 · Volume in strategy candles.** Add volume to `strategies::Candle` and carry it from `domain::Candle`. EMA/ATR does not read it.
-4. **P1-4 · Tier 1 indicators and primitives.** One PR per family:
-   - `sma`/`rma`/`stdev`;
-   - `tr`/`bollinger`;
-   - `rsi`;
-   - `adx`;
-   - `chop`;
-   - `vwap`/`volume_sma`;
-   - the §9.5 primitives.
-   Each PR has reference vectors, warmup, edge cases, batch/incremental bit-identity (`proptest`) and a hostile-input corpus entry. `libm` is added with the first transcendental function (`chop`).
-5. **P1-5 · Step runtime.** Add the `Strategy` trait, anchoring, state hashing and `strategy_checkpoints` persistence with the restart rules of §24.1 decision 1.
-6. **P1-6 · EMA/ATR on the step runtime.** Make EMA/ATR a compiled block with ring-buffer state, and remove the concrete `EmaAtrPullback` type from `exchange_cli`, `paper_cli`, `paper_runtime` and `replay`. `trace/v1` parity stays unchanged.
+- [x] **P1-1 · Contract types.** Added the [`domain::strategy` contract](crates/domain/src/strategy.rs) from §24.1 decision 3, with serde and canonical-serialization tests.
+- [x] **P1-2 · Indicator API.** Added the [indicator registry](crates/strategies/src/indicators.rs) and batch and incremental APIs for `ema/v1` and `atr/v1`. The descriptor hash and replay match the reference.
+- [x] **P1-3 · Volume in strategy candles.** Propagated volume from `domain::Candle` to `strategies::Candle` in the exchange feed and through optional volume in the paper feed and saved state.
+- [x] **P1-4 · Tier 1 indicators and primitives.** Completed all seven families.
+  - [x] `sma/v1`, `rma/v1` and `stdev/v1`.
+  - [x] `tr/v1` and `bollinger/v1`.
+  - [x] `rsi/v1`.
+  - [x] `adx/v1`.
+  - [x] `chop/v1` with `libm` 0.2.16.
+  - [x] `vwap/v1` and `volume_sma/v1`.
+  - [x] All 17 versioned [primitives](crates/strategies/src/primitives.rs) from §9.5.
+- [ ] **P1-5 · Step runtime (next).** Add the `Strategy` trait, anchoring, state hashing and `strategy_checkpoints` persistence with the restart rules of §24.1 decision 1.
+- [ ] **P1-6 · EMA/ATR on the step runtime.** Make EMA/ATR a compiled block with ring-buffer state and migrate `exchange_cli`, `paper_cli`, `paper_runtime` and `replay` to the common runtime. Keep `trace/v1` parity at zero.
 
-AUDIT-PLAN PR-D6 follows P1-1, so strategy decisions are recorded with the new types.
+Verification through P1-4 includes the [strategy tests](crates/strategies/tests/it/main.rs) for reference vectors, warmup, edge cases and batch and incremental bit identity, plus the [hostile-input corpus](xtask/src/corpus.rs). The latest `cargo xtask ci` passed with 43 strategy tests, 17 corpus cases and 20 of 20 SampleBot replay events matched.
+
+P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-implementazione). The runtime integration and recording of strategy decisions are still open.
 
 ### Phase 2 — Lab MVP (compiled strategies only)
 
@@ -781,7 +787,7 @@ Assessed and **not** relevant: [avhz/RustQuant](https://github.com/avhz/RustQuan
 | `proptest` (dev) | §18, Phase 1 | Batch vs incremental bit-identity; hostile-input sweeps |
 | `kand`, `rust_ti` (dev only) | §18, Phase 1/6 | Independent reference vectors for indicators. They are never used at runtime: seed conventions differ, so differences are documented or compared after warmup |
 | `arrow` + `parquet` | §13.2, Phase 2 | Content-addressed historical datasets. NDJSON + sha256 is acceptable for the MVP |
-| `serde_json_canonicalizer` | §10.5, Phase 5 | RFC 8785 canonical JSON, verified with cross-language test vectors |
+| `serde_json_canonicalizer` | §10.5, P1-1 tests and Phase 5 | P1-1 uses it as a development dependency for RFC 8785 test vectors. Phase 5 uses canonical JSON for packages and cross-language verification. |
 | `ed25519-dalek` | §12.3, Phase 5 | Package signatures and the bot's signing-key allowlist |
 | `statrs` | §13.5, later | Statistics for qualification, if needed |
 

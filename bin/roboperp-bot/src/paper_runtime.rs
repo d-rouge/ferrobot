@@ -158,6 +158,12 @@ pub struct PaperCandle {
     pub low: Decimal,
     #[serde(with = "decimal_str")]
     pub close: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub volume: Option<Decimal>,
 }
 
 impl PaperCandle {
@@ -172,7 +178,20 @@ impl PaperCandle {
         }
     }
 
-    fn from_venue(candle: Candle) -> Result<Self, String> {
+    fn to_strategy(&self) -> strategies::Candle {
+        let candle = self.to_venue();
+        strategies::Candle {
+            open_time: candle.open_time,
+            close_time: candle.close_time,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            volume: self.volume.map(|volume| volume.as_f64()),
+        }
+    }
+
+    fn from_venue(candle: Candle, volume: Option<Decimal>) -> Result<Self, String> {
         let convert = |value: f64, label: &str| {
             Decimal::try_from(value)
                 .ok()
@@ -186,6 +205,7 @@ impl PaperCandle {
             high: convert(candle.high, "high")?,
             low: convert(candle.low, "low")?,
             close: convert(candle.close, "close")?,
+            volume,
         })
     }
 }
@@ -931,6 +951,16 @@ impl PaperRuntime {
         candle: Candle,
         observed_at_ms: i64,
     ) -> Result<(), String> {
+        self.feed_candle_with_volume(timeframe, candle, None, observed_at_ms)
+    }
+
+    pub fn feed_candle_with_volume(
+        &self,
+        timeframe: &str,
+        candle: Candle,
+        volume: Option<Decimal>,
+        observed_at_ms: i64,
+    ) -> Result<(), String> {
         if timeframe.is_empty()
             || candle.open_time >= candle.close_time
             || candle.close_time > observed_at_ms
@@ -944,7 +974,10 @@ impl PaperRuntime {
         {
             return Err("invalid or unclosed paper candle".into());
         }
-        let stored = PaperCandle::from_venue(candle)?;
+        if volume.is_some_and(|volume| volume < Decimal::ZERO) {
+            return Err("invalid paper candle volume".into());
+        }
+        let mut stored = PaperCandle::from_venue(candle, volume)?;
         let mut state = self.lock();
         state.inner.now_ms = state.inner.now_ms.max(observed_at_ms);
         let entries = state
@@ -956,6 +989,7 @@ impl PaperRuntime {
             .iter_mut()
             .find(|entry| entry.open_time == stored.open_time)
         {
+            stored.volume = stored.volume.or(existing.volume);
             *existing = stored;
         } else {
             entries.push(stored);
@@ -1267,14 +1301,7 @@ impl PaperRuntime {
                     .rev()
                     .filter(|stored| stored.close_time <= close_time)
                     .take(bars)
-                    .map(|stored| strategies::Candle {
-                        open_time: stored.open_time,
-                        close_time: stored.close_time,
-                        open: stored.open.as_f64(),
-                        high: stored.high.as_f64(),
-                        low: stored.low.as_f64(),
-                        close: stored.close.as_f64(),
-                    })
+                    .map(PaperCandle::to_strategy)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -2746,12 +2773,19 @@ mod tests {
             low: 99.0,
             close: 100.5,
         };
-        let stored = PaperCandle::from_venue(candle).unwrap();
+        let stored = PaperCandle::from_venue(candle, Some(Decimal::new(12_345, 3))).unwrap();
         assert_eq!(stored.to_venue(), candle);
-        assert!(PaperCandle::from_venue(Candle {
-            open: f64::NAN,
-            ..candle
-        })
+        assert_eq!(
+            stored.to_strategy().volume,
+            stored.volume.map(|volume| volume.as_f64())
+        );
+        assert!(PaperCandle::from_venue(
+            Candle {
+                open: f64::NAN,
+                ..candle
+            },
+            None,
+        )
         .is_err());
     }
 }

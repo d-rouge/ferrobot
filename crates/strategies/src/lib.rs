@@ -24,8 +24,10 @@
 
 mod descriptor;
 mod exits;
-mod indicators;
+pub mod indicators;
 mod parameters;
+pub mod primitives;
+mod session;
 mod strategy;
 
 pub use descriptor::{descriptor_hash, ema_atr_parameter_descriptor, STRATEGY_ID};
@@ -36,8 +38,7 @@ pub use parameters::{
 };
 pub use strategy::{Analysis, Direction, EmaAtrPullback, Indicators, Reason, Signal};
 
-/// A closed candle, expressed with the same `f64` OHLC and millisecond times
-/// the reference strategy consumes.
+/// A closed candle with `f64` prices and millisecond times.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candle {
     pub open_time: i64,
@@ -46,4 +47,6 @@ pub struct Candle {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    /// Traded volume in base units, when supplied by the feed.
+    pub volume: Option<f64>,
 }

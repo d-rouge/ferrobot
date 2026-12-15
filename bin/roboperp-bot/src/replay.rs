@@ -35,6 +35,7 @@ const CANDLE_MS: i64 = EmaAtrPullback::ENTRY_INTERVAL_MS;
 /// The deterministic clock anchor, aligned to the 5m grid.
 const BASE: i64 = 1_800_000_000_000;
 const MARKET: &str = "BTC";
+const FIXTURE_VOLUME: f64 = 1.0;
 const STOP_ATR_MULTIPLIER: f64 = 1.2;
 const TARGET_R_MULTIPLIER: f64 = 1.5;
 
@@ -81,6 +82,7 @@ fn series_from(base: i64, length: usize, duration: i64, direction: f64) -> Vec<S
                 high: close + 1.0,
                 low: close - 1.0,
                 close,
+                volume: Some(FIXTURE_VOLUME),
             }
         })
         .collect()
@@ -96,7 +98,7 @@ fn candle_snapshot(market: &str, timeframe: &str, candle: &StrategyCandle) -> Ca
         high: dec(candle.high),
         low: dec(candle.low),
         close: dec(candle.close),
-        volume: dec_str("1"),
+        volume: candle.volume.map(dec).unwrap_or_default(),
         source: PriceSource("fixture".to_string()),
         observed_at: ts(candle.close_time),
     }
@@ -910,6 +912,7 @@ fn to_strategy_candle(candle: &Candle) -> StrategyCandle {
         high: candle.high,
         low: candle.low,
         close: candle.close,
+        volume: Some(FIXTURE_VOLUME),
     }
 }
 

@@ -8,9 +8,14 @@ publish.workspace = true
 description = "Pure strategy logic and the strategy catalog"
 
 [dependencies]
+chrono = { workspace = true }
 domain = { workspace = true }
+libm = { version = "=0.2.16", default-features = false }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-//! Reproducible hostile-input sweep for the risk, journal, paper and safety paths.
+//! Reproducible hostile-input sweep for risk, journal, paper, safety and indicators.
 //!
 //! Each case must return `Ok(())` without panicking. A panic is caught and
 //! reported with the fixture name so the CI check fails loudly.
@@ -16,6 +16,11 @@ use risk_engine::{
     ReservationTotals, RiskConfig, RiskQuote, RiskSignal, RiskState, StopLoss,
 };
 use safety::{classify, ClassifyInput};
+use strategies::indicators::{
+    ema, AdxV1, BollingerParams, BollingerV1, ChopV1, EmaV1, Indicator, IndicatorError, Period,
+    RmaV1, RsiV1, SmaV1, StdevV1, TrV1, VolumeSmaV1, VwapParams, VwapV1,
+};
+use strategies::primitives::{ChangeV1, Lookback, PivotParams, SessionAnchor, SessionV1, SumV1};
 
 fn check(condition: bool, fixture: &str, detail: &str) -> Result<(), String> {
     if condition {
@@ -501,10 +506,267 @@ fn malformed_paper_exit_quantity() -> Result<(), String> {
     )
 }
 
+fn malformed_indicator_inputs() -> Result<(), String> {
+    let fixture = "malformed_indicator_inputs";
+    check(ema(&[1.0], 0) == [None], fixture, "zero-period EMA")?;
+    for adversarial in [0, Period::MAX + 1, usize::MAX] {
+        check(
+            Period::new(adversarial) == Err(IndicatorError::InvalidPeriod(adversarial)),
+            fixture,
+            "out-of-range indicator period was accepted",
+        )?;
+    }
+    let period = Period::new(1).map_err(|error| error.to_string())?;
+    for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(
+            EmaV1.batch(&[input], period) == Err(IndicatorError::NonFiniteInput),
+            fixture,
+            "non-finite indicator input was accepted",
+        )?;
+    }
+    Ok(())
+}
+
+fn invalid_scalar_indicator_series() -> Result<(), String> {
+    let fixture = "invalid_scalar_indicator_series";
+    let period = Period::new(2).map_err(|error| error.to_string())?;
+    for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let series = [1.0, input];
+        let rejected = Err(IndicatorError::NonFiniteInput);
+        check(
+            SmaV1.batch(&series, period) == rejected
+                && RmaV1.batch(&series, period) == rejected
+                && StdevV1.batch(&series, period) == rejected,
+            fixture,
+            "non-finite scalar observation was accepted",
+        )?;
+    }
+    let overflow = Err(IndicatorError::NonFiniteOutput);
+    check(
+        SmaV1.batch(&[f64::MAX, f64::MAX], period) == overflow
+            && RmaV1.batch(&[f64::MAX, f64::MAX], period) == overflow
+            && StdevV1.batch(&[1e200, 0.0], period) == overflow,
+        fixture,
+        "non-finite scalar output was accepted",
+    )
+}
+
+fn invalid_range_and_band_inputs() -> Result<(), String> {
+    let fixture = "invalid_range_and_band_inputs";
+    let first = strategies::Candle {
+        open_time: 0,
+        close_time: 60_000,
+        open: f64::MAX,
+        high: f64::MAX,
+        low: f64::MAX,
+        close: f64::MAX,
+        volume: None,
+    };
+    let second = strategies::Candle {
+        open_time: 60_000,
+        close_time: 120_000,
+        open: -f64::MAX,
+        high: -f64::MAX,
+        low: -f64::MAX,
+        close: -f64::MAX,
+        volume: None,
+    };
+    check(
+        TrV1.batch(&[first, second], ()) == Err(IndicatorError::NonFiniteOutput)
+            && TrV1.batch(&[first, first], ()) == Err(IndicatorError::InvalidCandle),
+        fixture,
+        "true range accepted overflow or unordered candles",
+    )?;
+    let period = Period::new(2).map_err(|error| error.to_string())?;
+    check(
+        BollingerParams::new(period, f64::NAN) == Err(IndicatorError::InvalidMultiplier)
+            && BollingerParams::new(period, f64::MAX) == Err(IndicatorError::InvalidMultiplier),
+        fixture,
+        "invalid multiplier was accepted",
+    )?;
+    let params = BollingerParams::new(period, 2.0).map_err(|error| error.to_string())?;
+    check(
+        BollingerV1.batch(&[1e200, 0.0], params) == Err(IndicatorError::NonFiniteOutput)
+            && BollingerV1.batch(&[f64::NEG_INFINITY], params)
+                == Err(IndicatorError::NonFiniteInput),
+        fixture,
+        "Bollinger accepted non-finite data or calculations",
+    )
+}
+
+fn invalid_rsi_series() -> Result<(), String> {
+    let fixture = "invalid_rsi_series";
+    let period = Period::new(2).map_err(|error| error.to_string())?;
+    for adversarial in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(
+            RsiV1.batch(&[adversarial], period) == Err(IndicatorError::NonFiniteInput),
+            fixture,
+            "RSI accepted a non-finite observation during warmup",
+        )?;
+    }
+    let overflow = Err(IndicatorError::NonFiniteOutput);
+    check(
+        RsiV1.batch(&[f64::MAX, -f64::MAX], period) == overflow
+            && RsiV1.batch(&[0.0, -f64::MAX, 0.0, -f64::MAX], period) == overflow,
+        fixture,
+        "RSI accepted a non-finite change or smoothed average",
+    )
+}
+
+fn invalid_adx_series() -> Result<(), String> {
+    let fixture = "invalid_adx_series";
+    let period = Period::new(1).map_err(|error| error.to_string())?;
+    let first = strategies::Candle {
+        open_time: 0,
+        close_time: 60_000,
+        open: 1.0,
+        high: 1.0,
+        low: 1.0,
+        close: 1.0,
+        volume: None,
+    };
+    let second = strategies::Candle {
+        open_time: 60_000,
+        close_time: 120_000,
+        high: 1e307,
+        ..first
+    };
+    check(
+        AdxV1.batch(&[first, second], period) == Err(IndicatorError::NonFiniteOutput)
+            && AdxV1.batch(&[first, first], period) == Err(IndicatorError::InvalidCandle)
+            && AdxV1.batch(
+                &[strategies::Candle {
+                    volume: Some(f64::INFINITY),
+                    ..first
+                }],
+                period,
+            ) == Err(IndicatorError::NonFiniteInput),
+        fixture,
+        "ADX accepted overflow, unordered candles, or non-finite market data",
+    )
+}
+
+fn invalid_chop_series() -> Result<(), String> {
+    let fixture = "invalid_chop_series";
+    let period = Period::new(2).map_err(|error| error.to_string())?;
+    let first = strategies::Candle {
+        open_time: 0,
+        close_time: 60_000,
+        open: 1.0,
+        high: 1.0,
+        low: 1.0,
+        close: 1.0,
+        volume: None,
+    };
+    let wide = strategies::Candle {
+        open_time: 60_000,
+        close_time: 120_000,
+        high: 1e308,
+        ..first
+    };
+    let next = strategies::Candle {
+        open_time: 120_000,
+        close_time: 180_000,
+        ..wide
+    };
+    check(
+        ChopV1.batch(&[first, wide, next], period) == Err(IndicatorError::NonFiniteOutput)
+            && ChopV1.batch(&[first, first], period) == Err(IndicatorError::InvalidCandle)
+            && ChopV1.batch(
+                &[strategies::Candle {
+                    close: f64::NAN,
+                    ..first
+                }],
+                period,
+            ) == Err(IndicatorError::NonFiniteInput),
+        fixture,
+        "CHOP accepted overflow, unordered candles, or non-finite prices",
+    )
+}
+
+fn invalid_volume_series() -> Result<(), String> {
+    let fixture = "invalid_volume_series";
+    let period = Period::new(1).map_err(|error| error.to_string())?;
+    let params = VwapParams::default();
+    let first = strategies::Candle {
+        open_time: 0,
+        close_time: 60_000,
+        open: 2.0,
+        high: 2.0,
+        low: 2.0,
+        close: 2.0,
+        volume: Some(1.0),
+    };
+    for (volume, error) in [
+        (None, IndicatorError::MissingVolume),
+        (Some(-1.0), IndicatorError::InvalidVolume),
+        (Some(f64::INFINITY), IndicatorError::NonFiniteInput),
+    ] {
+        let invalid = strategies::Candle { volume, ..first };
+        check(
+            VwapV1.batch(&[invalid], params) == Err(error)
+                && VolumeSmaV1.batch(&[invalid], period) == Err(error),
+            fixture,
+            "invalid candle volume was accepted",
+        )?;
+    }
+    let gap = strategies::Candle {
+        open_time: 120_000,
+        close_time: 180_000,
+        ..first
+    };
+    let overflow = strategies::Candle {
+        volume: Some(f64::MAX),
+        ..first
+    };
+    check(
+        VwapV1.batch(&[first, gap], params) == Err(IndicatorError::InvalidCandle)
+            && VwapV1.batch(&[overflow], params) == Err(IndicatorError::NonFiniteOutput),
+        fixture,
+        "VWAP accepted a gap or overflow",
+    )
+}
+
+fn invalid_primitive_inputs() -> Result<(), String> {
+    let fixture = "invalid_primitive_inputs";
+    let period = Period::new(2).map_err(|error| error.to_string())?;
+    let max = Lookback::new(Period::MAX).map_err(|error| error.to_string())?;
+    let one = Lookback::new(1).map_err(|error| error.to_string())?;
+    check(
+        Lookback::new(usize::MAX) == Err(IndicatorError::InvalidLookback(usize::MAX))
+            && PivotParams::new(max, max) == Err(IndicatorError::InvalidLookback(2 * Period::MAX)),
+        fixture,
+        "oversized primitive lookback was accepted",
+    )?;
+    check(
+        SumV1.batch(&[Some(f64::MAX); 2], period) == Err(IndicatorError::NonFiniteOutput)
+            && ChangeV1.batch(&[Some(-f64::MAX), Some(f64::MAX)], one)
+                == Err(IndicatorError::NonFiniteOutput)
+            && SumV1.batch(&[Some(f64::NAN)], period) == Err(IndicatorError::NonFiniteInput),
+        fixture,
+        "numeric primitive accepted non-finite arithmetic or input",
+    )?;
+    let invalid_time = strategies::Candle {
+        open_time: i64::MAX - 1,
+        close_time: i64::MAX,
+        open: 1.0,
+        high: 1.0,
+        low: 1.0,
+        close: 1.0,
+        volume: None,
+    };
+    check(
+        SessionV1.batch(&[invalid_time], SessionAnchor::UtcDay)
+            == Err(IndicatorError::InvalidCandle),
+        fixture,
+        "invalid session timestamp was accepted",
+    )
+}
+
 type HostileCase = fn() -> Result<(), String>;
 
 pub fn run() -> Result<usize, String> {
-    let cases: [(&str, HostileCase); 9] = [
+    let cases: &[(&str, HostileCase)] = &[
         ("malformed_risk_config", malformed_risk_config),
         ("malformed_entry_snapshot", malformed_entry_snapshot),
         (
@@ -526,8 +788,22 @@ pub fn run() -> Result<usize, String> {
             "malformed_paper_exit_quantity",
             malformed_paper_exit_quantity,
         ),
+        ("malformed_indicator_inputs", malformed_indicator_inputs),
+        (
+            "invalid_scalar_indicator_series",
+            invalid_scalar_indicator_series,
+        ),
+        (
+            "invalid_range_and_band_inputs",
+            invalid_range_and_band_inputs,
+        ),
+        ("invalid_rsi_series", invalid_rsi_series),
+        ("invalid_adx_series", invalid_adx_series),
+        ("invalid_chop_series", invalid_chop_series),
+        ("invalid_volume_series", invalid_volume_series),
+        ("invalid_primitive_inputs", invalid_primitive_inputs),
     ];
-    for (name, case) in cases {
+    for &(name, case) in cases {
         match catch_unwind(AssertUnwindSafe(case)) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),

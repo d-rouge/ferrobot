@@ -117,6 +117,7 @@ mod tests {
                 high: price,
                 low: price,
                 close: price,
+                volume: None,
             })
             .collect()
     }
@@ -184,6 +185,7 @@ mod tests {
             high: 100.0,
             low: 100.0,
             close: 100.0,
+            volume: None,
         };
         let position = ExitPosition {
             trade_id: "trade",

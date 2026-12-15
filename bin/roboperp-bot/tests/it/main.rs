@@ -368,6 +368,7 @@ async fn strategy_can_use_a_protective_stop_and_close_at_an_ema_crossover() {
                 high: price,
                 low: price,
                 close: price,
+                volume: None,
             }
         })
         .collect();
@@ -4336,6 +4337,8 @@ fn paper_cli_entrypoint_restarts_and_dedupes_duplicate_signal() {
         "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
         "observed_at_ms": close
     });
+    let mut candle_with_volume = candle.clone();
+    candle_with_volume["volume"] = serde_json::json!("12.345");
     let signal = serde_json::json!({
         "event": "signal", "event_id": "entry-1",
         "signal": {
@@ -4349,7 +4352,7 @@ fn paper_cli_entrypoint_restarts_and_dedupes_duplicate_signal() {
     });
     let first = run_paper_cli(
         &state_path,
-        &[start.clone(), candle.clone(), signal.clone()],
+        &[start.clone(), candle_with_volume, signal.clone()],
     );
     assert!(first.contains("entry_filled"), "stdout: {first}");
     // Restart from durable state and deliver the same signal again.
@@ -4357,6 +4360,10 @@ fn paper_cli_entrypoint_restarts_and_dedupes_duplicate_signal() {
     assert!(second.contains("entry_filled"), "stdout: {second}");
     let state = std::fs::read_to_string(&state_path).unwrap();
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(
+        state.pointer("/candles_by_timeframe/15m/0/volume"),
+        Some(&serde_json::json!("12.345"))
+    );
     let open_events = state["risk"]["events"]
         .as_array()
         .unwrap()

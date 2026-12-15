@@ -18,9 +18,10 @@
 //!
 //! Two invariants matter here:
 //!
-//! 1. Prices and quantities are [`Decimal`] (`rust_decimal::Decimal`), never
-//!    `f64`, and serialize to JSON as **strings** so the parity comparator can
-//!    diff traces byte-for-byte without floating-point noise.
+//! 1. Operational and trace prices and quantities are [`Decimal`] and
+//!    serialize to JSON as **strings** for exact comparison. The [`strategy`]
+//!    contract uses `f64` for strategy math, with prices converted to
+//!    instrument-rounded decimals at the risk boundary.
 //! 2. The trace schema is the cross-language contract: the Rust types in
 //!    [`trace`] and the JSON Schema in `schema/trace-v1.schema.json` must stay
 //!    in lockstep, and a test enforces that.
@@ -28,6 +29,7 @@
 pub mod model;
 pub mod precision;
 pub mod quantity;
+pub mod strategy;
 pub mod trace;
 
 pub use rust_decimal::Decimal;

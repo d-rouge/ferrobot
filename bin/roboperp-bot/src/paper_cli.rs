@@ -161,6 +161,7 @@ enum PaperEvent {
         high: f64,
         low: f64,
         close: f64,
+        volume: Option<Decimal>,
         observed_at_ms: i64,
         quote: Option<CliQuote>,
         funding: Option<CliFundingForecast>,
@@ -507,6 +508,7 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 high,
                 low,
                 close,
+                volume,
                 observed_at_ms,
                 quote,
                 funding,
@@ -514,7 +516,7 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let rt = runtime
                     .as_ref()
                     .ok_or("paper event received before start")?;
-                rt.feed_candle(
+                rt.feed_candle_with_volume(
                     &timeframe,
                     Candle {
                         open_time,
@@ -524,6 +526,7 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         low,
                         close,
                     },
+                    volume,
                     observed_at_ms,
                 )?;
                 let mut response = serde_json::json!({"event": "candle_accepted", "timeframe": timeframe, "close_time": close_time});

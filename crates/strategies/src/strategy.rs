@@ -463,6 +463,7 @@ mod tests {
                     high: close + 1.0,
                     low: close - 1.0,
                     close,
+                    volume: Some(1.0),
                 }
             })
             .collect()
@@ -507,6 +508,7 @@ mod tests {
             high: 114.0,
             low: 110.0,
             close: 113.0,
+            volume: Some(2.0),
         };
         let mut advanced_signal = signal.clone();
         advanced_signal.push(next);

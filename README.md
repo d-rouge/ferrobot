@@ -4,7 +4,7 @@ The Rust **Execution Plane** for a trading bot. The [per-bot risk policy](RISK-P
 defines current risk behavior. The reproducible replay in `ARCHITECTURE.md` §15
 checks historical execution behavior against the NestJS SampleBot baseline.
 
-This is a Cargo workspace. Two documents govern the work:
+This Cargo workspace has three main project documents.
 
 - `ARCHITECTURE.md` — architecture, safety invariants, paper model, and the
   reproducible gap-measurement harness.
@@ -34,18 +34,23 @@ Phase 0 of the [strategy proposal](STRATEGY-PROPOSAL.md#20-phased-implementation
 is closed, the review inputs are serializable for the audit (PR-D4), and the
 Rust side of PB-01 and PB-02 is closed.
 
+**P1-1 through P1-4** are complete. The repository includes the
+`domain::strategy` contract, the versioned indicator API, volume propagation,
+all 12 Tier 1 indicators and all 17 versioned primitives. The latest run of
+`cargo xtask ci` passed, with all 20 SampleBot replay events matched.
+[Strategy implementation status](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
+
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Strategy, Phase 1 (main track).** Follow the PR sequence in
-   [STRATEGY-PROPOSAL §20](STRATEGY-PROPOSAL.md#phase-1--foundations-next). Start
-   with the `domain::strategy` contract types and the move of `ema/v1` and
-   `atr/v1` into `strategies::indicators` without behaviour change. `cargo xtask
-   gap` must stay at zero throughout.
+1. **Strategy, Phase 1 (main track).** P1-5 adds the `Strategy` trait,
+   activation anchoring, state hashing and checkpoint persistence. P1-6 moves
+   EMA/ATR onto that runtime. `cargo xtask gap` must stay at zero throughout.
+   [STRATEGY-PROPOSAL §20](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
 2. **Audit tracking, alongside Phase 1.** [AUDIT-PLAN](AUDIT-PLAN.md#6-piano-di-implementazione)
    PR-D2 (`audit` crate), PR-D3 (persistence) and PR-D5 (recorder) can start now.
-   PR-D6 waits for the Phase 1 contract types, so `StrategyEvaluated` records
-   `Decision` rather than today's `Analysis`. `audit_candles` uses the dataset
-   record shape fixed in [STRATEGY-PROPOSAL §24.1](STRATEGY-PROPOSAL.md#241-locked-in-phase-0).
+   P1-1 supplies `StepInput` and `Decision` for PR-D6's planned
+   `StrategyEvaluated` records. Audit recording is still open. `audit_candles`
+   uses the dataset record shape fixed in [STRATEGY-PROPOSAL §24.1](STRATEGY-PROPOSAL.md#241-locked-in-phase-0).
 3. **Strategy, Phase 2: lab MVP.** Make the paper runtime feed- and
    clock-injectable, then add `--mode backtest` on content-addressed datasets.
 4. **Mainnet readiness, independent of the strategy track.**

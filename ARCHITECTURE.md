@@ -70,7 +70,7 @@ roboperp-engine/
 * **`crates/capital`** — The append-only capital history (`capital_allocations`): seed, deposit/withdrawal epochs, and replay rules that never reinterpret old trades with current settings.
 * **`crates/market-data`** — The shared rolling candle cache (`market_candles`) with renewable retention leases, source observation timestamps, and paging contract.
 * **`crates/paper-venue`** — Paper execution that simulates fills from real market data, accrues real hourly funding, and drives the incremental exit cursor. Distinct from `mock-exchange` (Section 7).
-* **`crates/strategies`** — Consumes normalized market events (`Candle`, quote) and emits `Signal`. No network or exchange-specific dependencies. Publishes the strategy catalog/descriptor used by the controller.
+* **`crates/strategies`** — Evaluates closed candles and emits `Signal` through the current EMA/ATR strategy. Exposes versioned Tier 1 indicators and primitives, alongside the strategy catalog and descriptor used by the controller.
 * **`crates/telemetry`** — Maintains the data contract with the `controller` repository: writes to the `bots` and `bot_events` MongoDB collections, exposes the HTTP endpoints (`/health`, `/live`, `/start`, `/stop`, `/settings`, `/status.*`), and applies whole-settings guards.
 * **`crates/adapters/*`** — Each broker lives in an autonomous crate depending **only** on `domain` and `exchange-port`.
 
@@ -99,7 +99,7 @@ The domain types must cover the full execution surface, not just order/position/
 
 ### Precision and rounding rules (mandatory)
 
-1. All prices and quantities are `Decimal`. No `f64` in any domain, risk, or journal path.
+1. Operational domain and journal prices and quantities use `Decimal`. Strategy inputs use `f64` for indicator math and proposed prices, including in `domain::strategy`. Risk review converts proposed prices to `Decimal` with instrument rounding.
 2. Prices round to `tick_size`; quantities round down to `step_size` (never up, to avoid oversizing).
 3. Quantity comparisons use **half a quantum** tolerance to support eight-decimal markets.
 4. Sizing uses only the side of the book the entry consumes and rejects notional below `min_order_value_usd` **before** sending, rather than letting the exchange reject it.
@@ -601,7 +601,7 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 **Status (2026-12-15).**
 - **Phases 1–5 are complete.** The remaining items are listed in §11.1.2, and the `bot_events` publication is planned in [AUDIT-PLAN](AUDIT-PLAN.md) PR-D7.
 - **Phase 6 is open.** There is no container image or compose file yet. The testnet shadow and controlled paper windows are recorded in [RISK-QUALIFICATION.md](RISK-QUALIFICATION.md). Mainnet cutover still needs the real-transfer check and operator sign-off.
-- Strategy work beyond the EMA/ATR port follows [STRATEGY-PROPOSAL.md](STRATEGY-PROPOSAL.md). The overall order of next steps is in the [README](README.md#status-and-next-steps).
+- The strategy foundations through P1-4 are implemented. The next strategy milestone is P1-5, the common step runtime. [Strategy roadmap](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress) · [Overall status and next steps](README.md#status-and-next-steps)
 
 ### Phase 1 — Foundations and contracts (Week 1)
 1. Initialize the Cargo workspace and CI (GitHub Actions for `cargo check`, `cargo clippy`, `cargo test`).

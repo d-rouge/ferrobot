@@ -170,6 +170,7 @@ impl CandleFeed {
                 high: candle.high.as_f64(),
                 low: candle.low.as_f64(),
                 close: candle.close.as_f64(),
+                volume: Some(candle.volume.as_f64()),
             },
         );
         if self.history.len() > 500 {
@@ -637,7 +638,8 @@ mod tests {
     }
 
     #[test]
-    fn candle_feed_normalizes_inclusive_exchange_boundaries() -> Result<(), String> {
+    fn candle_feed_normalizes_inclusive_exchange_boundaries_and_retains_volume(
+    ) -> Result<(), String> {
         let (_, rx) = mpsc::channel(1);
         let (_, state) = watch::channel(MarketDataState::Live);
         let mut feed = CandleFeed {
@@ -655,7 +657,7 @@ mod tests {
             high: Decimal::ONE,
             low: Decimal::ONE,
             close: Decimal::ONE,
-            volume: Decimal::ONE,
+            volume: Decimal::new(1_234, 2),
             source: PriceSource("exchange".into()),
             observed_at: Timestamp(1_800_000),
         };
@@ -666,8 +668,8 @@ mod tests {
         assert_eq!(
             feed.history
                 .first_key_value()
-                .map(|(_, candle)| candle.close_time),
-            Some(1_800_000)
+                .map(|(_, candle)| (candle.close_time, candle.volume)),
+            Some((1_800_000, Some(candle.volume.as_f64())))
         );
         candle.close_time = Timestamp(1_799_998);
         assert!(feed.insert(candle).is_err());

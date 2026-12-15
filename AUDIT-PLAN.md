@@ -79,7 +79,7 @@ Tre strati, ciascuno utile anche da solo:
 
 | Record | Contenuto | Permette di |
 | --- | --- | --- |
-| `StrategyEvaluated` | Candela chiusa, hash dei parametri e del descrittore, esito di `analyze`: segnale oppure motivo per cui non c’è | Spiegare perché non si è entrati e rieseguire la strategia |
+| `StrategyEvaluated` | `StepInput` e `Decision`, inclusi i motivi diagnostici quando la strategia non genera un segnale, con gli hash dei parametri e del descrittore | Spiegare perché non si è entrati e rieseguire la strategia |
 | `EntryReviewed` | `EntryReview` serializzato per intero, `EntryAssessment`, versione della policy | Rieseguire `PerpetualRisk::review_entry` e spiegare blocchi e dimensionamento |
 | `PortfolioReviewed` | Snapshot, prenotazioni, limiti, decisione | Spiegare i blocchi a livello di account |
 | `ExitReviewed` | `ExitReview` serializzato per intero e decisione, solo quando la decisione cambia o non è `Hold` | Rieseguire `review_open` e spiegare riduzioni e chiusure |
@@ -248,6 +248,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 **PR-D6 · Decisioni.** `StrategyEvaluated` (incluso il motivo per cui non c’è segnale), `EntryReviewed`, `PortfolioReviewed` ed `ExitReviewed` nei runtime paper ed exchange; salvataggio delle candele in `audit_candles`.
 
+- P1-1 ha introdotto `StepInput` e `Decision`. Restano da collegare le decisioni dei runtime ai record di audit. [Contratto Rust](crates/domain/src/strategy.rs) · [Roadmap della strategia](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
 - **Test:** una entry bloccata per `daily_loss_limit` lascia un record il cui input, rivalutato, produce lo stesso blocco.
 
 **PR-D7 · Esecuzione e operatività.** `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`, con proiezione verso `bot_events` per chiudere la lacuna di [§6.2](ARCHITECTURE.md#62-operational-logs-bot_events). Test con `mock-exchange`:
@@ -288,7 +289,7 @@ D2 → D3 → D5 → D6 → D7
 D0 + D7 → D8 → D9 → D10 → D11 → D12
 ```
 
-D4 è indipendente e può partire subito.
+D4 è completata. P1-1 ha fornito i tipi di strategia previsti da D6.
 
 ## 7. Rischi e decisioni aperte
 
