@@ -25,6 +25,15 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("audit") {
+        return match roboperp_bot::audit::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("audit failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mode = flag_value(&args, "--mode").unwrap_or_else(|| "replay".to_string());
     match mode.as_str() {
         "replay" => match replay::run_replay() {

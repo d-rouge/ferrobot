@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 mod mongo;
 pub use mongo::{
-    AccountDailyBaseline, AccountReservationRecord, AccountRiskLock, BotExecutionScope,
-    ExchangeCheckpoint, LeaseRecord, MongoStore, StoreError,
+    AccountDailyBaseline, AccountReservationRecord, AccountRiskLock, AuditDocuments,
+    BotExecutionScope, ExchangeCheckpoint, LeaseRecord, MongoStore, StoreError,
 };
 
 /// Network label.

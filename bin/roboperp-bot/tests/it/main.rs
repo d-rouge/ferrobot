@@ -5,6 +5,7 @@
     clippy::indexing_slicing
 )]
 
+mod audit;
 mod backtest;
 mod dataset_feed;
 mod historical;

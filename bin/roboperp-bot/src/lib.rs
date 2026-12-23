@@ -12,6 +12,7 @@
 //! Reusable execution-plane runtime modules and the `roboperp-bot` binary.
 
 pub mod account_guard;
+pub mod audit;
 pub mod cadence;
 pub mod controller_http;
 pub mod exchange_policy;

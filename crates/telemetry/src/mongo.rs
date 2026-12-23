@@ -5,7 +5,7 @@
 use core::fmt;
 use std::time::Duration;
 
-use mongodb::bson::{doc, oid::ObjectId, DateTime, Document};
+use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Document};
 use mongodb::error::{ErrorKind, WriteFailure};
 use mongodb::options::{
     CollectionOptions, FindOneAndUpdateOptions, IndexOptions, ReturnDocument, WriteConcern,
@@ -25,6 +25,10 @@ const BOT_EXECUTION_SCOPES: &str = "bot_execution_scopes";
 const ACCOUNT_RESERVATIONS: &str = "account_reservations";
 const ACCOUNT_RISK_MUTEX: &str = "account_risk_mutex";
 const ACCOUNT_RISK_DAILY: &str = "account_risk_daily";
+const EXECUTION_EVENTS: &str = "execution_events";
+const EXECUTION_INTENTS: &str = "execution_intents";
+const CAPITAL_ALLOCATIONS: &str = "capital_allocations";
+const MARKET_CANDLES: &str = "market_candles";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -118,6 +122,71 @@ pub struct AccountDailyBaseline {
 pub struct AccountRiskLock {
     account_key: String,
     token: ObjectId,
+}
+
+/// Raw read-only documents needed to build a daily audit bundle. Values are
+/// JSON-normalized copies; the audit command never writes through this API.
+#[derive(Debug, Clone, Default)]
+pub struct AuditDocuments {
+    pub bot: Option<serde_json::Value>,
+    pub risk_states: Vec<serde_json::Value>,
+    pub safety_states: Vec<serde_json::Value>,
+    pub execution_leases: Vec<serde_json::Value>,
+    pub execution_events: Vec<serde_json::Value>,
+    pub execution_intents: Vec<serde_json::Value>,
+    pub capital_allocations: Vec<serde_json::Value>,
+    pub market_candles: Vec<serde_json::Value>,
+}
+
+fn bson_document_to_json(document: Document) -> Result<serde_json::Value, StoreError> {
+    let mut object = serde_json::Map::new();
+    for (key, value) in document {
+        object.insert(key, bson_to_json(value)?);
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
+fn bson_to_json(value: Bson) -> Result<serde_json::Value, StoreError> {
+    use serde_json::Value;
+    Ok(match value {
+        Bson::Double(value) => serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| error("non-finite BSON double in audit input"))?,
+        Bson::String(value) => Value::String(value),
+        Bson::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(bson_to_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Bson::Document(document) => bson_document_to_json(document)?,
+        Bson::Boolean(value) => Value::Bool(value),
+        Bson::Null | Bson::Undefined => Value::Null,
+        Bson::Int32(value) => Value::from(value),
+        Bson::Int64(value) => Value::from(value),
+        Bson::Timestamp(value) => Value::from(value.time),
+        Bson::ObjectId(value) => Value::String(value.to_hex()),
+        Bson::DateTime(value) => Value::from(value.timestamp_millis()),
+        Bson::Decimal128(value) => Value::String(value.to_string()),
+        Bson::Symbol(value) => Value::String(value),
+        other => {
+            return Err(error(&format!(
+                "unsupported BSON value in audit input: {other:?}"
+            )))
+        }
+    })
+}
+
+async fn collect_audit_documents(
+    cursor: mongodb::Cursor<Document>,
+) -> Result<Vec<serde_json::Value>, StoreError> {
+    use futures::StreamExt;
+    let mut cursor = cursor;
+    let mut documents = Vec::new();
+    while let Some(document) = cursor.next().await {
+        documents.push(bson_document_to_json(document?)?);
+    }
+    Ok(documents)
 }
 
 /// Thin MongoDB store used by the risk runtime and testnet qualification.
@@ -1129,5 +1198,89 @@ impl MongoStore {
             .upsert(true)
             .await?;
         Ok(())
+    }
+
+    /// Read the documents for a daily audit without mutating any collection.
+    /// The scope prefix matches the bot's risk/safety records, while the
+    /// legacy event, intent, allocation and candle collections are filtered by
+    /// bot and by the audit window.
+    pub async fn load_audit_documents(
+        &self,
+        bot: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<AuditDocuments, StoreError> {
+        if bot.is_empty() || from_ms < 0 || to_ms <= from_ms {
+            return Err(error("invalid audit document request"));
+        }
+        let bot_document = self
+            .majority_collection::<Document>(BOTS)
+            .find_one(doc! { "_id": bot })
+            .await?
+            .map(bson_document_to_json)
+            .transpose()?;
+        let prefix = format!("{bot}:");
+        let next = format!("{bot};");
+        let scope = doc! { "_id": { "$gte": &prefix, "$lt": &next } };
+        let risk_states = collect_audit_documents(
+            self.majority_collection::<Document>(RISK_STATES)
+                .find(scope.clone())
+                .await?,
+        )
+        .await?;
+        let safety_states = collect_audit_documents(
+            self.majority_collection::<Document>(SAFETY_STATES)
+                .find(scope.clone())
+                .await?,
+        )
+        .await?;
+        let mut lease_filter = scope;
+        lease_filter.insert("checkpoint", doc! { "$exists": true });
+        let execution_leases = collect_audit_documents(
+            self.majority_collection::<Document>(EXECUTION_LEASES)
+                .find(lease_filter)
+                .await?,
+        )
+        .await?;
+        let candle_start = from_ms.saturating_sub(3_600_000);
+        let execution_events = collect_audit_documents(
+            self.majority_collection::<Document>(EXECUTION_EVENTS)
+                .find(doc! {
+                    "botName": bot,
+                    "timestamp": { "$lt": to_ms },
+                })
+                .await?,
+        )
+        .await?;
+        let execution_intents = collect_audit_documents(
+            self.majority_collection::<Document>(EXECUTION_INTENTS)
+                .find(doc! { "botName": bot })
+                .await?,
+        )
+        .await?;
+        let capital_allocations = collect_audit_documents(
+            self.majority_collection::<Document>(CAPITAL_ALLOCATIONS)
+                .find(doc! { "botName": bot })
+                .await?,
+        )
+        .await?;
+        let market_candles = collect_audit_documents(
+            self.majority_collection::<Document>(MARKET_CANDLES)
+                .find(doc! {
+                    "openTime": { "$gte": candle_start, "$lt": to_ms },
+                })
+                .await?,
+        )
+        .await?;
+        Ok(AuditDocuments {
+            bot: bot_document,
+            risk_states,
+            safety_states,
+            execution_leases,
+            execution_events,
+            execution_intents,
+            capital_allocations,
+            market_candles,
+        })
     }
 }

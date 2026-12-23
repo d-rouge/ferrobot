@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 22 dicembre 2026. D4 è completa. Tracciamento, bundle e procedura di audit restano da implementare.
+Revisione del 23 dicembre 2026. D0 e D4 sono complete. D1, il tracciamento delle decisioni, il bundle completo e la procedura di audit restano da implementare.
 
 ## 1. Obiettivo
 
@@ -233,11 +233,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 ### Fase 0 · Valore immediato sui dati esistenti
 
-**PR-D0 · Bundle v0 dai dati attuali.**
+**PR-D0 · Bundle v0 dai dati attuali. Fatto.** [Comando](bin/roboperp-bot/src/audit.rs) e [costruttore del bundle](bin/roboperp-bot/src/audit/bundle.rs).
 
-- `audit day` legge journal, intenti, stato di rischio e safety, allocazioni di capitale e candele ancora in cache.
-- Produce `overview`, dossier dei trade (senza timeline completa), C08, C10, C14, C15 e `completeness`; il resto è marcato `not_evaluable`.
-- **Test:** una giornata sintetica con due trade (uno a target e uno a stop) produce R e motivi coerenti col percorso del prezzo; un journal senza `exit_price_source` produce `warn` in C08.
+- `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` legge in sola lettura journal, intenti, stato di rischio e safety, allocazioni di capitale e candele ancora in cache ([letture Mongo](crates/telemetry/src/mongo.rs)). Supporta `--network`, `--mode`, `--out` e `--from`/`--to`, e scrive `bundle.json` (`daily-audit/v1`) e `summary.md` in `reports/audit/<bot>/<day>/`.
+- Produce `overview`, dossier dei trade (senza timeline completa), C08, C10, C14, C15 e `completeness`; il resto è marcato `not_evaluable`. Calcola il verdetto secondo §5.
+- **Test:** [audit](bin/roboperp-bot/tests/it/audit.rs) copre una giornata sintetica con due trade (uno a target e uno a stop) con R e motivi coerenti col percorso del prezzo, `warn` in C08 senza `exit_price_source`, `fail` per percorso contraddittorio, C10, C14 e C15, e la normalizzazione dei documenti legacy.
 
 **PR-D1 · Prima versione dell’agent.**
 
