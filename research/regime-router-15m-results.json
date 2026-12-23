@@ -1,0 +1,1511 @@
+{
+  "id": "93205d0edb42314e4803a819df52673c7865090929ee169873fa6ad0f8f6d319",
+  "phase": "failed",
+  "data": {
+    "passed": false,
+    "windows": [
+      {
+        "stage": "training",
+        "start": 1735862400000,
+        "end": 1736467200000,
+        "duration_ms": 604800000,
+        "baseline": {
+          "name": "flat-cash/v1",
+          "initial_capital": 10000.0,
+          "net_return": "0",
+          "closed": 0
+        },
+        "cases": [
+          {
+            "scenario": "candidate",
+            "binding_sha256": "c448b14a09a37333ba76a02f1a2ef2f186f53f927f92058ae145af2deb96fc8c",
+            "window_hash": "46a83a972401caa755240a3f7cbafd5dd01757e2b2165a95108e5cde3c51ddb9",
+            "result_hash": "45b5a7ad28e5c51a3605f5ef596495c3923dfeffe5f15815d5f31efe7d9f16ce",
+            "activation": {
+              "activation_id": "c9374e31e23d4f763de87ef8adb271d811bdd7005b28dad1e0fa633e472a195f",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.00867786654804131307",
+            "closed": 7,
+            "net_return": "0.00867786654804131307",
+            "max_drawdown": "0.0057485072021393176242946071",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.1065051521593795894484086254",
+                  "profit_factor": "4.8395536726202518431128036588",
+                  "closed_net": "92.416307453226651"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.0972827698021226991414103121",
+                  "profit_factor": "0.8780384502084009153577778807",
+                  "closed_net": "-5.6376419728135203"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "higher_fees",
+            "binding_sha256": "cac9c92adebbd595e44eed5e8b0d667122cf60cca26509d35c106fbccf8313e9",
+            "window_hash": "7399d7f56beb2b1b8b06690b503afe6bd81e1f88eaf3c1b890f680c800cd1ff6",
+            "result_hash": "311d1a31eeedf49346bfac824d7a0bf50259200d479232590d08e338d222f684",
+            "activation": {
+              "activation_id": "c9374e31e23d4f763de87ef8adb271d811bdd7005b28dad1e0fa633e472a195f",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.0072357477254303437",
+            "closed": 7,
+            "net_return": "0.0072357477254303437",
+            "max_drawdown": "0.0055819508576013529674526406",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.0346940377562051306899419457",
+                  "profit_factor": "4.3330235612428286125046406899",
+                  "closed_net": "81.192363530652584"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.1459233439458799441625231044",
+                  "profit_factor": "0.8088668494786798549629998691",
+                  "closed_net": "-8.834886276349147"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "wider_spread",
+            "binding_sha256": "f2a6a9fca14a0462bdbc2b01d51348b9fd1e26e7d29d4a16f70b5e99dedf951b",
+            "window_hash": "2f8385d2f46ffef5e8d3c8f8bceeffdbd7481f918b11653239b7037813bfde4b",
+            "result_hash": "d3372a5d674b26e2c0cf68c20ef6900d1bc7669deedf922ffdec2c70424db6b7",
+            "activation": {
+              "activation_id": "c9374e31e23d4f763de87ef8adb271d811bdd7005b28dad1e0fa633e472a195f",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.00863814521213311327",
+            "closed": 7,
+            "net_return": "0.00863814521213311327",
+            "max_drawdown": "0.0057487322835824258065325101",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.1101246029221855732298771833",
+                  "profit_factor": "4.7504621131139479081604621976",
+                  "closed_net": "91.945283393564653"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.0954333841309157605479600352",
+                  "profit_factor": "0.8813357655803618325655170535",
+                  "closed_net": "-5.5638312722335203"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "higher_slippage",
+            "binding_sha256": "730b049c9040371632d3eea61e65cb351ee4439616fb6833e0ac21ff6038d85e",
+            "window_hash": "6ab58d5c3b68edc21e8de21ed71216d1a7d01d56f66dbe31e418d1d935d7a9eb",
+            "result_hash": "6b89835f657ab4713b939bbe11901fd5b170fd535d0143fc54a56a72d41848d7",
+            "activation": {
+              "activation_id": "c9374e31e23d4f763de87ef8adb271d811bdd7005b28dad1e0fa633e472a195f",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.00807395114744610932",
+            "closed": 7,
+            "net_return": "0.00807395114744610932",
+            "max_drawdown": "0.005840603979048469992505702",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.0588620281648706195612233878",
+                  "profit_factor": "4.5411599276495749975558619222",
+                  "closed_net": "88.436519953588681"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.1296968471143413787020016747",
+                  "profit_factor": "0.8380546935429152048387750054",
+                  "closed_net": "-7.6970084791275878"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "lower_liquidity",
+            "binding_sha256": "9bca1e341eb81c747939d42beb1447ea9951a27ebe3ad8b14a1d8d773e1f7dea",
+            "window_hash": "d2e07c63440aad55b414c7df237d6dedbdf93b69c74bbd163a411c1c603b64d3",
+            "result_hash": "e42d3a4ead065265729ea904ad34794d51b48d7ce988bf5d07ea0b1e8dc92d15",
+            "activation": {
+              "activation_id": "c9374e31e23d4f763de87ef8adb271d811bdd7005b28dad1e0fa633e472a195f",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.00256744898860641887",
+            "closed": 7,
+            "net_return": "0.00256744898860641887",
+            "max_drawdown": "0.0033837354221382663116528736",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.1065051521593795409113257414",
+                  "profit_factor": "4.5627010258291932313028111853",
+                  "closed_net": "35.730245995652335"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.0972827698021227245782550398",
+                  "profit_factor": "0.6799302634573605447928347505",
+                  "closed_net": "-10.0557561095881463"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "lower_stop_atr",
+            "binding_sha256": "f8f59b4868e665bde0201071b9f44a6ef271c071fb9454c313ac397dc74ce732",
+            "window_hash": "604a8a96b10aa3b6e705fcdfe3f89b2d60757a445db4af2b7a057b86733db87f",
+            "result_hash": "0360c7529ea198384bb9f154ab020c44442ef5792ab7a2123c4d2e17f9066d8b",
+            "activation": {
+              "activation_id": "a704ba5267152d159c700734512cce809f7dc29c45b773ae4904266544f3b56a",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "37ace60a08bc0e0965fc58ad083b9944e115a5bfb4bdad78c71abebb238d070b",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.00823750948414471386",
+            "closed": 7,
+            "net_return": "0.00823750948414471386",
+            "max_drawdown": "0.0057510034767411541251614719",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.1009391339928478893979191045",
+                  "profit_factor": "4.7870641779656861033257299609",
+                  "closed_net": "91.152909233102169"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.1028038086374341026738091174",
+                  "profit_factor": "0.8214175405756022987989688546",
+                  "closed_net": "-8.7778143916550304"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "upper_stop_atr",
+            "binding_sha256": "aab6ec034da977f65be80b9964ce16c8285fdcf457896e7d6eef8f856106bcf7",
+            "window_hash": "e16884b5ae762e626d678178845fd68bf8401bae00b2f7fca2410873a96d6dac",
+            "result_hash": "e7107f038470d96e08254ce4485ef2fae727acbcb6940bc010d50dc4d32f01b3",
+            "activation": {
+              "activation_id": "a8760a2c51e9a8fe118aaaafb144847f0bb242adda05d778329abc75b8c48934",
+              "activation_open": 1735862400000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "e0083b465aa2d471b5fad53b7f813d7c61fd3cbc1708e7d2b7a8c14b351b3549",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1735690500000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1735690500000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "0.0086438342937545845",
+            "closed": 7,
+            "net_return": "0.0086438342937545845",
+            "max_drawdown": "0.0057487000452493299696419113",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.75",
+                  "expectancy_r": "1.1110749658585875011579209848",
+                  "profit_factor": "4.8648742930680866036560516944",
+                  "closed_net": "93.025763250367944"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 3,
+                  "win_rate": "0.3333333333333333333333333333",
+                  "expectancy_r": "-0.0923443764759792342816894558",
+                  "profit_factor": "0.8602936032174226545804350833",
+                  "closed_net": "-6.587420312822099"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          }
+        ]
+      },
+      {
+        "stage": "validation",
+        "start": 1736467200000,
+        "end": 1737072000000,
+        "duration_ms": 604800000,
+        "baseline": {
+          "name": "flat-cash/v1",
+          "initial_capital": 10000.0,
+          "net_return": "0",
+          "closed": 0
+        },
+        "cases": [
+          {
+            "scenario": "candidate",
+            "binding_sha256": "f10f5f18fa0f5021f28b358954876fe17921033fb6a8c4e3ca4161d8a9d45846",
+            "window_hash": "5c9dd475164f92613da3b4b7c1a3a15e144563a43e3ce93e8f475f248b1b0f44",
+            "result_hash": "33b6cbd015f6a690928b249e555705c05670e43155fadc2da4279d15f1aff0ad",
+            "activation": {
+              "activation_id": "4e67d703852d82abe81fe1d2eef693822dbb68851e4292a8811bf4cc223f06ed",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00536191191636365027",
+            "closed": 5,
+            "net_return": "-0.00536191191636365027",
+            "max_drawdown": "0.0106562622234065400776226785",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.0944139839355157681073520019",
+                  "profit_factor": "0",
+                  "closed_net": "-24.315582253757257"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3305485507606234122409520118",
+                  "profit_factor": "0.5855910400642249228294563603",
+                  "closed_net": "-29.3035369098792457"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "higher_fees",
+            "binding_sha256": "d2bc84a564313848afb9d28ac50c6976ecaf44a3b8cfb2751fe8f217fd592999",
+            "window_hash": "86c2afacbf6c2ad4d64f2a1cd1302f9249471ca08211c5956643937ef510d342",
+            "result_hash": "2957a1bef076c07952a414b687a58983ab7c1704eee6b0df20b74cf21cf8bca8",
+            "activation": {
+              "activation_id": "4e67d703852d82abe81fe1d2eef693822dbb68851e4292a8811bf4cc223f06ed",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00542576704348534786",
+            "closed": 5,
+            "net_return": "-0.00542576704348534786",
+            "max_drawdown": "0.0105314598876693125602984739",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1415717667872296066397829975",
+                  "profit_factor": "0",
+                  "closed_net": "-24.028417169945803"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3708346558888173745995506074",
+                  "profit_factor": "0.5728510096546675152146805769",
+                  "closed_net": "-30.2292532649076756"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "wider_spread",
+            "binding_sha256": "04415ff4461dcf0b9029b6cb7892162269c1994cb3347e61e993b67a050dc473",
+            "window_hash": "0ddc4479c4005452e57adb57da287cd7a66dc5f25a593e8e472aa8b38a6777e3",
+            "result_hash": "df612944e95556a792f157655d1cb6a388e319fd0df78efe95bef0d0b3971c3b",
+            "activation": {
+              "activation_id": "4e67d703852d82abe81fe1d2eef693822dbb68851e4292a8811bf4cc223f06ed",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00519126441403107028",
+            "closed": 5,
+            "net_return": "-0.00519126441403107028",
+            "max_drawdown": "0.0103674062222212183068391174",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.0929593797149141553310741918",
+                  "profit_factor": "0",
+                  "closed_net": "-23.363250966717402"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3293270731181498344164343924",
+                  "profit_factor": "0.5951976905266263755259938129",
+                  "closed_net": "-28.5493931735933008"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "higher_slippage",
+            "binding_sha256": "3a1a4b8541a6d1d54740651684001c7e7a8dcb3b429f9f0f76ced2728b26a3de",
+            "window_hash": "1f7cb2779642f5e348262797c8239988e3a5eea415cf0be14b321bb633b51f9a",
+            "result_hash": "d8100b8dbf87d1e02333503dc277316c135c6d8947b6cd0e4dd2daaaabade773",
+            "activation": {
+              "activation_id": "4e67d703852d82abe81fe1d2eef693822dbb68851e4292a8811bf4cc223f06ed",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00566507226549641286",
+            "closed": 5,
+            "net_return": "-0.00566507226549641286",
+            "max_drawdown": "0.0108335372984874165117030738",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1260651599800172925060995654",
+                  "profit_factor": "0",
+                  "closed_net": "-25.018804970055786"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3573452301456259290580206651",
+                  "profit_factor": "0.5634162394135712614446859153",
+                  "closed_net": "-31.6319176849083426"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "lower_liquidity",
+            "binding_sha256": "608e36fdabfb42822583f55c09aeb30d87d24b8a88b98fb6cf1586356c2275de",
+            "window_hash": "0669fb348516d9c2613532adb36f1bc03619a2cf54c90bfacb788a31f1de76e1",
+            "result_hash": "01e16253a63153d26e2a12064f2e44e3a0e540718388f60d9f12fed6fb6dc87e",
+            "activation": {
+              "activation_id": "4e67d703852d82abe81fe1d2eef693822dbb68851e4292a8811bf4cc223f06ed",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00323714400368833177",
+            "closed": 5,
+            "net_return": "-0.00323714400368833177",
+            "max_drawdown": "0.0062684581786928394016091361",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.0944139839355158266187281339",
+                  "profit_factor": "0",
+                  "closed_net": "-12.797674870398557"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3305485507606234052616623214",
+                  "profit_factor": "0.5851184643012581507451184272",
+                  "closed_net": "-19.5737651664847607"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "lower_stop_atr",
+            "binding_sha256": "0d8b29741f1bba3d3f1d7ccbfe3af5a728f430852112c587f2467415ea315950",
+            "window_hash": "8dd382f80a1ef65c142bc2d41c5de0e7faf55d0f6b9bb36574824fe2003441ab",
+            "result_hash": "e1aa33ed5835bd88edb1011f8c30aa8147272a888efd93d02a5c938875506b56",
+            "activation": {
+              "activation_id": "5987032210ff606f54e5a2320f6eab326e67ebad605a45baf8b494cd6967e641",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "37ace60a08bc0e0965fc58ad083b9944e115a5bfb4bdad78c71abebb238d070b",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.00521280330260686371",
+            "closed": 5,
+            "net_return": "-0.00521280330260686371",
+            "max_drawdown": "0.0107074125021429677109334112",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.0944139839355157681073520019",
+                  "profit_factor": "0",
+                  "closed_net": "-24.315582253757257"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3355412968613017294120106701",
+                  "profit_factor": "0.5997772741774291911289044782",
+                  "closed_net": "-27.8124507723113801"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          },
+          {
+            "scenario": "upper_stop_atr",
+            "binding_sha256": "6ac0ee114055f1848b224e2906ef5777916f49a1702d1ecd86a268caac0427a0",
+            "window_hash": "1933625d1920ab137fb750944f9ad30448816f79ec8f0f988d1961e8624e5c29",
+            "result_hash": "06b1c9858d2de8f217d966ad12951a35e834337d5bf42003d1a51a35a2c398cb",
+            "activation": {
+              "activation_id": "c0a82ed8023e6b4a2907436881bf0b888b67a3f92662149e959fab4b890e21e2",
+              "activation_open": 1736467200000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "e0083b465aa2d471b5fad53b7f813d7c61fd3cbc1708e7d2b7a8c14b351b3549",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736295300000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736295300000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.0051300385417487973",
+            "closed": 5,
+            "net_return": "-0.0051300385417487973",
+            "max_drawdown": "0.0105386596267275418395654157",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 1,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.0928576922899743640252556312",
+                  "profit_factor": "0",
+                  "closed_net": "-23.391516313275134"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0.25",
+                  "expectancy_r": "-0.3261147670473924805033383762",
+                  "profit_factor": "0.6104838291484978097146541946",
+                  "closed_net": "-27.908869104212839"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades"
+            ]
+          }
+        ]
+      },
+      {
+        "stage": "validation",
+        "start": 1737072000000,
+        "end": 1737676800000,
+        "duration_ms": 604800000,
+        "baseline": {
+          "name": "flat-cash/v1",
+          "initial_capital": 10000.0,
+          "net_return": "0",
+          "closed": 0
+        },
+        "cases": [
+          {
+            "scenario": "candidate",
+            "binding_sha256": "e81d91af77ddee9b1d192d4de480a43dd1b8159d93b24f034167144d8edfaf69",
+            "window_hash": "01e301ee8a308a0bb60f2d6d9b193d5bccd44ca0963848e337769b9bf5dfe75f",
+            "result_hash": "5c20b3f0698b5ca52ac347c9bf1c13935a3453652c879a9d6d2b8b302847c194",
+            "activation": {
+              "activation_id": "7b769b6aab6dee52bbb2919e81ebfe3cd63f7ff91d327565bf20e26055e89d07",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01412031968304633592",
+            "closed": 9,
+            "net_return": "-0.01412031968304633592",
+            "max_drawdown": "0.021508346725340754575902147",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1330956096433280417709762712",
+                  "profit_factor": "0",
+                  "closed_net": "-94.556631925755255"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4618918663946698048858461390",
+                  "profit_factor": "0.4905763918996849144154922719",
+                  "closed_net": "-44.0944468047081041"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "higher_fees",
+            "binding_sha256": "46490ec52d3c7009006920dfc356d627ffa60d1a99ef64a10a53bd7d71cf6bbb",
+            "window_hash": "0edae55bcfb860a428d94e258c0822d0804fbc2aecf4011ed3aa1893035d4744",
+            "result_hash": "1127ed42cfaca1f50e11ae620ffd3864dc1333b132af1fbace14b1b4ebd0b8d0",
+            "activation": {
+              "activation_id": "7b769b6aab6dee52bbb2919e81ebfe3cd63f7ff91d327565bf20e26055e89d07",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01449733865149225554",
+            "closed": 9,
+            "net_return": "-0.01449733865149225554",
+            "max_drawdown": "0.0214922997012891573082135598",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1995945276689622700678317141",
+                  "profit_factor": "0",
+                  "closed_net": "-94.261737804444166"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4928572854502698795163062413",
+                  "profit_factor": "0.4484363863601102812855849771",
+                  "closed_net": "-47.9407597504783894"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "wider_spread",
+            "binding_sha256": "6af45f54c78ed01ffa52e777e98374e9348d05c538db3c018ec798d21eebf9a4",
+            "window_hash": "6dfb88d1b6b22691a49892cec939376e897e8224329cf9d08ed779e5078c2da2",
+            "result_hash": "0d157b2df5b88293e683eca450b6776f7469931304c02fec0db0cc814983896e",
+            "activation": {
+              "activation_id": "7b769b6aab6dee52bbb2919e81ebfe3cd63f7ff91d327565bf20e26055e89d07",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01415815964710069862",
+            "closed": 9,
+            "net_return": "-0.01415815964710069862",
+            "max_drawdown": "0.0213317635115140774175222921",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1296680776156827993243827945",
+                  "profit_factor": "0",
+                  "closed_net": "-94.070864742767294"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4610847479553140685292221762",
+                  "profit_factor": "0.4754238264330712760853045894",
+                  "closed_net": "-44.8129408282396922"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "higher_slippage",
+            "binding_sha256": "0129fcf306e1d7a3cb44cbb3ec6721ba14f0687ea07718a61b54f0b361591dbe",
+            "window_hash": "bbe996ec2961708a91126cfdda59b39ff8aaa51eabacb5d6c01c3d529f85554b",
+            "result_hash": "da03cd1874c236bfe720fd7ec75c0e2993c5190da80715a28ab9d93b7c30b321",
+            "activation": {
+              "activation_id": "7b769b6aab6dee52bbb2919e81ebfe3cd63f7ff91d327565bf20e26055e89d07",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01470836862994345648",
+            "closed": 9,
+            "net_return": "-0.01470836862994345648",
+            "max_drawdown": "0.022023709784483583074052696",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1776460329240777575091075025",
+                  "profit_factor": "0",
+                  "closed_net": "-98.206163749059215"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4824472528306950946343908807",
+                  "profit_factor": "0.4740528018468591407631815962",
+                  "closed_net": "-46.3254044503753497"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "lower_liquidity",
+            "binding_sha256": "93c95d84cac96802fe0e0a93971fde3f50268b72a1340fa60ab64f1bf83cc913",
+            "window_hash": "9121acb7f60ea881c8381a574bb99762e176155b830955e25349309537e37249",
+            "result_hash": "93b8f05dabb37e12733d2f6045a1736188fbf5dc5e06707fda78ae6a88a1f030",
+            "activation": {
+              "activation_id": "7b769b6aab6dee52bbb2919e81ebfe3cd63f7ff91d327565bf20e26055e89d07",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "5b1574fa1e8b7ecdc9cce27c70097c47ca655626e24947007db1af603bd01bc7",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01004714983795167112",
+            "closed": 9,
+            "net_return": "-0.01004714983795167112",
+            "max_drawdown": "0.0148082316328984173110340463",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1330956096433280219370421405",
+                  "profit_factor": "0",
+                  "closed_net": "-51.621969647169155"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4618918663946698049052102564",
+                  "profit_factor": "0.3504460034049875485963904499",
+                  "closed_net": "-46.2974106323475561"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "lower_stop_atr",
+            "binding_sha256": "ab690c92181cae87cb02a6c88898e2444d2f759be40b6340f312e3a3a27a491c",
+            "window_hash": "6d96834019ad5ae57aefbb5eff36f15b7fd777421c2236cc7025c7a4eb1d9597",
+            "result_hash": "6b1dc9597a2e341955470c332330c9384facdf324a30dc503dc87ded559b329d",
+            "activation": {
+              "activation_id": "afa3eb4a9eb164da9b4e4b006f206199b9190a41c2b968c7199377aa8df3ac30",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "37ace60a08bc0e0965fc58ad083b9944e115a5bfb4bdad78c71abebb238d070b",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01399813300503899931",
+            "closed": 9,
+            "net_return": "-0.01399813300503899931",
+            "max_drawdown": "0.0216664116579020110601696098",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1387310707547217524250548062",
+                  "profit_factor": "0",
+                  "closed_net": "-94.606170620285831"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4654082550903126007745602815",
+                  "profit_factor": "0.4986219519371246720250517472",
+                  "closed_net": "-42.8230413301041620"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          },
+          {
+            "scenario": "upper_stop_atr",
+            "binding_sha256": "7859723b69463856d5543720a3949d9a76de80f1c9d2e97ed37d9f6c2a1ffdbd",
+            "window_hash": "2ce4781b88cc1c3f4f03daa9f2bbb5154efc84da077dc11dc0a6f0d0dd0aa0ba",
+            "result_hash": "ccc7bf9dfe39de2ee173c23ed8c4566fee69ab8b073a97b0868427599077728f",
+            "activation": {
+              "activation_id": "b2de06b0f3ca0176f958bc3300a18e2a9711bebac15c5622e8cfffe3b4aba00d",
+              "activation_open": 1737072000000,
+              "identity": {
+                "strategy_id": "regime-router-15m",
+                "content_hash": "6a8e16052c23f73fdff7559b4981699425b043d83f8853c30018c6a540c08189",
+                "parameter_hash": "e0083b465aa2d471b5fad53b7f813d7c61fd3cbc1708e7d2b7a8c14b351b3549",
+                "descriptor_hash": "d706316a4a74a391b3dac54f6f15c7ead4bed6c5f38629c33bda22b4c4dc0f73",
+                "engine_version": "router-15m/rolling192/static/v1",
+                "anchor": {
+                  "primary": "BTCUSDT|15m|1736900100000",
+                  "secondary": {}
+                }
+              },
+              "warmup_start": {
+                "primary": "BTCUSDT|15m|1736900100000",
+                "secondary": {}
+              }
+            },
+            "net_results_complete": false,
+            "excess_return": "-0.01410645178244971406",
+            "closed": 9,
+            "net_return": "-0.01410645178244971406",
+            "max_drawdown": "0.0213231003437652258532161851",
+            "breakdown": [
+              {
+                "regime": "BEAR",
+                "module": "flag-retest",
+                "statistics": {
+                  "closed": 4,
+                  "win_rate": "0",
+                  "expectancy_r": "-1.1265903287142903316650229741",
+                  "profit_factor": "0",
+                  "closed_net": "-93.741454183181972"
+                }
+              },
+              {
+                "regime": "BULL",
+                "module": "vwap-pullback",
+                "statistics": {
+                  "closed": 5,
+                  "win_rate": "0.20",
+                  "expectancy_r": "-0.4587520605720262810094644264",
+                  "profit_factor": "0.4844775036688225616576860536",
+                  "closed_net": "-44.7709455413151685"
+                }
+              },
+              {
+                "regime": "LATERAL",
+                "module": "bb-rsi",
+                "statistics": {
+                  "closed": 0,
+                  "win_rate": null,
+                  "expectancy_r": null,
+                  "profit_factor": null,
+                  "closed_net": "0"
+                }
+              }
+            ],
+            "failures": [
+              "incomplete_coverage",
+              "insufficient_trades",
+              "net_return"
+            ]
+          }
+        ]
+      }
+    ],
+    "lab_qualified": false,
+    "quality": "basic",
+    "paper_qualified": false
+  }
+}

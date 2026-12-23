@@ -241,30 +241,41 @@ pub fn trigger_fill(
     partial_exit_ratio: f64,
     order_id: u64,
 ) -> Result<Option<ProtectiveFill>, FillError> {
+    if candle.close_time <= position.opened_at {
+        return Ok(None);
+    }
+    // A mid-bar entry cannot be triggered by an earlier open or by
+    // extrema whose order relative to the fill is unknown. Only the close
+    // is known to follow the entry. Retain the original candle as evidence.
+    let (open, high, low) = if candle.open_time < position.opened_at {
+        (candle.close, candle.close, candle.close)
+    } else {
+        (candle.open, candle.high, candle.low)
+    };
     let long = position.direction == Direction::Long;
     let stop_hit = if long {
-        candle.low <= position.stop
+        low <= position.stop
     } else {
-        candle.high >= position.stop
+        high >= position.stop
     };
     let (reference, cloid) = if stop_hit {
         let reference = if long {
-            candle.open.min(position.stop)
+            open.min(position.stop)
         } else {
-            candle.open.max(position.stop)
+            open.max(position.stop)
         };
         (reference, position.stop_client_order_id.clone())
     } else if let Some(target) = position.target.filter(|target| {
         if long {
-            candle.high >= *target
+            high >= *target
         } else {
-            candle.low <= *target
+            low <= *target
         }
     }) {
         let reference = if long {
-            candle.open.max(target)
+            open.max(target)
         } else {
-            candle.open.min(target)
+            open.min(target)
         };
         let cloid = position.target_client_order_id.clone().ok_or_else(|| {
             FillError("Missing client order ID for the paper take profit".to_string())

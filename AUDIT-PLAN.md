@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Analisi del 15 dicembre 2026 sull’albero di lavoro corrente.
+Revisione del 22 dicembre 2026. D4 è completa. Tracciamento, bundle e procedura di audit restano da implementare.
 
 ## 1. Obiettivo
 
@@ -42,7 +42,7 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | Intento, budget approvato, osservazione del quote | Sì, `execution_intents`. [EntryIntent](crates/safety/src/runtime.rs#L48) | Lo stato viene sovrascritto: la sequenza e la durata delle transizioni si perdono. |
 | **Perché un segnale è stato bloccato** | No | Le decisioni di rischio sono pubblicate solo come ultimo stato. [Guardia](bin/roboperp-bot/src/account_guard.rs#L283), [stato runtime](bin/roboperp-bot/src/runtime_status.rs#L130) |
 | **Perché la strategia non ha generato segnali** | No | `analyze` produce il motivo di blocco, ma non viene salvato. [Strategia](crates/strategies/src/strategy.rs#L158) |
-| Input delle revisioni di rischio (entry ed exit) | No | `EntryReview` ed `ExitReview` sono solo `Deserialize`: non vengono serializzati né salvati. [Tipi](crates/risk-engine/src/perpetual.rs#L127) |
+| Input delle revisioni di rischio (entry ed exit) | Serializzabili da D4 | Manca la registrazione cronologica degli input e degli esiti in D6. [Tipi](crates/risk-engine/src/perpetual.rs#L127) |
 | Candele dell’intera giornata | Solo parzialmente | La cache conserva le barre richieste più un’ora: circa 11 ore sul 5 minuti. A fine giornata le candele del mattino possono essere già sparite. [Ritenzione](crates/market-data/src/lib.rs#L190) |
 | Errori, ambiguità, reconnect, stato di readiness nel tempo | No | `bot_events` è previsto ma il runtime non lo scrive. [Store](crates/telemetry/src/mongo.rs#L1055) |
 | Comandi dell’operatore e cambi di configurazione | Solo l’ultimo stato in `bots` | Nessuno storico di chi ha cambiato cosa e quando. [Router](bin/roboperp-bot/src/controller_http.rs#L199) |
@@ -72,7 +72,7 @@ Tre strati, ciascuno utile anche da solo:
 **Collocazione.**
 
 - Nuovo crate `crates/audit` (L1, dipende solo da `domain`) con i tipi dei record, il trait `AuditSink` e uno spool locale.
-- Persistenza in `telemetry` nella collezione `audit_log`, append-only, con indice unico su `(scope, seq)` per rilevare buchi. Nessun TTL.
+- Persistenza in `telemetry` nella collezione `audit_log`, append-only, con indice unico su `(scope, seq)` contro i duplicati. Nessun TTL.
 - Il binario emette i record. `strategies`, `risk-engine` e `safety` restano puri: restituiscono decisioni, il binario le registra.
 
 **Il principio chiave: salvare gli input completi, non solo l’esito.** Per ogni decisione si registra la struttura d’ingresso, già tipizzata nel codice. Il bundle può così rieseguire la stessa funzione pura e verificare che l’esito coincida.
@@ -82,7 +82,7 @@ Tre strati, ciascuno utile anche da solo:
 | `StrategyEvaluated` | `StepInput` e `Decision`, inclusi i motivi diagnostici quando la strategia non genera un segnale, con gli hash dei parametri e del descrittore | Spiegare perché non si è entrati e rieseguire la strategia |
 | `EntryReviewed` | `EntryReview` serializzato per intero, `EntryAssessment`, versione della policy | Rieseguire `PerpetualRisk::review_entry` e spiegare blocchi e dimensionamento |
 | `PortfolioReviewed` | Snapshot, prenotazioni, limiti, decisione | Spiegare i blocchi a livello di account |
-| `ExitReviewed` | `ExitReview` serializzato per intero e decisione, solo quando la decisione cambia o non è `Hold` | Rieseguire `review_open` e spiegare riduzioni e chiusure |
+| `ExitReviewed` | `ExitReview` serializzato per intero e decisione, per ogni revisione in modalità completa | Rieseguire `review_open` e spiegare riduzioni e chiusure |
 | `OrderSubmitted` / `OrderOutcome` | `client_order_id`, lato, quantità, prezzo limite, esito, fill e fee, con i timestamp | Misurare slippage, latenza ed esiti ambigui |
 | `ProtectionChanged` | Generazione, trigger, quantità coperta, verifica sulla venue | Verificare la copertura e il tempo senza protezione |
 | `IntentTransition` | Stato precedente e successivo, con timestamp | Ricostruire la sequenza e la durata degli stati |
@@ -93,10 +93,16 @@ Tre strati, ciascuno utile anche da solo:
 
 Ogni record ha un envelope comune:
 
-- `scope` (bot, rete, modalità, mercato) e `seq` progressivo;
+- `schema_version`, `record_id` stabile sui retry, `scope` (bot, riferimento opaco all’account, rete, modalità, mercato) e `seq` progressivo;
 - `recorded_at_ms` e `observed_at_ms`;
 - `fencing_epoch`;
 - una correlazione con `signal_id`, `intent_id`, `trade_id` e `client_order_id`, che permette al bundle di costruire la timeline di ogni trade.
+
+**Stato della strategia.** D6 acquisisce input e decisione integrale al confine di `step`, prima della conversione in `RiskSignal`. Ogni passo identifica attivazione, candela, versione del motore, hash di strategia, descrittore e parametri, anchor, `state_hash_before`, `state_hash_after` e riferimento allo stato di partenza. Conservare i parametri effettivi e la versione della policy con riferimenti immutabili. Distinguere warmup, recupero e valutazioni operative per evitare doppi conteggi.
+
+Per ogni attivazione e confine UTC archiviare lo stato canonico verificabile prima del primo passo della finestra, oppure garantire la sequenza completa degli input dall’anchor. Includere timeframe secondari, posizione, azioni pendenti, esiti recenti e rifiuti. La rotazione dei tre checkpoint operativi deve lasciare intatto l’archivio di audit. D9 verifica lo stato iniziale e confronta stato e decisione a ogni passo. Una versione indisponibile o un input mancante interrompe la verifica fino al prossimo stato affidabile.
+
+**Copertura delle revisioni.** La modalità completa conserva ogni revisione. Una modalità ridotta opzionale conserva tutti i cambi di decisione e gli esiti diversi da `Hold`. Per gli `Hold` omessi produrre conteggi per intervallo con inizio, fine e numero di input conservati. C03 distingue revisioni totali, riproducibili, coincidenti, divergenti e omesse. Un riepilogo non attesta la correttezza degli input omessi.
 
 **Candele per l’audit.** Il bundle ha bisogno delle candele dell’intera giornata per rieseguire la strategia e misurare quanto il prezzo è andato contro o a favore del trade (MAE e MFE). Due opzioni:
 
@@ -105,21 +111,30 @@ Ogni record ha un envelope comune:
 
 La proposta è l’**opzione 2**: rende la giornata riproducibile anche settimane dopo e non dipende dalla politica della cache, che l’architettura dichiara [non adatta come archivio](ARCHITECTURE.md#8-market-data-cratesmarket-data).
 
-**Policy di guasto.**
+Per D2 e D6 usare [CandleRecord](crates/market-data/src/dataset.rs) e la [fixture condivisa](crates/market-data/tests/fixtures/audit_candles.ndjson). La chiave è `(stream, open_time)`, dove `stream` comprende rete, prodotto, mercato, fonte e timeframe. Conservare i valori OHLCV come stringhe decimali e i tempi in millisecondi Unix. Normalizzare la chiusura al limite esclusivo e conservare separatamente il momento di osservazione `observed_at`. Per l’esportazione conta la data UTC di apertura.
 
-- I record vengono scritti prima su MongoDB e, se non è disponibile, nello spool locale, che viene svuotato in ordine appena possibile.
-- L’audit non blocca mai un’azione che riduce il rischio.
-- Le nuove entry vanno in pausa con motivo `audit_unavailable` solo se anche lo spool fallisce o si satura. In quel caso viene registrato un `AuditGap` esplicito, così l’agent sa che i dati di quell’intervallo sono incompleti.
+**Sequenze e guasti.**
 
-**Riservatezza.** I payload sono strutture tipizzate: niente chiavi, segreti, azioni firmate o body grezzi della venue, e messaggi troncati (regola 12).
+- Un solo writer per scope assegna i progressivi sotto lease attivo. D3 mantiene il cursore durevole e verifica l’epoch. Prima di riprendere le entry, confrontare ultimo record confermato, cursore, coda locale e chiusura della sessione precedente. Un writer scaduto non può impegnare nuovi progressivi. Conservare separatamente i record tardivi di un epoch precedente per la riconciliazione.
+- Tentare MongoDB con tempo massimo definito. In caso di errore accodare su spool durevole e limitato. Finché esiste arretrato, accodare anche i nuovi record e svuotare in ordine. Un retry con stesso ID e contenuto mantiene la sequenza originaria. Contenuto discordante o riuso della sequenza per un altro ID producono un conflitto esplicito.
+- Le azioni di riduzione del rischio procedono senza attendere la persistenza dell’audit. Se entrambe le destinazioni falliscono, sospendere le nuove entry con `audit_unavailable`. Emettere `AuditGap` alla prima scrittura utile, anche dopo riavvio. Se manca una chiusura verificabile, indicare come incerto l’intervallo dall’ultima conferma al ripristino. Una sequenza contigua da sola non esclude una perdita in coda.
+- D5 misura latenza, dimensione e anzianità della coda, spazio residuo e volume giornaliero. Configurare limiti e allarmi sulla base del test di carico. Conservare insieme candele, stati e input per tutto il periodo verificabile. Verificare il ripristino prima di ogni archiviazione.
+
+**Riservatezza.** Ammettere solo campi tipizzati ed esplicitamente autorizzati. Rimuovere segreti e dati personali prima di troncare messaggi o differenze di configurazione. Escludere azioni firmate e body grezzi. Trattare un attore dichiarato dal client come non verificato.
 
 ### 4.2 Strato 2 · Bundle giornaliero
 
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network] [--mode] [--out]`
 
 - Il comando legge MongoDB con un utente in sola lettura e scrive `bundle.json` (schema `daily-audit/v1`) e `summary.md`, una sintesi leggibile anche senza agent.
-- Tutti i calcoli sono in `Decimal`; i giorni UTC usano `chrono`.
+- La contabilità usa `Decimal` e i giorni UTC usano `chrono`. La rivalutazione conserva i tipi numerici originali del motore, compresi gli `f64` con round-trip esatto.
 - Un dato mancante produce lo stato `not_evaluable` con il motivo, mai un valore inventato.
+
+**Confini contabili.** Usare intervalli UTC semiaperti `[from, to)`. Ricostruire posizione, capitale, protezioni e readiness immediatamente prima di `from`. Applicare una sola volta gli eventi di competenza, compresi i funding al timestamp di settlement. Conservare anche l’istante di ricezione e la versione del bundle. Un evento tardivo genera una nuova revisione collegata alla precedente.
+
+Riconciliare la variazione di equity con flussi esterni firmati, realizzato lordo, fee, funding firmato e variazione del non realizzato. Dichiarare fonte e istante dei prezzi di valorizzazione ai due estremi. Tenere separati risultato giornaliero e risultato complessivo del trade. Contare le chiusure definitive una volta sola. Una posizione aperta a mezzanotte prosegue con lo stesso ID. Se manca il prezzo necessario, rendere non valutabili le sole metriche dipendenti.
+
+**Evidenza exchange per C09.** Il runtime di riconciliazione conserva snapshot identificati per account e mercato, posizione iniziale e finale, fill con ID, commissioni, funding e copertura delle pagine acquisite. Ricostruire il confine da uno snapshot verificato e dai movimenti successivi fino al cutoff. Il comando usa solo questa copia in lettura. Un saldo corrente non dimostra lo stato storico.
 
 **Sezioni del bundle**
 
@@ -168,7 +183,7 @@ La definizione dell’agent sta in `docs/audit/DAILY-AUDIT-AGENT.md`, in un form
 
 **Formato del report**
 
-1. **Esito.** Un verdetto (*conforme*, *conforme con rilievi*, *non conforme*) e 3–5 righe di sintesi.
+1. **Esito.** Un verdetto (*conforme*, *conforme con rilievi*, *non conforme*, *non determinabile*) e 3–5 righe di sintesi.
 2. **Rispetto della logica.** Tabella dei controlli con stato ed evidenza.
 3. **Problemi.** Gravità, evidenza (ID del record o del trade), impatto.
 4. **Perché è andata così.** Per trade e complessivo, con ogni affermazione marcata come *fatto* (dal bundle) o *ipotesi* (interpretazione).
@@ -189,7 +204,7 @@ La definizione dell’agent sta in `docs/audit/DAILY-AUDIT-AGENT.md`, in un form
 | ID | Controllo | Cosa verifica |
 | --- | --- | --- |
 | C01 | Copertura delle valutazioni | Ogni candela chiusa del timeframe di ingresso è stata valutata una volta, senza buchi né duplicati. |
-| C02 | Conformità della strategia | La rivalutazione con le candele salvate e gli stessi parametri produce gli stessi segnali e motivi registrati. |
+| C02 | Conformità della strategia | Il replay dallo stato verificato con gli input originali riproduce decisioni, motivi e hash di stato. |
 | C03 | Conformità del rischio | `review_entry` e `review_open` rieseguiti con gli input salvati producono la stessa decisione, quantità e budget. |
 | C04 | Ammissione delle entry | Nessuna entry con readiness diversa da `READY`, entry in pausa, stop dell’operatore o intento irrisolto. |
 | C05 | Limiti giornalieri | Numero di trade, cooldown, perdita giornaliera e limiti di account rispettati in ogni momento. |
@@ -199,12 +214,18 @@ La definizione dell’agent sta in `docs/audit/DAILY-AUDIT-AGENT.md`, in un form
 | C09 | Riconciliazione di fine giornata | Posizione, fill, fee e funding del journal coincidono con la venue (solo modalità exchange). |
 | C10 | Ipotesi di costo | Slippage e fee effettivi rispetto a `slippage_bps` e `fee_bps`; scostamenti sistematici segnalati. |
 | C11 | Qualità dei dati | Quote vecchi, buchi nelle candele, sfasamento dell’orologio, fallback HTTP e reconnect sopra soglia. |
-| C12 | Completezza del tracciamento | Nessun buco nei `seq`; `AuditGap` riportati con l’intervallo coinvolto. |
+| C12 | Completezza del tracciamento | Verifica progressivi, cambi di lease e copertura dei confini. Riporta `AuditGap` e intervalli incerti. |
 | C13 | Cambi di configurazione | Ogni cambio registrato, applicato solo quando consentito, e il suo effetto visibile nelle decisioni successive. |
 | C14 | Coerenza di modalità | Record, journal e descrizione dichiarano la stessa modalità effettiva (S7, PB-03). |
 | C15 | Budget per trade | Nessun trade ha perso più del budget approvato; se è successo, il bundle riporta la causa (gap, slippage, funding). |
 
-Ogni controllo produce uno stato tra `pass`, `warn`, `fail` e `not_evaluable`, con un elenco di riferimenti. Le soglie di `warn` sono configurabili e riportate nel bundle.
+Il bundle calcola il verdetto. Per ogni controllo dichiara applicabilità, copertura, soglie, stato ed evidenze. C09 è escluso in paper. Ogni controllo applicabile è obbligatorio per il verdetto di conformità, anche in D0.
+
+1. Un `fail` verificato determina **non conforme**, mantenendo visibili i limiti degli altri controlli.
+2. In assenza di violazioni accertate, un controllo obbligatorio `not_evaluable` o parziale determina **non determinabile**. Vale anche per C03 con `Hold` omessi e C12 con intervalli incerti.
+3. A copertura completa, un `warn` determina **conforme con rilievi**. Tutti i controlli superati determinano **conforme**.
+
+Una stima dei segnali bloccati non influisce sul verdetto.
 
 ## 6. Piano di implementazione
 
@@ -228,13 +249,13 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 **PR-D2 · Crate `audit` e sink.** Tipi dei record ed envelope, trait `AuditSink`, `MemorySink`, spool NDJSON limitato; registrazione in `xtask layers` e `roots`. Test:
 
 - lo spool preserva l’ordine dopo una riapertura;
-- con lo spool saturo viene prodotto un `AuditGap`;
+- dopo saturazione e riavvio il primo ripristino utile segnala l’intervallo incerto con `AuditGap`;
 - input ostili (JSON troncato, stringhe enormi) restituiscono errori e vengono aggiunti al corpus.
 
 **PR-D3 · Persistenza in `telemetry`.** Collezioni `audit_log` e `audit_candles` con write concern `majority`, indici unici e nessuna API di update o delete. Test con MongoDB reale tramite `MONGODB_URI`:
 
 - un `seq` duplicato viene respinto;
-- un retry con lo stesso identificativo è idempotente.
+- un retry identico dopo ack perso è idempotente, un contenuto discordante viene respinto e il cambio di lease impedisce scritture dal vecchio writer.
 
 **PR-D4 · Serializzazione degli input di rischio.** Aggiungere `Serialize` a `EntryReview`, `ExitReview`, `RiskSignal`, `RiskQuote` e `RiskState`. **Fatto:** `EntryReview`, `ExitReview` e `OpenRiskPosition` sono serializzabili, e `serde_json` usa `float_roundtrip` perché un `f64` riletto da JSON sia identico all'originale. [Test](crates/risk-engine/tests/it/main.rs#L708)
 
@@ -244,11 +265,12 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 **PR-D5 · Recorder nel binario.** Recorder con orologio iniettato, spool e policy di guasto; motivo di readiness `audit_unavailable`; record `Startup`, `OperatorCommand` e `ConfigChanged`. Test:
 
 - con MongoDB non disponibile una protezione procede e il record finisce nello spool;
-- un `/stop` viene registrato con il suo motivo.
+- con doppio guasto e riavvio senza chiusura le entry restano sospese fino al ripristino, la protezione procede e il bundle segnala la lacuna anche senza salti numerici.
+- un `/stop` viene registrato con il suo motivo. Verificare la rimozione dei segreti con valori sintetici.
 
 **PR-D6 · Decisioni.** `StrategyEvaluated` (incluso il motivo per cui non c’è segnale), `EntryReviewed`, `PortfolioReviewed` ed `ExitReviewed` nei runtime paper ed exchange; salvataggio delle candele in `audit_candles`.
 
-- P1-1 ha introdotto `StepInput` e `Decision`. Restano da collegare le decisioni dei runtime ai record di audit. [Contratto Rust](crates/domain/src/strategy.rs) · [Roadmap della strategia](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
+- P1-5 e P1-6 forniscono il runtime comune. Usare lo schema di P2-1 per le candele e il contratto di stato del §4.1 per `StepInput` e `Decision`. [Contratto Rust](crates/domain/src/strategy.rs) · [Roadmap della strategia](STRATEGY-PROPOSAL.md#phase-1--foundations-done)
 - **Test:** una entry bloccata per `daily_loss_limit` lascia un record il cui input, rivalutato, produce lo stesso blocco.
 
 **PR-D7 · Esecuzione e operatività.** `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`, con proiezione verso `bot_events` per chiudere la lacuna di [§6.2](ARCHITECTURE.md#62-operational-logs-bot_events). Test con `mock-exchange`:
@@ -260,10 +282,13 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 **PR-D8 · Timeline e operatività nel bundle.** Timeline per trade, latenze, readiness nel tempo, incidenti, C04–C07, C11–C13.
 
-**PR-D9 · Rivalutazione.** C01–C03: la strategia viene rieseguita con le candele salvate e il rischio con gli input salvati, e ogni divergenza viene riportata. Test:
+**PR-D8a · Riconciliazione exchange C09.** Acquisire le evidenze del §4.2 e confrontarle con il journal allo stesso cutoff. Test con `mock-exchange` su trade a cavallo della mezzanotte, riduzione parziale, fill duplicato e funding tardivo. Due giornate adiacenti devono riconciliare il totale del periodo. Verificare `fail` per una fee discordante a copertura completa e `not_evaluable` per una pagina mancante.
+
+**PR-D9 · Rivalutazione.** C01–C03: la strategia viene rieseguita dallo stato verificato con gli input originali e il rischio con gli input salvati, e ogni divergenza viene riportata. Test:
 
 - una giornata conforme produce zero divergenze;
 - alterando un parametro nel record la divergenza viene individuata e attribuita alla decisione corretta.
+- riprodurre la giornata dopo la rotazione dei tre checkpoint operativi. Rimuovere un input e verificare che la copertura si interrompa. Una serie di `Hold` aggregati impedisce un verdetto di piena conformità.
 
 **PR-D10 · Segnali mancati e storico.** Stima dell’esito dei segnali bloccati e confronto con i bundle precedenti. Le stime sono sempre etichettate come tali.
 
@@ -273,7 +298,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 - Aggiornare la procedura dell’agent con tutte le sezioni.
 - Ampliare il bundle di esempio con casi di non conformità: entry durante una pausa, protezione in ritardo, perdita oltre il budget, divergenza della strategia.
-- Verificare che il report li individui.
+- Verificare che il report li individui. Includere un bundle incompleto senza violazioni note e uno con violazione certa e dati mancanti. Il report deve rispettare la precedenza del §5.
 
 **PR-D12 · Automazione (opzionale).**
 
@@ -283,20 +308,22 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 ### Dipendenze
 
 ```text
-D0 → D1                       (valore immediato)
-D2 → D3 → D5 → D6 → D7
-      D4 ──────┘
-D0 + D7 → D8 → D9 → D10 → D11 → D12
+D0 → D1
+D2 → D3 → D5
+D5 + D4 (completata) + schema P2-1 → D6 → D7
+D0 + D7 → D8 → D9 → D10
+D0 + D7 → D8a
+D1 + D8a + D10 → D11 → D12 (opzionale)
 ```
 
-D4 è completata. P1-1 ha fornito i tipi di strategia previsti da D6.
+D2 e [P2-1](STRATEGY-PROPOSAL.md#phase-2--lab-mvp-compiled-strategies-only) concordano identificativi e schema delle candele prima di D6. Il percorso D0 → D1 procede in parallelo a D2 → D3.
 
 ## 7. Rischi e decisioni aperte
 
 | Tema | Rischio | Proposta |
 | --- | --- | --- |
-| Volume dei record | Le revisioni su ogni book update sono molte | Registrare le revisioni di uscita solo quando cambia la decisione o non è `Hold`, più un riepilogo periodico. |
-| Latenza in entrata | Una scrittura in più prima dell’ordine | Scrittura su MongoDB o spool, senza attendere la replica sul percorso di riduzione del rischio; misurarla in PR-D6. |
+| Volume dei record | Le revisioni su ogni book update sono molte | Misurare la modalità completa. La modalità ridotta rende C03 parziale (§4.1). |
+| Latenza in entrata | Una scrittura in più prima dell’ordine | Scrittura su MongoDB o spool, senza attendere la replica sul percorso di riduzione del rischio; misurarla in PR-D5. |
 | Allucinazioni dell’agent | Numeri o cause inventati | Fatti calcolati dal bundle, citazioni obbligatorie, distinzione tra fatto e ipotesi, bundle di esempio come verifica di accettazione. |
 | Prompt injection | Messaggi della venue o log nel bundle | Testi troncati e marcati come dati; agent in sola lettura senza strumenti di trading. |
 | Identità dell’operatore | Il controller non la invia | Header `X-Actor` opzionale; la propagazione va concordata col repository `controller`. |

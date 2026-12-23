@@ -14,6 +14,7 @@
 //! Runs the parity replay or evaluates the shared perpetual risk contract
 //! against supplied snapshots.
 
+mod backtest;
 mod exchange_cli;
 mod paper_cli;
 mod replay;
@@ -30,6 +31,20 @@ fn main() -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("replay failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        "lab" => match backtest::lab::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("lab failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        "backtest" => match backtest::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("backtest failed: {error}");
                 ExitCode::FAILURE
             }
         },

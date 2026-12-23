@@ -5,6 +5,11 @@
     clippy::indexing_slicing
 )]
 
+mod backtest;
+mod dataset_feed;
+mod historical;
+mod strategy_runtime;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -4321,6 +4326,80 @@ fn paper_cli_start() -> serde_json::Value {
         },
         "schedule": {"watchdog_interval_ms": 30000, "funding_lead_ms": 60000}
     })
+}
+
+#[tokio::test]
+async fn historical_paper_feed_matches_stdin_actions_timers_and_journal() {
+    use roboperp_bot::paper_session::{EventClock, PaperClock, PaperEvent, PaperSession};
+    use serde_json::{json, Value};
+
+    let path =
+        std::env::temp_dir().join(format!("roboperp-paper-feed-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let start = paper_cli_start();
+    let open = PAPER_ENTRY_OPEN;
+    let close = PAPER_ENTRY_CLOSE;
+    let wake_at = close + 30_000;
+    let events = [
+        json!({
+            "event": "candle", "timeframe": "15m", "open_time": open, "close_time": close,
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "observed_at_ms": close
+        }),
+        json!({
+            "event": "signal", "event_id": "entry", "observed_at_ms": close,
+            "signal": {
+                "id": format!("BTC:{open}:LONG"), "market": "BTC", "direction": "long",
+                "candle_open_time": open, "candle_close_time": close, "entry_interval_ms": ENTRY_INTERVAL,
+                "stop_loss": {"price": 90.0}
+            },
+            "quote": {"bid": "99", "ask": "100", "bid_size": "10", "ask_size": "10"}
+        }),
+        json!({"event": "pause", "paused": true}),
+        json!({"event": "advance_time", "now_ms": wake_at}),
+    ];
+    let PaperEvent::Start(settings) = serde_json::from_value(start.clone()).unwrap() else {
+        panic!("start fixture must configure the session");
+    };
+    let (config, strategy) = settings.build().unwrap();
+    let mut clock = EventClock::default();
+    let session = PaperSession::new(
+        Arc::new(PaperRuntime::new(config).unwrap()),
+        strategy,
+        &mut clock,
+    );
+    let mut direct = Vec::new();
+    for event in &events {
+        let response = session
+            .dispatch(
+                serde_json::from_value(event.clone()).unwrap(),
+                &mut clock,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        direct.push(response);
+    }
+
+    let inputs: Vec<_> = std::iter::once(start).chain(events).collect();
+    let output = run_paper_cli(&path, &inputs);
+    let responses: Vec<Value> = output
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses, direct);
+    assert_eq!(clock.now(), Some(wake_at));
+    assert!(direct
+        .iter()
+        .any(|response| response["outcome"]["outcome"] == "entry_filled"));
+    let timer = direct.last().unwrap().get("timer").unwrap();
+    assert_eq!(timer["wakeup"]["trigger"], "watchdog");
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["risk"]["events"],
+        json!(session.runtime().journal_events())
+    );
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

@@ -14,6 +14,8 @@ use mongodb::{Client, ClientSession, IndexModel};
 
 use crate::BotLogEntry;
 
+mod strategy_checkpoints;
+
 const RISK_STATES: &str = "risk_states";
 const SAFETY_STATES: &str = "safety_states";
 const BOTS: &str = "bots";

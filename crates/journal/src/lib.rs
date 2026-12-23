@@ -237,7 +237,7 @@ fn checked_div(a: Decimal, b: Decimal) -> Option<Decimal> {
 }
 
 /// Signed gross P&L of a fill against an entry.
-fn gross_pnl(
+pub fn gross_pnl(
     direction: Direction,
     entry_price: Decimal,
     exit_price: Decimal,

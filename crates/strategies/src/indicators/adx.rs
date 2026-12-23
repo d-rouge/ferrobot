@@ -73,9 +73,6 @@ impl Indicator for AdxV1 {
     }
 
     fn update(&self, state: &mut AdxState, candle: &Candle) -> Result<AdxValues, IndicatorError> {
-        if candle.volume.is_some_and(|volume| !volume.is_finite()) {
-            return Err(IndicatorError::NonFiniteInput);
-        }
         let mut next = *state;
         let range = TrV1.update(&mut next.true_range, candle)?;
         let mut output = AdxValues::default();

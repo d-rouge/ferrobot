@@ -5,6 +5,7 @@ mod chop;
 mod primitives;
 mod ranges_and_bands;
 mod rsi;
+mod runtime;
 mod volume;
 
 use proptest::prelude::*;
@@ -266,4 +267,39 @@ fn invalid_input_and_overflow_leave_incremental_state_at_the_last_observation() 
         Err(IndicatorError::NonFiniteInput)
     );
     assert_eq!(AtrV1.update(&mut atr_state, &second), Ok(Some(6.0)));
+}
+
+#[test]
+fn batch_indicators_never_publish_non_finite_values() {
+    let a = candle(0, 1.0, 1.0, 0.0);
+    let b = Candle {
+        high: f64::MAX,
+        ..candle(1, 1.0, 1.0, 0.0)
+    };
+    let c = Candle {
+        high: f64::MAX,
+        ..candle(2, 1.0, 1.0, 0.0)
+    };
+    assert_eq!(atr(&[a], 0), [None]);
+    assert_eq!(atr(&[a, b, c], 2), [None; 3]);
+    assert_eq!(ema(&[f64::MAX, f64::MAX, 1.0], 2), [None; 3]);
+    assert_eq!(ema(&[1.0, f64::INFINITY], 1), [Some(1.0), None]);
+}
+
+#[test]
+fn atr_rejects_bad_optional_volume_without_advancing() {
+    let mut state = AtrV1.init(Period::new(1).expect("period"));
+    let first = candle(0, 1.0, 1.0, 0.0);
+    for volume in [f64::NAN, -1.0] {
+        assert!(AtrV1
+            .update(
+                &mut state,
+                &Candle {
+                    volume: Some(volume),
+                    ..first
+                }
+            )
+            .is_err());
+    }
+    assert_eq!(AtrV1.update(&mut state, &first), Ok(None));
 }

@@ -30,6 +30,10 @@ use risk_engine::{
 use serde::{Deserialize, Serialize};
 
 use crate::risk_runtime::{FundingForecast, OpenRiskObservations, PersistedRiskState, RiskRuntime};
+pub use crate::strategy_runtime::StrategyExecutionSettings;
+use crate::strategy_runtime::{
+    evaluate_ema_atr, EmaAtrCache, LocalCheckpoints, LocalStrategyState,
+};
 
 mod decimal_str {
     use domain::Decimal;
@@ -67,42 +71,6 @@ pub struct PaperRuntimeConfig {
     pub schedule: RiskSchedule,
     pub entry_interval_ms: i64,
     pub strategy_exit: Option<PaperStrategyExitConfig>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StrategyExecutionSettings {
-    pub stop_atr_multiple: f64,
-    pub target_r_multiple: Option<f64>,
-    pub entry_history_bars: usize,
-    pub trend_history_bars: usize,
-}
-
-impl Default for StrategyExecutionSettings {
-    fn default() -> Self {
-        Self {
-            stop_atr_multiple: 1.0,
-            target_r_multiple: None,
-            entry_history_bars: 500,
-            trend_history_bars: 500,
-        }
-    }
-}
-
-impl StrategyExecutionSettings {
-    pub fn validate(self) -> Result<Self, String> {
-        if !self.stop_atr_multiple.is_finite()
-            || self.stop_atr_multiple <= 0.0
-            || self
-                .target_r_multiple
-                .is_some_and(|ratio| !ratio.is_finite() || ratio <= 0.0)
-            || !(1..=500).contains(&self.entry_history_bars)
-            || !(1..=500).contains(&self.trend_history_bars)
-        {
-            return Err("invalid paper strategy execution settings".into());
-        }
-        Ok(self)
-    }
 }
 
 impl PaperRuntimeConfig {
@@ -293,6 +261,8 @@ pub enum PaperActionOutcome {
     Hold,
     EntryFilled {
         trade_id: String,
+        #[serde(default)]
+        unfilled_quantity: Decimal,
         fill: PaperFillRecord,
     },
     Blocked {
@@ -339,10 +309,28 @@ pub struct AppliedRiskResult {
     pub protective_event_id: Option<String>,
 }
 
+/// The activation and pending decision travel with the same snapshot as
+/// the candle cache, orders and funding. A book may be the first event back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DecisionActivation {
+    pub configuration_hash: String,
+    pub open_ms: i64,
+    pub anchor: Option<domain::strategy::StrategyAnchor>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Decisions {
+    pub activation: Option<DecisionActivation>,
+    pub last_close: Option<i64>,
+    pub pending: Option<(String, RiskSignal)>,
+}
+
 #[derive(Debug, Clone)]
 struct PaperLedgerState {
+    decisions: Option<Decisions>,
     candles_by_timeframe: BTreeMap<String, Vec<PaperCandle>>,
     funding_rates: Vec<FundingRateEntry>,
+    oracle_prices: Option<BTreeMap<i64, Decimal>>,
     funding_recovery: BTreeSet<i64>,
     cursors: BTreeMap<String, i64>,
     protection_ids: BTreeMap<String, (String, Option<String>)>,
@@ -520,9 +508,17 @@ impl PaperLedger for SharedLedger {
 /// restart). The risk runtime JSON is embedded verbatim.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedPaperRuntime {
+    #[serde(default)]
+    last_order_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decisions: Option<Decisions>,
     risk: PersistedRiskState,
+    #[serde(default)]
+    strategy: LocalStrategyState,
     candles_by_timeframe: BTreeMap<String, Vec<PaperCandle>>,
     funding_rates: Vec<FundingRateEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oracle_prices: Option<BTreeMap<i64, Decimal>>,
     cursors: BTreeMap<String, i64>,
     protection_ids: BTreeMap<String, (String, Option<String>)>,
     last_quote: Option<StoredQuote>,
@@ -548,6 +544,8 @@ pub struct PaperRuntime {
     shared: Arc<Mutex<SharedState>>,
     venue: PaperVenue,
     symbol: Symbol,
+    strategy_store: LocalCheckpoints,
+    strategy_cache: tokio::sync::Mutex<EmaAtrCache>,
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -566,25 +564,51 @@ impl PaperRuntime {
             PerpetualRisk::CONTRACT.id,
         )
         .map_err(|error| error.0)?;
-        Self::assemble(config, runtime, PaperLedgerState::empty())
+        Self::assemble(config, runtime, PaperLedgerState::empty(), 0)
+    }
+
+    /// Offline simulation requiring an explicit oracle for every settled rate.
+    pub fn new_hyperliquid(config: PaperRuntimeConfig) -> Result<Self, String> {
+        let paper = Self::new(config)?;
+        paper.lock().inner.oracle_prices = Some(BTreeMap::new());
+        Ok(paper)
+    }
+
+    // The paper book walks in f64. Apply the pinned fee once in Decimal
+    // to the final executable notional before recording the ledger entry.
+    fn taker_fee(&self, price: Decimal, size: Decimal) -> Result<Decimal, String> {
+        let bps = Decimal::try_from(self.config.paper.fee_bps).map_err(|_| "invalid taker fee")?;
+        price
+            .checked_mul(size)
+            .and_then(|v| v.checked_mul(bps))
+            .and_then(|v| v.checked_div(Decimal::from(10_000)))
+            .ok_or_else(|| "taker fee overflow".into())
+    }
+
+    pub(crate) fn requires_oracle(&self) -> bool {
+        self.lock().inner.oracle_prices.is_some()
     }
 
     fn assemble(
         config: PaperRuntimeConfig,
         runtime: RiskRuntime,
         inner: PaperLedgerState,
+        last_order_id: u64,
     ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedState { inner, runtime }));
         let ledger = Arc::new(SharedLedger {
             shared: shared.clone(),
         });
-        let venue = PaperVenue::new(config.paper.clone(), ledger.clone());
+        let venue =
+            PaperVenue::with_order_sequence(config.paper.clone(), ledger.clone(), last_order_id);
         let symbol = Symbol::from(config.market.clone());
         Ok(Self {
             config,
             shared,
             venue,
             symbol,
+            strategy_store: LocalCheckpoints::default(),
+            strategy_cache: tokio::sync::Mutex::default(),
         })
     }
 
@@ -599,11 +623,16 @@ impl PaperRuntime {
     }
 
     pub fn to_json(&self) -> Result<String, String> {
+        let last_order_id = self.venue.last_order_id();
         let state = self.lock();
         let persisted = PersistedPaperRuntime {
+            last_order_id,
+            decisions: state.inner.decisions.clone(),
             risk: state.runtime.persisted_state().clone(),
+            strategy: self.strategy_store.snapshot().map_err(|error| error.0)?,
             candles_by_timeframe: state.inner.candles_by_timeframe.clone(),
             funding_rates: state.inner.funding_rates.clone(),
+            oracle_prices: state.inner.oracle_prices.clone(),
             cursors: state.inner.cursors.clone(),
             protection_ids: state.inner.protection_ids.clone(),
             last_quote: state.inner.last_quote.clone(),
@@ -660,8 +689,10 @@ impl PaperRuntime {
             .map(|rate| rate.time)
             .collect();
         let inner = PaperLedgerState {
+            decisions: persisted.decisions,
             candles_by_timeframe: persisted.candles_by_timeframe,
             funding_rates: persisted.funding_rates,
+            oracle_prices: persisted.oracle_prices,
             funding_recovery,
             cursors: persisted.cursors,
             protection_ids: persisted.protection_ids,
@@ -679,7 +710,36 @@ impl PaperRuntime {
             funding_forecast: persisted.funding_forecast,
             last_protection_verified_at_ms: persisted.last_protection_verified_at_ms,
         };
-        Self::assemble(config, runtime, inner)
+        // Older state files only record actual fills. Never reuse their IDs.
+        let last_order_id = inner
+            .applied_actions
+            .values()
+            .filter_map(|action| match &action.outcome {
+                PaperActionOutcome::EntryFilled { fill, .. }
+                | PaperActionOutcome::RiskReduce { fill, .. }
+                | PaperActionOutcome::RiskClose { fill, .. }
+                | PaperActionOutcome::ProtectionFill { fill, .. }
+                | PaperActionOutcome::ProtectiveSettled { fill, .. } => Some(fill.order_id),
+                _ => None,
+            })
+            .chain(
+                inner
+                    .applied_risks
+                    .values()
+                    .filter_map(|risk| risk.fill.as_ref().map(|fill| fill.order_id)),
+            )
+            .fold(persisted.last_order_id, u64::max);
+        let mut paper = Self::assemble(config, runtime, inner, last_order_id)?;
+        paper.strategy_store = LocalCheckpoints::from_snapshot(persisted.strategy);
+        Ok(paper)
+    }
+
+    pub(crate) fn staged_decisions(&self) -> Option<Decisions> {
+        self.lock().inner.decisions.clone()
+    }
+
+    pub(crate) fn save_decisions(&self, decisions: Decisions) {
+        self.lock().inner.decisions = Some(decisions);
     }
 
     pub fn persisted_risk(&self) -> PersistedRiskState {
@@ -918,13 +978,28 @@ impl PaperRuntime {
     }
 
     pub fn feed_funding_entry(&self, entry: FundingRateEntry) -> Result<(), String> {
+        self.feed_settlement(entry, None)
+    }
+
+    pub(crate) fn feed_settlement(
+        &self,
+        entry: FundingRateEntry,
+        oracle: Option<Decimal>,
+    ) -> Result<(), String> {
         if entry.time <= 0 {
             return Err("invalid paper funding timestamp".into());
         }
         let mut state = self.lock();
+        match (&state.inner.oracle_prices, oracle) {
+            (Some(prices), Some(price))
+                if price > Decimal::ZERO
+                    && prices.get(&entry.time).is_none_or(|old| *old == price) => {}
+            (None, None) => {}
+            _ => return Err("missing or conflicting funding oracle".into()),
+        }
         let timestamp = Timestamp(entry.time as u64);
         let persisted = state.runtime.persisted_state();
-        let recovery = timestamp <= persisted.funding_complete_through
+        let recovery = (oracle.is_some() || timestamp <= persisted.funding_complete_through)
             && position_before(&persisted.events, timestamp).is_some()
             && !persisted
                 .funding
@@ -938,6 +1013,9 @@ impl PaperRuntime {
             }
             Ok(_) => {}
             Err(index) => rates.insert(index, entry),
+        }
+        if let (Some(prices), Some(price)) = (&mut state.inner.oracle_prices, oracle) {
+            prices.insert(time, price);
         }
         if recovery {
             state.inner.funding_recovery.insert(time);
@@ -1003,28 +1081,8 @@ impl PaperRuntime {
         let watermark = i64::try_from(persisted.funding_complete_through.0)
             .map_err(|_| "invalid paper funding cutoff".to_string())?;
         let rates = &state.inner.funding_rates;
-        let candles = state
-            .inner
-            .candles_by_timeframe
-            .get("5m")
-            .map(Vec::as_slice)
-            .unwrap_or_default();
         let events = &persisted.events;
         let mut payments = Vec::new();
-        // Old snapshots may have advanced the cutoff ahead of a delayed rate.
-        // Recover those payments from the position held at the settlement.
-        for &time in state.inner.funding_recovery.range(..=now_ms) {
-            let rate = rates
-                .binary_search_by_key(&time, |rate| rate.time)
-                .ok()
-                .and_then(|index| rates.get(index))
-                .ok_or_else(|| "missing rate for pending paper funding recovery".to_string())?;
-            let position = position_before(events, Timestamp(time as u64))
-                .ok_or_else(|| "missing position for pending paper funding recovery".to_string())?;
-            if let Some(payment) = paper_funding_payment(position, rate, candles)? {
-                payments.push(payment);
-            }
-        }
         let mut covered = watermark;
         if now_ms > watermark {
             let start = events.partition_point(|event| event.timestamp.0 <= watermark as u64);
@@ -1041,7 +1099,7 @@ impl PaperRuntime {
             for (end, next_position) in intervals {
                 if let Some(held) = position {
                     covered =
-                        paper_funding_window(held, covered, end, rates, candles, &mut payments)?;
+                        paper_funding_window(held, covered, end, &state.inner, &mut payments)?;
                 } else {
                     covered = end;
                 }
@@ -1049,6 +1107,26 @@ impl PaperRuntime {
                     break;
                 }
                 position = next_position;
+            }
+        }
+        // Reconcile legacy late rates and any observed oracle payment
+        // beyond a gap, without advancing the contiguous watermark.
+        for &time in state.inner.funding_recovery.range(..=now_ms) {
+            if payments
+                .iter()
+                .any(|payment| payment.settled_at.0 == time as u64)
+            {
+                continue;
+            }
+            let rate = rates
+                .binary_search_by_key(&time, |rate| rate.time)
+                .ok()
+                .and_then(|index| rates.get(index))
+                .ok_or_else(|| "missing rate for pending paper funding recovery".to_string())?;
+            let position = position_before(events, Timestamp(time as u64))
+                .ok_or_else(|| "missing position for pending paper funding recovery".to_string())?;
+            if let Some(payment) = paper_funding_payment(position, rate, &state.inner)? {
+                payments.push(payment);
             }
         }
         for payment in payments {
@@ -1289,42 +1367,24 @@ impl PaperRuntime {
         if strategy.entry_duration_ms() != self.config.entry_interval_ms {
             return Err("configured strategy does not match the paper entry interval".into());
         }
-        let (entry, trend) = {
-            let state = self.lock();
-            let history = |interval_ms, bars| {
-                state
-                    .inner
-                    .candles_by_timeframe
-                    .get(&timeframe_ms(interval_ms))
-                    .into_iter()
-                    .flatten()
-                    .rev()
-                    .filter(|stored| stored.close_time <= close_time)
-                    .take(bars)
-                    .map(PaperCandle::to_strategy)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-            };
-            (
-                history(strategy.entry_duration_ms(), execution.entry_history_bars),
-                history(strategy.trend_duration_ms(), execution.trend_history_bars),
-            )
-        };
-        let analysis = match strategy.analyze(trend_candles.unwrap_or(&trend), &entry, close_time) {
-            Ok(analysis) => analysis,
+        let mut cache = self.strategy_cache.lock().await;
+        if let Some(existing) = self.lock().inner.applied_actions.get(event_id).cloned() {
+            return Ok(Some(existing));
+        }
+        let evaluation = match self
+            .strategy_decision(strategy, execution, close_time, trend_candles, &mut cache)
+            .await
+        {
+            Ok(evaluation) => evaluation,
             Err(error) => {
                 return Ok(Some(PaperActionResult {
                     event_id: event_id.to_string(),
-                    outcome: PaperActionOutcome::Reconcile {
-                        reason: error.to_string(),
-                    },
+                    outcome: PaperActionOutcome::Reconcile { reason: error.0 },
                 }))
             }
         };
-        let Some(signal) = analysis.signal else {
-            if analysis.reason != strategies::Reason::NotReady {
+        let Some(risk_signal) = evaluation.signal else {
+            if evaluation.readiness == domain::strategy::Readiness::Ready {
                 self.record_action(PaperActionResult {
                     event_id: event_id.to_string(),
                     outcome: PaperActionOutcome::Hold,
@@ -1332,28 +1392,121 @@ impl PaperRuntime {
             }
             return Ok(None);
         };
-        let direction = match signal.direction {
-            strategies::Direction::Long => RiskDirection::Long,
-            strategies::Direction::Short => RiskDirection::Short,
-        };
-        let risk_signal = RiskSignal {
-            id: signal.id,
-            market: signal.market,
-            direction,
-            candle_open_time: signal.candle.open_time,
-            candle_close_time: signal.candle.close_time,
-            entry_interval_ms: strategy.entry_duration_ms(),
-            atr: Some(signal.indicators.atr),
-            stop_loss: risk_engine::StopLoss::Distance(
-                signal.indicators.atr * execution.stop_atr_multiple,
-            ),
-            take_profit: execution
-                .target_r_multiple
-                .map(risk_engine::TakeProfit::RiskMultiple),
-        };
         self.on_signal(event_id, &risk_signal, quote, observed_at_ms, funding)
             .await
             .map(Some)
+    }
+
+    pub(crate) fn paper_config(&self) -> &PaperRuntimeConfig {
+        &self.config
+    }
+
+    pub(crate) fn entry_frame(&self) -> String {
+        timeframe_ms(self.config.entry_interval_ms)
+    }
+
+    async fn strategy_decision(
+        &self,
+        strategy: &strategies::EmaAtrPullback,
+        execution: StrategyExecutionSettings,
+        close_time: i64,
+        trend_candles: Option<&[strategies::Candle]>,
+        cache: &mut EmaAtrCache,
+    ) -> Result<crate::strategy_runtime::EmaAtrEvaluation, strategies::StrategyError> {
+        if strategy.entry_duration_ms() != self.config.entry_interval_ms {
+            return Err(strategies::StrategyError::new(
+                "strategy entry interval mismatch",
+            ));
+        }
+        let (entry, trend) = {
+            let state = self.lock();
+            let history = |interval_ms| {
+                state
+                    .inner
+                    .candles_by_timeframe
+                    .get(&timeframe_ms(interval_ms))
+                    .into_iter()
+                    .flatten()
+                    .take_while(|stored| stored.close_time <= close_time)
+                    .map(PaperCandle::to_strategy)
+                    .collect::<Vec<_>>()
+            };
+            (
+                history(strategy.entry_duration_ms()),
+                history(strategy.trend_duration_ms()),
+            )
+        };
+        evaluate_ema_atr(
+            strategy,
+            execution,
+            trend_candles.unwrap_or(&trend),
+            &entry,
+            close_time,
+            &self.strategy_store,
+            cache,
+        )
+        .await
+    }
+
+    pub(crate) fn require_warmup(
+        &self,
+        strategy: &strategies::EmaAtrPullback,
+        settings: StrategyExecutionSettings,
+        close: i64,
+    ) -> Result<(), String> {
+        let state = self.lock();
+        for (interval, count) in [
+            (strategy.entry_duration_ms(), settings.entry_history_bars),
+            (strategy.trend_duration_ms(), settings.trend_history_bars),
+        ] {
+            let frame = timeframe_ms(interval);
+            let bars = state
+                .inner
+                .candles_by_timeframe
+                .get(&frame)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let available = bars.partition_point(|bar| bar.close_time <= close);
+            let latest = close - close.rem_euclid(interval);
+            if available < count
+                || bars
+                    .get(available.saturating_sub(1))
+                    .is_none_or(|bar| bar.close_time != latest)
+            {
+                return Err(format!("missing {frame} warmup at activation"));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn strategy_snapshot(
+        &self,
+    ) -> Option<(
+        domain::strategy::StrategyActivation,
+        domain::strategy::StrategyCheckpoint,
+    )> {
+        self.strategy_cache.lock().await.snapshot()
+    }
+
+    pub(crate) async fn decide_closed_bar(
+        &self,
+        strategy: &strategies::EmaAtrPullback,
+        execution: StrategyExecutionSettings,
+        close_time: i64,
+    ) -> Result<crate::strategy_runtime::EmaAtrEvaluation, String> {
+        let mut cache = self.strategy_cache.lock().await;
+        self.strategy_decision(strategy, execution, close_time, None, &mut cache)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn shutdown_strategy(&self) -> Result<(), String> {
+        self.strategy_cache
+            .lock()
+            .await
+            .shutdown(&self.strategy_store)
+            .await
+            .map_err(|error| error.0)
     }
 
     /// Admit a strategy signal observed on a closed entry-timeframe candle.
@@ -1473,6 +1626,33 @@ impl PaperRuntime {
         let trade_id = signal.id.clone();
         let quantity =
             Decimal::try_from(plan.quantity).map_err(|_| "invalid sized quantity".to_string())?;
+        let hyperliquid = state.inner.oracle_prices.is_some();
+        let quantity = if hyperliquid {
+            let rounded = quantity.trunc_with_scale(self.config.paper.size_decimals.into());
+            let touch = if direction == Direction::Long {
+                quote.ask
+            } else {
+                quote.bid
+            };
+            let minimum = Decimal::try_from(self.config.paper.min_order_value_usd)
+                .map_err(|_| "invalid minimum")?;
+            if rounded.checked_mul(touch).ok_or("order value overflow")? < minimum {
+                let result = PaperActionResult {
+                    event_id: event_id.into(),
+                    outcome: PaperActionOutcome::Blocked {
+                        reason: "order_below_minimum".into(),
+                    },
+                };
+                state
+                    .inner
+                    .applied_actions
+                    .insert(event_id.into(), result.clone());
+                return Ok(result);
+            }
+            rounded
+        } else {
+            quantity
+        };
         let mut protection = plan.protection_request().map_err(|error| error.0)?;
         let fill_relative = signal.fill_relative_protection().map_err(|error| error.0)?;
         drop(state);
@@ -1492,11 +1672,37 @@ impl PaperRuntime {
         let fee = fill
             .fee
             .ok_or_else(|| "paper entry fill is missing its fee".to_string())?;
+        let fee = if hyperliquid {
+            self.taker_fee(fill.price, fill.quantity)?
+        } else {
+            fee
+        };
         let (stop, target) = fill_relative.prices(
             fill.price,
             protection.stop.price,
             protection.target.as_ref().map(|leg| leg.price),
         );
+        let (stop, target) = if hyperliquid {
+            let round = |price| {
+                hyperliquid::perp_book_price(
+                    price,
+                    self.config.paper.size_decimals,
+                    direction == Direction::Long,
+                )
+                .ok_or("invalid Hyperliquid trigger")
+            };
+            let stop = round(stop)?;
+            let target = target.map(round).transpose()?;
+            if match direction {
+                Direction::Long => stop >= fill.price || target.is_some_and(|p| p <= fill.price),
+                Direction::Short => stop <= fill.price || target.is_some_and(|p| p >= fill.price),
+            } {
+                return Err("rounded protection crosses entry".into());
+            }
+            (stop, target)
+        } else {
+            (stop, target)
+        };
         protection.stop.price = stop;
         if let (Some(leg), Some(price)) = (&mut protection.target, target) {
             leg.price = price;
@@ -1589,6 +1795,7 @@ impl PaperRuntime {
             event_id: event_id.to_string(),
             outcome: PaperActionOutcome::EntryFilled {
                 trade_id,
+                unfilled_quantity: quantity.saturating_sub(record.quantity).max(Decimal::ZERO),
                 fill: record,
             },
         };
@@ -1884,9 +2091,21 @@ impl PaperRuntime {
             .protective_fills(&self.symbol, start, &ids)
             .await
             .map_err(|error| error.to_string())?;
-        let Some(fill) = fills.into_iter().next() else {
+        let Some(mut fill) = fills.into_iter().next() else {
             return Ok(None);
         };
+        if self.requires_oracle() {
+            // The protection model already applied exit slippage. Round the
+            // resulting execution adversely, keeping the trigger unchanged.
+            fill.price = hyperliquid::perp_book_price(
+                fill.price,
+                self.config.paper.size_decimals,
+                position.direction == Direction::Short,
+            )
+            .ok_or("invalid protective execution price")?;
+            fill.fee = self.taker_fee(fill.price, fill.size)?;
+            fill.closed_pnl = exit_gross(position, fill.price, fill.size)?;
+        }
         let reason = if fill.client_order_id.0 == stop_id {
             ExitReason::Stop
         } else {
@@ -2235,6 +2454,11 @@ impl PaperRuntime {
         let fee = fill
             .fee
             .ok_or_else(|| "paper risk fill is missing its fee".to_string())?;
+        let fee = if self.requires_oracle() {
+            self.taker_fee(fill.price, fill.quantity)?
+        } else {
+            fee
+        };
         let mut state = self.lock();
         let mark = state
             .inner
@@ -2468,7 +2692,7 @@ fn consume_closing_liquidity(
     updated
 }
 
-fn timeframe_ms(interval_ms: i64) -> String {
+pub(crate) fn timeframe_ms(interval_ms: i64) -> String {
     if interval_ms % 86_400_000 == 0 {
         format!("{}d", interval_ms / 86_400_000)
     } else if interval_ms % 3_600_000 == 0 {
@@ -2483,6 +2707,8 @@ impl PaperLedgerState {
         Self {
             candles_by_timeframe: BTreeMap::new(),
             funding_rates: Vec::new(),
+            decisions: None,
+            oracle_prices: None,
             funding_recovery: BTreeSet::new(),
             cursors: BTreeMap::new(),
             protection_ids: BTreeMap::new(),
@@ -2512,12 +2738,15 @@ fn accounting_pending(event_id: &str) -> PaperActionResult {
     }
 }
 
-fn position_before(events: &[JournalEvent], timestamp: Timestamp) -> Option<&OpenPosition> {
+pub(crate) fn position_before(
+    events: &[JournalEvent],
+    timestamp: Timestamp,
+) -> Option<&OpenPosition> {
     let previous = events.partition_point(|event| event.timestamp < timestamp);
     events.get(previous.checked_sub(1)?)?.position.as_ref()
 }
 
-fn next_funding_hour(after: i64) -> Result<i64, String> {
+pub(crate) fn next_funding_hour(after: i64) -> Result<i64, String> {
     use chrono::{DateTime, DurationRound, TimeDelta};
     let hour = TimeDelta::hours(1);
     DateTime::from_timestamp_millis(after)
@@ -2531,13 +2760,13 @@ fn paper_funding_window(
     position: &OpenPosition,
     from: i64,
     end: i64,
-    rates: &[FundingRateEntry],
-    candles: &[PaperCandle],
+    ledger: &PaperLedgerState,
     payments: &mut Vec<SettledFunding>,
 ) -> Result<i64, String> {
     if end <= from {
         return Ok(end);
     }
+    let rates = &ledger.funding_rates;
     let mut through = end;
     let mut hour = next_funding_hour(from)?;
     while hour <= through {
@@ -2566,7 +2795,7 @@ fn paper_funding_window(
         .skip(first_rate)
         .take_while(|rate| rate.time <= through)
     {
-        let Some(payment) = paper_funding_payment(position, rate, candles)? else {
+        let Some(payment) = paper_funding_payment(position, rate, ledger)? else {
             return Ok(rate.time - 1);
         };
         payments.push(payment);
@@ -2577,12 +2806,22 @@ fn paper_funding_window(
 fn paper_funding_payment(
     position: &OpenPosition,
     rate: &FundingRateEntry,
-    candles: &[PaperCandle],
+    ledger: &PaperLedgerState,
 ) -> Result<Option<SettledFunding>, String> {
-    let Some(candle) = candles.iter().rev().find(|candle| {
-        candle.close_time <= rate.time
-            && candle.close_time.abs_diff(rate.time) <= FUNDING_SETTLEMENT_OFFSET_MS
-    }) else {
+    let price = match &ledger.oracle_prices {
+        Some(prices) => prices.get(&rate.time).copied(),
+        None => ledger
+            .candles_by_timeframe
+            .get("5m")
+            .and_then(|bars| {
+                bars.iter().rev().find(|candle| {
+                    candle.close_time <= rate.time
+                        && candle.close_time.abs_diff(rate.time) <= FUNDING_SETTLEMENT_OFFSET_MS
+                })
+            })
+            .map(|bar| bar.close),
+    };
+    let Some(price) = price else {
         return Ok(None);
     };
     let signed_rate = match position.direction {
@@ -2591,7 +2830,7 @@ fn paper_funding_payment(
     };
     let amount = position
         .quantity
-        .checked_mul(candle.close)
+        .checked_mul(price)
         .and_then(|notional| notional.checked_mul(signed_rate))
         .ok_or_else(|| "paper funding amount overflow".to_string())?;
     let settled_at = Timestamp(rate.time as u64);
@@ -2630,6 +2869,19 @@ struct JournalFill {
     journal_event_id: String,
 }
 
+fn exit_gross(
+    position: &OpenPosition,
+    price: Decimal,
+    quantity: Decimal,
+) -> Result<Decimal, String> {
+    match position.direction {
+        Direction::Long => price.checked_sub(position.entry_price),
+        Direction::Short => position.entry_price.checked_sub(price),
+    }
+    .and_then(|diff| diff.checked_mul(quantity))
+    .ok_or_else(|| "paper exit gross P&L overflow".to_string())
+}
+
 fn build_exit_event(
     config: &PaperRuntimeConfig,
     position: &OpenPosition,
@@ -2643,17 +2895,7 @@ fn build_exit_event(
     {
         return Err("invalid paper exit fill".into());
     }
-    let gross = match position.direction {
-        Direction::Long => fill
-            .price
-            .checked_sub(position.entry_price)
-            .and_then(|diff| diff.checked_mul(fill.quantity)),
-        Direction::Short => position
-            .entry_price
-            .checked_sub(fill.price)
-            .and_then(|diff| diff.checked_mul(fill.quantity)),
-    }
-    .ok_or_else(|| "paper exit gross P&L overflow".to_string())?;
+    let gross = exit_gross(position, fill.price, fill.quantity)?;
     let closed_entry_fee = fill
         .quantity
         .checked_mul(position.entry_fee)

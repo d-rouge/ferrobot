@@ -10,6 +10,10 @@ description = "Shared candle-history cache and renewable retention leases"
 [dependencies]
 domain = { workspace = true }
 sha2 = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer = "0.3.2"
 
 [lints]
 workspace = true

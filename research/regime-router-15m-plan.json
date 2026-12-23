@@ -1,0 +1,86 @@
+{
+  "training": {
+    "profile": "common-zero-funding",
+    "strategy_id": "regime-router-15m",
+    "requires": [
+      "data.volume",
+      "exec.protected_ioc",
+      "exec.static_protection"
+    ],
+    "network": "historical",
+    "source": "binance",
+    "dataset_sha256": "ee0caebb86a2bd834a876520d9bac31334a3898885c824bbaba2328b0b79e6ea",
+    "range": {
+      "start": 1735689600000,
+      "end": 1736467200000
+    },
+    "activation_open_ms": 1735862400000,
+    "entry_interval_ms": 900000,
+    "strategy": {
+      "stop_scale": 1
+    },
+    "quotes": {
+      "spread_bps": "2",
+      "bid_size": "1",
+      "ask_size": "1"
+    },
+    "risk": {
+      "market": "BTCUSDT",
+      "max_daily_trades": 6,
+      "max_daily_loss": 0.01,
+      "max_drawdown_pct": 0,
+      "max_spread_bps": 0,
+      "max_atr_pct": 0,
+      "cooldown_candles": 2,
+      "fee_bps": 5,
+      "slippage_bps": 2,
+      "stop_gap_bps": 2,
+      "risk_per_trade": 0.0025,
+      "leverage": 3,
+      "min_order_value_usd": 10,
+      "max_margin_utilization": 1,
+      "max_account_notional_usd": 0,
+      "paper_capital_usd": 10000
+    },
+    "schedule": {
+      "watchdog_interval_ms": 300000,
+      "funding_lead_ms": 60000
+    },
+    "max_data_age_ms": 600000,
+    "size_decimals": 3,
+    "tick_size": 0.1,
+    "exit_slippage_bps": 2
+  },
+  "validation": [
+    {
+      "warmup_start": 1736294400000,
+      "start": 1736467200000,
+      "end": 1737072000000
+    },
+    {
+      "warmup_start": 1736899200000,
+      "start": 1737072000000,
+      "end": 1737676800000
+    }
+  ],
+  "holdout": {
+    "warmup_start": 1737504000000,
+    "start": 1737676800000,
+    "end": 1738281600000
+  },
+  "gates": {
+    "min_duration_ms": 604800000,
+    "min_closed_trades": 30,
+    "max_drawdown": "0.05",
+    "min_excess_return": "0",
+    "min_stress_return": "-0.01"
+  },
+  "stress": {
+    "fee_bps": 8,
+    "spread_bps": "6",
+    "exit_slippage_bps": 6,
+    "depth": "0.01",
+    "lower_stop_atr": 0.9,
+    "upper_stop_atr": 1.1
+  }
+}

@@ -80,7 +80,7 @@ impl Indicator for VwapV1 {
         candle: &Candle,
     ) -> Result<Option<f64>, IndicatorError> {
         validate_ohlc(candle, None)?;
-        let volume = required_volume(candle)?;
+        let volume = candle.volume.ok_or(IndicatorError::MissingVolume)?;
         let mut next = *state;
         if next.session.advance(candle)?.is_first_candle {
             next.weighted_sum = 0.0;
@@ -164,7 +164,7 @@ impl Indicator for VolumeSmaV1 {
         candle: &Candle,
     ) -> Result<Option<VolumeSmaValues>, IndicatorError> {
         validate_ohlc(candle, state.previous_close)?;
-        let volume = required_volume(candle)?;
+        let volume = candle.volume.ok_or(IndicatorError::MissingVolume)?;
         let result = state.window.update(volume, |window| {
             let value = window.mean()?;
             let relative = if value == 0.0 {
@@ -177,15 +177,4 @@ impl Indicator for VolumeSmaV1 {
         state.previous_close = Some(candle.close_time);
         Ok(result)
     }
-}
-
-fn required_volume(candle: &Candle) -> Result<f64, IndicatorError> {
-    let volume = candle.volume.ok_or(IndicatorError::MissingVolume)?;
-    if !volume.is_finite() {
-        return Err(IndicatorError::NonFiniteInput);
-    }
-    if volume < 0.0 {
-        return Err(IndicatorError::InvalidVolume);
-    }
-    Ok(volume)
 }

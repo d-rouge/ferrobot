@@ -68,9 +68,6 @@ impl Indicator for ChopV1 {
         state: &mut ChopState,
         candle: &Candle,
     ) -> Result<Option<f64>, IndicatorError> {
-        if candle.volume.is_some_and(|volume| !volume.is_finite()) {
-            return Err(IndicatorError::NonFiniteInput);
-        }
         let mut true_range = state.true_range;
         let value = match TrV1.update(&mut true_range, candle)? {
             Some(range) => state.push(RangeCandle {

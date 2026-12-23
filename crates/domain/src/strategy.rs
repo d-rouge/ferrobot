@@ -15,7 +15,8 @@ use crate::{Decimal, Timestamp};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepInput {
     pub candle: StrategyCandle,
-    /// Oldest first per timeframe, through the primary candle's close.
+    /// Newly closed candles, oldest first per timeframe, through the primary
+    /// close. The first step also includes each secondary anchor candle.
     pub secondary: BTreeMap<Timeframe, Vec<StrategyCandle>>,
     pub trade: Option<TradeContext>,
     pub pending_entry: Option<PendingEntryContext>,
@@ -273,3 +274,28 @@ pub struct StrategyAnchor {
     pub primary: CursorId,
     pub secondary: BTreeMap<Timeframe, CursorId>,
 }
+
+/// Durable activation settings. An activation ID pins the package, parameters
+/// and starting candle across restarts, including engine upgrades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyActivation {
+    pub activation_id: String,
+    pub activation_open: Timestamp,
+    pub identity: StrategyIdentity,
+    /// Earliest retained candles used to seed a window before the anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_start: Option<StrategyAnchor>,
+}
+
+/// State immediately after processing one primary candle. Keep the canonical
+/// JSON as text so transport and database encoders preserve its exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyCheckpoint {
+    pub candle_id: CursorId,
+    pub candle_open: Timestamp,
+    pub engine_version: String,
+    pub state_hash: String,
+    pub canonical_state: String,
+}
+
+pub const STRATEGY_CHECKPOINT_RETENTION: usize = 3;

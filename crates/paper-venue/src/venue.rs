@@ -250,11 +250,28 @@ pub struct PaperVenue {
 
 impl PaperVenue {
     pub fn new(config: PaperConfig, ledger: Arc<dyn PaperLedger>) -> Self {
+        Self::with_order_sequence(config, ledger, 0)
+    }
+
+    /// Resume the synthetic order sequence, including IDs reserved by
+    /// protection scans that did not result in fills.
+    pub fn with_order_sequence(
+        config: PaperConfig,
+        ledger: Arc<dyn PaperLedger>,
+        last_id: u64,
+    ) -> Self {
         Self {
             config,
             ledger,
-            state: Mutex::new(VenueState::default()),
+            state: Mutex::new(VenueState {
+                next_order_id: last_id,
+                ..VenueState::default()
+            }),
         }
+    }
+
+    pub fn last_order_id(&self) -> u64 {
+        self.lock().next_order_id
     }
 
     /// Simulate a full reduce-only IOC for a strategy decision. A partial fill
@@ -587,7 +604,7 @@ impl PaperVenue {
                     self.exit_slippage_rate(),
                     self.fee_rate(),
                     self.config.partial_exit_ratio,
-                    self.alloc_order_id(),
+                    self.alloc_order_id()?,
                 )? {
                     return Ok(Some(fill));
                 }
@@ -683,11 +700,14 @@ impl PaperVenue {
         Ok(candles)
     }
 
-    fn alloc_order_id(&self) -> u64 {
+    fn alloc_order_id(&self) -> Result<u64, FillError> {
         let mut state = self.lock();
-        let id = state.next_order_id + 1;
+        let id = state
+            .next_order_id
+            .checked_add(1)
+            .ok_or_else(|| FillError("paper order IDs exhausted".into()))?;
         state.next_order_id = id;
-        id
+        Ok(id)
     }
 
     fn to_fill_quote(&self, quote: &MarketQuote, market: &str) -> fill::MarketQuote {
@@ -915,7 +935,9 @@ impl ExecutionClient for PaperVenue {
     ) -> Result<Fill, ExchangeError> {
         let fill_quote = self.to_fill_quote(quote, &symbol.market);
         let quantity = quantity.as_f64();
-        let order_id = self.alloc_order_id();
+        let order_id = self
+            .alloc_order_id()
+            .map_err(|e| ExchangeError::InvalidOrder { message: e.0 })?;
         let synthetic = fill::execute_ioc(
             direction,
             &fill_quote,
@@ -1477,6 +1499,19 @@ mod tests {
             tick_size: 0.1,
             min_order_value_usd: 10.0,
         }
+    }
+
+    #[test]
+    fn restored_order_sequence_cannot_wrap_or_reuse_an_id() {
+        let ledger = Arc::new(TestLedger {
+            position: Mutex::new(None),
+            candles: Vec::new(),
+            basis: basis(10_000, 10_000),
+        });
+        let venue = PaperVenue::with_order_sequence(config(), ledger, u64::MAX - 1);
+        let final_id = venue.alloc_order_id().unwrap();
+        assert!(venue.alloc_order_id().is_err());
+        assert_eq!(venue.last_order_id(), final_id);
     }
 
     #[tokio::test]

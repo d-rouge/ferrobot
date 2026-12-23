@@ -1,0 +1,65 @@
+{
+  "profile": "common",
+  "strategy_id": "ema-atr-pullback",
+  "requires": [
+    "exec.protected_ioc",
+    "exec.static_protection"
+  ],
+  "network": "testnet",
+  "source": "sample",
+  "dataset_sha256": "cfe6417366e7d8d93c0abbb44bc163c51e11d85d0403ff3aa7f6529fc79373b7",
+  "range": {
+    "start": 1800000000000,
+    "end": 1800003300000
+  },
+  "activation_open_ms": 1800002400000,
+  "anchor": {
+    "primary": "BTC|5m|1800001800000",
+    "secondary": {"15m": "BTC|15m|1800000900000"}
+  },
+  "entry_interval_ms": 300000,
+  "strategy": {
+    "trend_interval_ms": 900000,
+    "fast_period": 2,
+    "slow_period": 3,
+    "signal_period": 2,
+    "atr_period": 2,
+    "execution": {
+      "stop_atr_multiple": 1,
+      "target_r_multiple": 2,
+      "entry_history_bars": 3,
+      "trend_history_bars": 3
+    }
+  },
+  "quotes": {
+    "spread_bps": "10",
+    "bid_size": "10",
+    "ask_size": "10"
+  },
+  "risk": {
+    "market": "BTC",
+    "max_daily_trades": 4,
+    "max_daily_loss": 0.02,
+    "max_drawdown_pct": 0,
+    "max_spread_bps": 0,
+    "max_atr_pct": 0,
+    "cooldown_candles": 2,
+    "fee_bps": 2,
+    "slippage_bps": 2,
+    "stop_gap_bps": 2,
+    "risk_per_trade": 0.01,
+    "leverage": 3,
+    "min_order_value_usd": 10,
+    "max_margin_utilization": 1,
+    "max_account_notional_usd": 0,
+    "paper_capital_usd": 1000
+  },
+  "schedule": {
+    "watchdog_interval_ms": 30000,
+    "funding_lead_ms": 60000
+  },
+  "max_data_age_ms": 600000,
+  "size_decimals": 5,
+  "tick_size": 0.1,
+  "exit_slippage_bps": 2
+}

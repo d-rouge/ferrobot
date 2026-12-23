@@ -171,7 +171,7 @@ pub enum RiskTrigger {
 }
 
 /// An event loop waits for market/execution events or for this fallback timer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskSchedule {
     pub watchdog_interval_ms: i64,

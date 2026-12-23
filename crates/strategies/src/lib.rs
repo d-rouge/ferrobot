@@ -23,10 +23,13 @@
 //! `Decimal` at the boundary.
 
 mod descriptor;
+pub mod ema_atr;
 mod exits;
 pub mod indicators;
 mod parameters;
 pub mod primitives;
+pub mod regime_router;
+pub mod runtime;
 mod session;
 mod strategy;
 
@@ -39,7 +42,7 @@ pub use parameters::{
 pub use strategy::{Analysis, Direction, EmaAtrPullback, Indicators, Reason, Signal};
 
 /// A closed candle with `f64` prices and millisecond times.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Candle {
     pub open_time: i64,
     pub close_time: i64,

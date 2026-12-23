@@ -34,26 +34,41 @@ Phase 0 of the [strategy proposal](STRATEGY-PROPOSAL.md#20-phased-implementation
 is closed, the review inputs are serializable for the audit (PR-D4), and the
 Rust side of PB-01 and PB-02 is closed.
 
-**P1-1 through P1-4** are complete. The repository includes the
+**P1-1 through P1-6** are complete. The repository includes the
 `domain::strategy` contract, the versioned indicator API, volume propagation,
-all 12 Tier 1 indicators and all 17 versioned primitives. The latest run of
-`cargo xtask ci` passed, with all 20 SampleBot replay events matched.
-[Strategy implementation status](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
+all 12 Tier 1 indicators, all 17 versioned primitives and EMA/ATR running on
+the common step runtime in paper, exchange and replay.
+[Strategy implementation status](STRATEGY-PROPOSAL.md#phase-1--foundations-done)
+
+**Phase 2 (P2-1 through P2-9)** is complete. The repository includes the
+[candle dataset validator](crates/market-data/src/dataset.rs) shared with
+audit D6, [historical event ordering](bin/roboperp-bot/src/paper_session/historical.rs)
+and the [synthetic quote feed](bin/roboperp-bot/src/paper_session/dataset.rs),
+the [offline backtest CLI](#offline-backtest), the
+[Hyperliquid simulation profile](#hyperliquid-simulation),
+[reports and experiment identity](#backtest-reports),
+[paper and backtest parity](#paper-and-backtest-parity),
+[locked experiments](#locked-experiments) and the
+[Lab job contract](#lab-job-contract) with the read-only `list`, `show` and
+`compare` views. The separate Lab project owns the UI.
+[Phase 2 deliverables and acceptance tests](STRATEGY-PROPOSAL.md#phase-2--lab-mvp-compiled-strategies-only)
+
+The SampleBot replay is a regression baseline. Confirm suspected reference
+errors with independent tests and compare strategy improvements out of sample
+under the same costs and execution assumptions. The Phase 3 retrospective of
+the compiled Regime Router 15m is recorded in
+[research/regime-router-15m-evidence.md](research/regime-router-15m-evidence.md);
+both validation windows underperformed flat cash and execution extensions
+are deferred.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Strategy, Phase 1 (main track).** P1-5 adds the `Strategy` trait,
-   activation anchoring, state hashing and checkpoint persistence. P1-6 moves
-   EMA/ATR onto that runtime. `cargo xtask gap` must stay at zero throughout.
-   [STRATEGY-PROPOSAL §20](STRATEGY-PROPOSAL.md#phase-1--foundations-in-progress)
-2. **Audit tracking, alongside Phase 1.** [AUDIT-PLAN](AUDIT-PLAN.md#6-piano-di-implementazione)
-   PR-D2 (`audit` crate), PR-D3 (persistence) and PR-D5 (recorder) can start now.
-   P1-1 supplies `StepInput` and `Decision` for PR-D6's planned
-   `StrategyEvaluated` records. Audit recording is still open. `audit_candles`
-   uses the dataset record shape fixed in [STRATEGY-PROPOSAL §24.1](STRATEGY-PROPOSAL.md#241-locked-in-phase-0).
-3. **Strategy, Phase 2: lab MVP.** Make the paper runtime feed- and
-   clock-injectable, then add `--mode backtest` on content-addressed datasets.
-4. **Mainnet readiness, independent of the strategy track.**
+1. **Audit tracking.** Run D0 → D1 (initial bundle and review procedure)
+   alongside D2 → D3 → D5 (recorder and durable storage). Use the P2-1 candle
+   contract for D6. D6 captures strategy state and inputs for historical
+   replay. D8a covers exchange reconciliation. Incomplete evidence limits the
+   daily verdict. [Audit dependencies](AUDIT-PLAN.md#dipendenze)
+2. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss
      adjustment, then operator sign-off ([cutover review](RISK-QUALIFICATION.md#cutover-review)).
    - PB-04: runtime readiness and freshness publication.
@@ -63,10 +78,300 @@ all 12 Tier 1 indicators and all 17 versioned primitives. The latest run of
      container image and compose file.
    - [ARCHITECTURE §11.1.2](ARCHITECTURE.md#1112-hyperliquid-status-and-known-limitations):
      the open adapter items.
-5. **Node.js follow-ups** in the SampleBot repository: the unchecked Node.js
+3. **Optional lab experiments with existing indicators.** Compare separately
+   identified EmaAtrPullback filter variants against the baseline under the
+   same costs and execution assumptions
+   ([Phase 3](STRATEGY-PROPOSAL.md#phase-3--regime-router-15m-compiled-and-evaluated)).
+4. **Node.js follow-ups** in the SampleBot repository: the unchecked Node.js
    items in [PAPERBOT-AUDIT-FOLLOWUP](PAPERBOT-AUDIT-FOLLOWUP.md).
 
 No mainnet order is authorized by any of these steps (AGENTS rule 4).
+
+### Offline backtest
+
+Historical source files can be kept under `datasets/`, which is ignored by
+Git. The local `datasets/binance-btcusdt-1m/` directory holds Binance USD-M
+BTCUSDT perpetual one-minute ZIP archives and their provider SHA-256 checksum
+files. Monthly archives cover October 2022 through November 2026; daily
+archives cover December 1–21, 2026. Data is from [Binance Public Data](https://github.com/binance/binance-public-data/).
+Review the provider's usage terms before redistributing it. These are Binance
+prices, not Hyperliquid prices, and contain no funding history. The raw ZIPs
+are not in the backtest dataset format; conversion and validation are needed
+before use. The versioned synthetic example below remains available for tests
+without downloading market data.
+
+Run the [synthetic example](bin/roboperp-bot/tests/fixtures/common/job.json) from the repository root with dependencies cached.
+
+```sh
+example=bin/roboperp-bot/tests/fixtures/common
+cargo run --offline -q -p roboperp-bot -- --mode backtest \
+  --config "$example/job.json" --dataset "$example/dataset"
+```
+
+The [common profile](bin/roboperp-bot/src/backtest.rs) runs the compiled
+`ema-atr-pullback` strategy with the paper risk engine, synthetic books,
+protected IOC entries and static protection. It uses no credentials, exchange
+connection, controller server or MongoDB. The network label selects dataset
+rows. Use the same costs, risk limits and quote settings across comparisons.
+
+- Pin `dataset_sha256` independently of the dataset directory. The [dataset
+  contract](STRATEGY-PROPOSAL.md#132-data) requires continuous primary, trend
+  and 5m coverage. All timestamps are Unix milliseconds.
+- Include warmup in `range`. Set `activation_open_ms` to the opening time of
+  the first primary candle to evaluate. The history counts include bars closed
+  at that candle's close. Supply `anchor` to check the exact primary and
+  secondary cursors, or omit it and record the resolved anchor from the result.
+- Each stdout line is JSON. Accept the run only on exit code zero with a final
+  `backtest_result`. Earlier `backtest_event` lines can survive a failed run.
+  The example produces three decisions and one simulated entry. The final
+  record includes the strategy identity, checkpoint hash, journal, outstanding
+  signal and open exposure. The cutoff never forces liquidation.
+- The common profile has Basic evidence. Historical funding is unavailable,
+  so net results are marked incomplete. Outstanding funding can block entries
+  under the shared paper accounting rules.
+
+### Regime Router 15m
+
+The [compiled router](crates/strategies/src/regime_router.rs) is available in
+offline backtests and locked experiments. Use `strategy_id` set to
+`regime-router-15m`, `strategy` set to `{"stop_scale":1}` and
+`entry_interval_ms` set to 900000. Supply continuous 5m and 15m OHLCV,
+including 191 closed 15m bars before activation. Decisions report the regime,
+module, indicators and reasons. Closed trades are grouped by entry regime.
+
+The [Phase 3 plan](research/regime-router-15m-plan.json) uses the explicit
+`common-zero-funding` profile for a retrospective test. Synthetic hourly
+settlements keep paper accounting running. Results carry
+`funding=assumed_zero` and `net_results_complete=false`, which blocks
+qualification. See the [experiment report](research/regime-router-15m-evidence.md)
+for execution assumptions, limitations and reproduction steps.
+
+### Backtest reports
+
+The final record binds the [report](bin/roboperp-bot/src/backtest/report.rs)
+to the canonical `experiment_spec` and scoring window. The spec includes the
+resolved activation, strategy hashes, engine version, dataset digest, risk
+policy, instrument, quote, fill and cost models. This deterministic CLI
+uses no seeds or qualification gates. Bump the backtest version when
+simulation semantics change.
+
+- `experiment_hash` is SHA-256 of RFC 8785 canonical JSON. `window_hash`
+  hashes the object containing `experiment_hash` and `scoring`.
+- `trace_sha256` covers the preceding NDJSON bytes including newlines.
+  Recompute `result_hash` from the canonical final record after removing
+  `result_hash` and the optional `engine_version_mismatch`. Pass
+  `--compare-engine '<baseline version>'` with the baseline's
+  `experiment_spec.engine_version` to flag drift.
+- Scoring starts flat at activation. The equity curve samples each observed
+  5m close, opening book, execution, settlement and cutoff. The newest market
+  timestamp wins, with the opening midpoint preferred on ties. Late payments
+  update the report at settlement time without changing earlier decisions.
+  Exposure is the fraction of scored time in position. Drawdown is a fraction
+  of peak marked equity.
+- Each trade's net includes marked residual exposure and deducts fees and
+  paid funding. Slippage is already in fill prices. R divides net by initial
+  stop distance times filled size. MAE and MFE are nonnegative price distances
+  from entry using fills, fully held observed 5m bars and any residual mark.
+  Trigger-bar extrema are excluded because intrabar ordering is unknown.
+- Only closed trades contribute to win rate, mean R and profit factor
+  (net gains divided by absolute net losses). Undefined ratios are null.
+  The built-in strategy has one module and supplies no regime label.
+  Treat all net metrics as provisional unless `net_results_complete` is true.
+
+Add `--resources` to emit a separate stderr record with elapsed microseconds,
+Linux peak RSS in KiB (null when unavailable), job plus manifest and declared
+file sizes, and stdout bytes. A failed write or failed allocation can leave
+partial output. Require a successful exit and the final record even if the
+process was killed before it could report resource use. Daily input batches
+and streamed events avoid retaining the trace. Memory still grows with the
+journal and sampled equity curve.
+
+Run the fixed synthetic three-day benchmark with 864 primary and 288 trend bars.
+
+```sh
+cargo test -p roboperp-bot --test it backtest::benchmark_three_days -- --nocapture
+```
+
+One Linux debug run took 2.23 s with 28,532 KiB peak RSS, 286,264 input
+bytes and 590,492 output bytes. The dataset digest was
+`c1f434c07d0d1fb0e2f3155f4531e5b9c575e1a8dfe5ebb06c5db2acbfb24094`.
+This measurement covers the backtest process on synthetic data. Job limits
+remain unset pending measurements on larger, trade-heavy datasets.
+
+### Paper and backtest parity
+
+Run the [end-to-end comparison](bin/roboperp-bot/tests/it/backtest/parity.rs)
+on the synthetic Hyperliquid fixture.
+
+```sh
+cargo test -p roboperp-bot --test it backtest::parity
+```
+
+The test drives `PaperSession::dispatch` one observation at a time with fixed
+books, fixture candles, a late funding rate and explicit clock deadlines.
+It compares the backtest CLI and captured replay against that trace. The
+first mismatch identifies the row and field, including nested fills.
+Checks include the generated EMA/ATR decisions, actions, timers, payments,
+journal, remaining position and final strategy checkpoint hash.
+
+Use `PaperSession::with_activation` for this ordering in the Rust API.
+Feed secondary candles before primary closes and supply books separately.
+Advance the event clock to publication time before dispatching a settled rate.
+Activated sessions reject injected signals. The regular paper CLI retains its
+quote-driven behavior. This synthetic test covers the shared session and
+simulator. Live venue parity requires recorded market inputs.
+
+The test restores paper state between signal and book, after entry, and
+after the stop before funding arrives. Resume with the same activation and
+strategy settings. New snapshots include pending decisions and the synthetic
+order counter. Older snapshots can recover the largest recorded fill ID,
+but cannot reconstruct IDs consumed by scans without fills.
+
+### Hyperliquid simulation
+
+Run the [offline Hyperliquid example](bin/roboperp-bot/tests/fixtures/hyperliquid/job.json)
+with synthetic data. It simulates a stop at settlement and a funding rate
+delivered one minute later.
+
+```sh
+example=bin/roboperp-bot/tests/fixtures/hyperliquid
+cargo run --offline -q -p roboperp-bot -- --mode backtest \
+  --config "$example/job.json" --dataset "$example/dataset"
+```
+
+Set `profile` to `hyperliquid` and pin a [manifest](bin/roboperp-bot/tests/fixtures/hyperliquid/dataset/manifest.json)
+with a `hyperliquid` section. The fee tier, taker fee in basis points, size
+precision, leverage limit, minimum order value and maximum order size belong
+to that dataset. The job must match these rules. Supply the minimum tick
+as `tick_size`. The simulator also applies the price-dependent
+[perpetual tick rules](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
+Each synthetic book side is capped at the maximum order size. Protection
+triggers round by closing side and simulated protective fills round adversely
+after slippage. Fees use the executed notional.
+
+Store [hourly observations](bin/roboperp-bot/tests/fixtures/hyperliquid/dataset/testnet.perp.BTC.sample.funding.2027-01-15.ndjson)
+in UTC settlement-day files with raw SHA-256 digests in the manifest.
+Use Unix milliseconds, a signed fractional hourly rate and an oracle price,
+each with its own observation time. The shared paper engine applies
+[funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)
+when both observations are available, to the position held immediately
+before the hour. A positive payment is a debit. Forecasts and trade closes
+cannot replace missing inputs.
+
+Missing evidence during exposure fails the run by default. For exploration,
+set `exploratory` to `true` to receive `funding_gaps` and incomplete net
+results. A missing input can be represented by `null` or an absent hourly row.
+Invalid digests and conflicting rules always fail. The profile retains
+Basic evidence quality because the books are simulated. Funding completeness
+alone does not qualify a strategy for trading.
+
+### Locked experiments
+
+The offline lab runs a fixed EMA/ATR or Regime Router candidate through training, one or more
+walk-forward windows and one final holdout. To run the synthetic example with
+temporary datasets and independent CLI processes, use
+
+```sh
+cargo test -p roboperp-bot --test it backtest::lab
+```
+
+For a project, use a dedicated writable dataset directory. Once a plan is
+locked there, ordinary `--mode backtest` runs on that directory are blocked.
+Keep the manifest, data and `.roboperp-lab.ndjson` together. The append-only
+history records locked plans, attempt starts, scores, failures, denied
+transitions and disclosures. Rejected plan files are identified by their
+SHA-256 digest to avoid logging arbitrary input. The checksum chain detects
+accidental edits. Someone with local filesystem access can copy raw data,
+replace the history or remove it. The lab cannot attest to earlier work
+outside that history.
+
+Create `plan.json` with these five required fields. The
+[test fixture builder](bin/roboperp-bot/tests/it/backtest/lab.rs) shows
+the complete synthetic data preparation and plan.
+
+| Field | Contents |
+| --- | --- |
+| `training` | A complete strict [backtest job](#offline-backtest) pinned to the full project manifest. Its range and activation describe training only. |
+| `validation` | A nonempty array of windows, each with integer `warmup_start`, `start` and `end` in UTC Unix milliseconds. |
+| `holdout` | One later window with the same three fields. |
+| `gates` | Positive integer `min_duration_ms` and `min_closed_trades`, plus decimal fractions `max_drawdown`, `min_excess_return` and `min_stress_return`. |
+| `stress` | Absolute values for higher `fee_bps`, `spread_bps` and `exit_slippage_bps`, smaller per-side `depth` in base units, and `lower_stop_atr` and `upper_stop_atr` bracketing the configured stop multiple. |
+
+Scoring windows must be ordered and disjoint. Earlier warmup is excluded
+from scoring. Each replay starts flat with the same capital and resolves its
+own candle anchor. A reserved holdout cannot become development data or
+supply warmup for another disjoint holdout. The manifest is verified before
+simulation. Verification checks file integrity across the entire dataset
+without publishing holdout scores.
+
+```sh
+cargo build --offline -p roboperp-bot
+bot=target/debug/roboperp-bot
+project=datasets/my-study
+"$bot" --mode lab --dataset "$project" --action lock --config plan.json
+# Use the id returned by lock for subsequent actions.
+id='<experiment SHA-256>'
+"$bot" --mode lab --dataset "$project" --action validate --id "$id"
+"$bot" --mode lab --dataset "$project" --action status --id "$id"
+# Select the finalist after reviewing validation evidence.
+"$bot" --mode lab --dataset "$project" --action freeze --id "$id"
+"$bot" --mode lab --dataset "$project" --action holdout --id "$id"
+```
+
+Only `lock` accepts a plan. The ID covers the plan, strategy and engine
+versions, data identity, costs, gates and scoring convention. A changed
+configuration needs its own lock. Every window compares marked net return
+with cash held flat at zero return under the same starting conditions.
+The lab reruns each cost, depth and neighboring stop scenario separately.
+It checks duration, closed sample size, funding coverage and peak drawdown
+in every case. The candidate must meet the excess-return threshold and the
+six variants must meet the stress threshold. Reports show results per
+window and module. EMA/ATR supplies no regime label.
+
+Read the returned `phase` and case-level `failures`. A completed evaluation
+can exit successfully with a failed gate. Only `validated` can advance
+to `frozen`. Freezing reserves the holdout across competing revisions.
+The lab records `disclosed` before evaluation, so a failed run or crash
+still consumes the holdout. A passing finalist earns only lab qualification.
+The current simulated books provide Basic evidence. Paper qualification
+remains false, and the common profile lacks complete funding evidence.
+
+### Lab job contract
+
+Ferrobot owns the simulation, canonical IDs, locks and project history. The
+separate **Lab** application invokes the Rust executable locally. It needs
+the executable and dataset paths, with no bot connection or exchange credentials.
+Use the same dataset directory from both clients.
+
+```sh
+"$bot" --mode lab --dataset "$project" --action lock --config - < plan.json
+"$bot" --mode lab --dataset "$project" --action list
+"$bot" --mode lab --dataset "$project" --action show --id "$id"
+"$bot" --mode lab --dataset "$project" --action compare --id "$id" --against "$other"
+```
+
+Pass a UTF-8 plan verbatim on stdin for `--config -`. Send an argument
+vector directly to the executable. Only the server selects the executable
+and project paths. Use the existing `validate`, `freeze` and `holdout`
+actions above with the returned ID. Each successful command emits one JSON
+object. A nonzero exit means the client should refresh state before deciding
+what to do. Never retry a disclosure automatically.
+
+The three read-only actions return `schema: "lab-view/v1"` and read the
+verified history without running a job.
+
+| Action | Response |
+| --- | --- |
+| `list` | `experiments` ordered by latest recorded transition, newest first. An unused project returns an empty list. |
+| `show` | `experiment`, original locked `spec`, `validation` and `holdout`. Absent results are null. Each case retains the CLI result and window hashes. |
+| `compare` | `left` and `right` each contain an experiment summary and only its validation windows. `compatible` is false when validation is missing or evaluation conditions differ. `differences` lists the affected paths. |
+
+Strategy choices may differ. The engine compares all other locked fields,
+including engine version, periods, dataset identity, capital, risk, costs,
+gates and stress settings. Summaries expose `phase`, `locked`, `attempts`,
+`holdout_disclosed`, `blocked_reason` and `next_action`. Only offer the
+action returned by Rust. Rust checks it again under the project lock.
+A comparison never requests or returns holdout scores.
 
 ### Common provider
 

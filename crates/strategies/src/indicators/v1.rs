@@ -194,6 +194,14 @@ pub(super) fn validate_ohlc(
     candle: &Candle,
     previous_close: Option<i64>,
 ) -> Result<(), IndicatorError> {
+    if let Some(volume) = candle.volume {
+        if !volume.is_finite() {
+            return Err(IndicatorError::NonFiniteInput);
+        }
+        if volume < 0.0 {
+            return Err(IndicatorError::InvalidVolume);
+        }
+    }
     if ![candle.open, candle.high, candle.low, candle.close]
         .iter()
         .all(|value| value.is_finite())
@@ -263,6 +271,8 @@ fn true_range(previous_close: f64, current: &Candle) -> f64 {
         .max((current.low - previous_close).abs())
 }
 
+/// Invalid periods and non-finite results are represented as missing.
+///
 /// Exponential moving average with an SMA seed, one value per input.
 ///
 /// Positions `0..period-1` are `None`; the first seeded value lands at
@@ -278,24 +288,26 @@ pub fn ema(values: &[f64], period: usize) -> Vec<Option<f64>> {
     let seed: f64 = values.iter().take(period).sum::<f64>() / period as f64;
     let mut current = seed;
     if let Some(slot) = result.get_mut(seed_index) {
-        *slot = Some(seed);
+        *slot = seed.is_finite().then_some(seed);
     }
     for (index, value) in values.iter().enumerate().skip(period) {
         current = ema_next(current, *value, period);
         if let Some(slot) = result.get_mut(index) {
-            *slot = Some(current);
+            *slot = current.is_finite().then_some(current);
         }
     }
     result
 }
 
+/// Invalid periods and non-finite results are represented as missing.
+///
 /// Average true range with a Wilder seed, one value per candle.
 ///
 /// The first seeded value lands at index `period` (one true range per adjacent
 /// pair), exactly as the reference implementation.
 pub fn atr(candles: &[Candle], period: usize) -> Vec<Option<f64>> {
     let mut result = vec![None; candles.len()];
-    if candles.len() <= period {
+    if period == 0 || candles.len() <= period {
         return result;
     }
 
@@ -307,7 +319,7 @@ pub fn atr(candles: &[Candle], period: usize) -> Vec<Option<f64>> {
 
     let mut current = ranges.iter().take(period).sum::<f64>() / period as f64;
     if let Some(slot) = result.get_mut(period) {
-        *slot = Some(current);
+        *slot = current.is_finite().then_some(current);
     }
     for index in (period + 1)..candles.len() {
         let range = match ranges.get(index - 1) {
@@ -316,7 +328,7 @@ pub fn atr(candles: &[Candle], period: usize) -> Vec<Option<f64>> {
         };
         current = wilder_next(current, range, period);
         if let Some(slot) = result.get_mut(index) {
-            *slot = Some(current);
+            *slot = current.is_finite().then_some(current);
         }
     }
     result

@@ -10,6 +10,7 @@ description = "Entrypoint: env -> adapter -> engine"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_json_canonicalizer = "0.3.2"
 rust_decimal = { workspace = true }
 sha2 = { workspace = true }
 domain = { workspace = true }

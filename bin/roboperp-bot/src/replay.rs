@@ -23,11 +23,10 @@ use domain::Decimal;
 use paper_venue::{BookLevel, Candle, FundingEntry, LedgerPosition};
 use risk_engine::{
     evaluate as risk_evaluate, Direction as RiskDirection, RiskConfig, RiskDecision, RiskQuote,
-    RiskSignal, RiskState, StopLoss, TakeProfit,
+    RiskSignal, RiskState,
 };
 use strategies::{
-    descriptor_hash, Analysis, Candle as StrategyCandle, EmaAtrPullback, EMA_ATR_DEFAULTS,
-    STRATEGY_ID,
+    descriptor_hash, Candle as StrategyCandle, EmaAtrPullback, EMA_ATR_DEFAULTS, STRATEGY_ID,
 };
 
 /// 5-minute candle duration in milliseconds.
@@ -104,18 +103,38 @@ fn candle_snapshot(market: &str, timeframe: &str, candle: &StrategyCandle) -> Ca
     }
 }
 
-fn to_risk_direction(direction: strategies::Direction) -> RiskDirection {
+fn to_domain_direction(direction: RiskDirection) -> Direction {
     match direction {
-        strategies::Direction::Long => RiskDirection::Long,
-        strategies::Direction::Short => RiskDirection::Short,
+        RiskDirection::Long => Direction::Long,
+        RiskDirection::Short => Direction::Short,
     }
 }
 
-fn to_domain_direction(direction: strategies::Direction) -> Direction {
-    match direction {
-        strategies::Direction::Long => Direction::Long,
-        strategies::Direction::Short => Direction::Short,
-    }
+async fn evaluate_fixture(
+    strategy: &EmaAtrPullback,
+    trend: &[StrategyCandle],
+    entry: &[StrategyCandle],
+    now: i64,
+) -> Result<Option<RiskSignal>, strategies::StrategyError> {
+    use roboperp_bot::strategy_runtime::{
+        evaluate_ema_atr, EmaAtrCache, LocalCheckpoints, StrategyExecutionSettings,
+    };
+    let execution = StrategyExecutionSettings {
+        stop_atr_multiple: STOP_ATR_MULTIPLIER,
+        target_r_multiple: Some(TARGET_R_MULTIPLIER),
+        ..StrategyExecutionSettings::default()
+    };
+    evaluate_ema_atr(
+        strategy,
+        execution,
+        trend,
+        entry,
+        now,
+        &LocalCheckpoints::default(),
+        &mut EmaAtrCache::default(),
+    )
+    .await
+    .map(|evaluation| evaluation.signal)
 }
 
 /// Run the deterministic replay and emit `trace/v1` NDJSON to stdout.
@@ -129,6 +148,12 @@ pub fn run_replay() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
 
 /// Build the deterministic replay trace (strategy → risk → paper venue → journal).
 pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(build_events_async())
+}
+
+async fn build_events_async() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
     let mut events: Vec<TraceEvent> = Vec::new();
     let mut id = 0u64;
     let cursor = |n: i64| CursorId(format!("{MARKET}|5m|{n}"));
@@ -167,24 +192,13 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
     }
 
     let strategy = EmaAtrPullback::new(EMA_ATR_DEFAULTS, MARKET)?;
-    let analysis: Analysis = strategy.analyze(&trend, &entry_series, BASE)?;
-    let signal = match &analysis.signal {
-        Some(signal) => signal.clone(),
-        None => return Err("fixture produced no signal".into()),
-    };
+    let signal = evaluate_fixture(&strategy, &trend, &entry_series, BASE)
+        .await?
+        .ok_or("fixture produced no signal")?;
+    let signal_candle = entry_series.last().ok_or("missing fixture entry candle")?;
 
     // 3. Pre-trade risk sizing.
-    let risk_signal = RiskSignal {
-        id: signal.id.clone(),
-        market: signal.market.clone(),
-        direction: to_risk_direction(signal.direction),
-        candle_open_time: signal.candle.open_time,
-        candle_close_time: signal.candle.close_time,
-        entry_interval_ms: CANDLE_MS,
-        atr: Some(signal.indicators.atr),
-        stop_loss: StopLoss::Distance(signal.indicators.atr * STOP_ATR_MULTIPLIER),
-        take_profit: Some(TakeProfit::RiskMultiple(TARGET_R_MULTIPLIER)),
-    };
+    let risk_signal = &signal;
     let quote = RiskQuote {
         market: Some(MARKET.to_string()),
         sz_decimals: Some(5),
@@ -224,7 +238,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
         max_account_notional_usd: 0.0,
         paper_capital_usd: 10_000.0,
     };
-    let plan = match risk_evaluate(&risk_signal, &quote, &state, &config)? {
+    let plan = match risk_evaluate(risk_signal, &quote, &state, &config)? {
         RiskDecision::Allowed { plan } => plan,
         RiskDecision::Blocked { reason } => return Err(format!("risk blocked: {reason}").into()),
     };
@@ -236,7 +250,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal.candle.open_time),
+        cursor(signal.candle_open_time),
         EventBody::Signal(SignalPayload {
             strategy_id: StrategyId(STRATEGY_ID.to_string()),
             descriptor_hash: descriptor_hash(),
@@ -245,8 +259,8 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             entry_price: dec(plan.price),
             stop: dec(plan.stop),
             target: dec(plan.target.ok_or("v1 fixture requires a fixed target")?),
-            candle: candle_snapshot(MARKET, "5m", &signal.candle),
-            emitted_at: ts(signal.candle.close_time),
+            candle: candle_snapshot(MARKET, "5m", signal_candle),
+            emitted_at: ts(signal.candle_close_time),
         }),
     ));
     events.push(TraceEvent::new(
@@ -255,7 +269,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal.candle.open_time),
+        cursor(signal.candle_open_time),
         EventBody::PortfolioDecision(PortfolioDecisionPayload {
             allowed: true,
             reason: PortfolioDecisionReason::Ok,
@@ -312,7 +326,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal.candle.open_time),
+        cursor(signal.candle_open_time),
         EventBody::Fill(FillPayload {
             mode: Mode::Paper,
             market: market(),
@@ -332,7 +346,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal.candle.open_time),
+        cursor(signal.candle_open_time),
         EventBody::Open(OpenPayload {
             mode: Mode::Paper,
             market: market(),
@@ -351,7 +365,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
                     .last()
                     .ok_or_else(|| "trend series empty".to_string())?,
             ),
-            entry_5m: candle_snapshot(MARKET, "5m", &signal.candle),
+            entry_5m: candle_snapshot(MARKET, "5m", signal_candle),
             opened_at: ts(BASE),
         }),
     ));
@@ -634,24 +648,13 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
         candle.low = candle.close - 1.0;
     }
 
-    let analysis2 = strategy.analyze(&trend2, &entry_series2, base2)?;
-    let signal2 = analysis2
-        .signal
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| "fixture produced no SHORT signal".to_string())?;
-
-    let risk_signal2 = RiskSignal {
-        id: signal2.id.clone(),
-        market: signal2.market.clone(),
-        direction: to_risk_direction(signal2.direction),
-        candle_open_time: signal2.candle.open_time,
-        candle_close_time: signal2.candle.close_time,
-        entry_interval_ms: CANDLE_MS,
-        atr: Some(signal2.indicators.atr),
-        stop_loss: StopLoss::Distance(signal2.indicators.atr * STOP_ATR_MULTIPLIER),
-        take_profit: Some(TakeProfit::RiskMultiple(TARGET_R_MULTIPLIER)),
-    };
+    let signal2 = evaluate_fixture(&strategy, &trend2, &entry_series2, base2)
+        .await?
+        .ok_or("fixture produced no SHORT signal")?;
+    let signal_candle2 = entry_series2
+        .last()
+        .ok_or("missing fixture SHORT entry candle")?;
+    let risk_signal2 = &signal2;
     let quote2 = RiskQuote {
         market: Some(MARKET.to_string()),
         sz_decimals: Some(5),
@@ -661,7 +664,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
         bid_size: 50.0,
         ask_size: 50.0,
     };
-    let plan2 = match risk_evaluate(&risk_signal2, &quote2, &state, &config)? {
+    let plan2 = match risk_evaluate(risk_signal2, &quote2, &state, &config)? {
         RiskDecision::Allowed { plan } => plan,
         RiskDecision::Blocked { reason } => {
             return Err(format!("risk blocked SHORT: {reason}").into())
@@ -674,7 +677,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal2.candle.open_time),
+        cursor(signal2.candle_open_time),
         EventBody::Signal(SignalPayload {
             strategy_id: StrategyId(STRATEGY_ID.to_string()),
             descriptor_hash: descriptor_hash(),
@@ -683,8 +686,8 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             entry_price: dec(plan2.price),
             stop: dec(plan2.stop),
             target: dec(plan2.target.ok_or("v1 fixture requires a fixed target")?),
-            candle: candle_snapshot(MARKET, "5m", &signal2.candle),
-            emitted_at: ts(signal2.candle.close_time),
+            candle: candle_snapshot(MARKET, "5m", signal_candle2),
+            emitted_at: ts(signal2.candle_close_time),
         }),
     ));
     events.push(TraceEvent::new(
@@ -693,7 +696,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal2.candle.open_time),
+        cursor(signal2.candle_open_time),
         EventBody::PortfolioDecision(PortfolioDecisionPayload {
             allowed: true,
             reason: PortfolioDecisionReason::Ok,
@@ -740,7 +743,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal2.candle.open_time),
+        cursor(signal2.candle_open_time),
         EventBody::Fill(FillPayload {
             mode: Mode::Paper,
             market: market(),
@@ -760,7 +763,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
             id += 1;
             id
         },
-        cursor(signal2.candle.open_time),
+        cursor(signal2.candle_open_time),
         EventBody::Open(OpenPayload {
             mode: Mode::Paper,
             market: market(),
@@ -779,7 +782,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
                     .last()
                     .ok_or_else(|| "short trend series empty".to_string())?,
             ),
-            entry_5m: candle_snapshot(MARKET, "5m", &signal2.candle),
+            entry_5m: candle_snapshot(MARKET, "5m", signal_candle2),
             opened_at: ts(base2),
         }),
     ));
@@ -877,7 +880,7 @@ pub fn build_events() -> Result<Vec<TraceEvent>, Box<dyn std::error::Error>> {
     if let Some(candle) = discontinuous.get_mut(1) {
         candle.open_time += 1;
     }
-    let classification = match strategy.analyze(&trend, &discontinuous, BASE) {
+    let classification = match evaluate_fixture(&strategy, &trend, &discontinuous, BASE).await {
         Err(error) => error,
         Ok(_) => return Err("discontinuous series unexpectedly produced a signal".into()),
     };

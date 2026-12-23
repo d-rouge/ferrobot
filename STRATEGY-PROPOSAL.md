@@ -1,6 +1,6 @@
 # Proposal: Strategy Lab, Indicator Library, Strategy Packages and Rule DSL
 
-**Status.** Revision 2 is the accepted working direction. Phase 0 and P1-1 through P1-4 are complete. P1-5, the common step runtime, is the next item. [Implementation status](#phase-1--foundations-in-progress)
+**Status.** Revision 3 refines the Phase 2 plan under the accepted Revision 2 architecture. Phase 0, P1-1 through P1-6 and P2-1 through P2-9 are complete. The Phase 3 Regime Router retrospective is recorded; execution extensions are deferred. [Implementation status](#phase-2--lab-mvp-compiled-strategies-only)
 
 **Revision 2 changes:** the target is now a *strategy lab* (backtest and experiment environment) that runs the same Rust engine as the bot, with three strategy levels (parameters/composition packages, rule DSL, compiled Rust). Strategies use an explicit deterministic `step` state model instead of stateless window recomputation. Numeric and temporal semantics, action semantics, package compatibility, trust and qualification are now specified. The full starting indicator catalogue is in §9. The phases are reordered: lab and evidence come first, the DSL comes last.
 
@@ -8,7 +8,7 @@
 
 The end state is:
 
-1. A **strategy lab**, driven from the controller GUI, where strategies are authored, backtested, compared and qualified.
+1. A **strategy lab**, driven from the separate Lab application, where strategies are authored, backtested, compared and qualified.
 2. Strategies validated in the lab are **exported as immutable packages** and **imported into a bot without rebuilding it**, provided they only use building blocks the bot binary already contains.
 3. Strategies or building blocks that need new logic are **implemented in Rust** and shipped with a new bot release. Once released, they become available to the lab for packaging.
 4. Lab and bot run **the same Rust engine**, so tested behaviour and live behaviour cannot diverge.
@@ -23,7 +23,7 @@ The strategy never places orders, sizes positions, changes risk limits or bypass
 
 ## 2. Executive summary
 
-- **Lab first.** The first user-visible deliverable is a backtest/lab that runs the bot's Rust engine (strategy runtime + `paper-venue` fill model) through a `backtest` mode, invoked by the controller. The GUI is TypeScript; evaluation is never reimplemented in TypeScript.
+- **Lab first.** The first user-visible deliverable is a backtest/lab that runs the bot's Rust engine (strategy runtime + `paper-venue` fill model) through a `backtest` mode, invoked by Lab. The GUI is TypeScript; evaluation is never reimplemented in TypeScript.
 - **Three strategy levels, one runtime:**
   - **L1, parameters and composition packages.** Choose and combine compiled blocks (regime classifiers, entry modules, exit/protection policies) and set their parameters. No rebuild needed.
   - **L2, rule DSL packages.** Declarative typed rules over library indicators and primitives. No rebuild needed. Built last, after real strategies have shown which primitives are needed.
@@ -43,7 +43,7 @@ The strategy never places orders, sizes positions, changes risk limits or bypass
 - A lab where a strategy can be backtested and qualified with the exact engine the bot runs.
 - Export/import of qualified strategies into a bot without rebuilding, for L1 and L2 strategies.
 - Compiled Rust strategies remain first-class for core, performance-sensitive or parity-reference logic.
-- Preserve existing parity (`trace/v1`, `sampleBot` gap harness), safety and journal guarantees.
+- Use the frozen `trace/v1` SampleBot fixture to detect regressions and preserve safety and journal guarantees. Verify suspected reference errors independently and evaluate deliberate improvements with separate fixtures or datasets.
 - Make the `Regime Router 15m` expressible without special-case code outside the strategy contract.
 - Keep all execution-plane crates pure Rust and compliant with `AGENTS.md` (no panics in runtime code, no `unsafe`, no unchecked indexing).
 
@@ -112,7 +112,7 @@ Current rigid points:
    └───────────────┬──────────────────────┘              └─────────────┬─────────────┘
                    │ run report + trace + hashes                       │ journal, telemetry, trace
                    ▼                                                   ▼
-             qualification evidence ──────── bound by content/param/engine hashes
+             qualification evidence ──────── bound to the experiment specification (§14)
 ```
 
 ### 6.1 Strategy levels
@@ -369,7 +369,7 @@ If the bot or venue lacks a required capability, the strategy cannot be activate
 - **Engine version:** semantic version of runtime, primitives and indicator semantics.
 - **State hash:** per checkpoint, used in trace for divergence diagnosis.
 
-Reproducible behaviour = content hash + parameter hash + engine version + anchor + dataset hash. A cross-language test vector suite makes sure the TypeScript controller and the Rust engine produce identical canonical bytes and hashes.
+Reproducing a lab run requires the complete experiment specification and window in §14. A cross-language test vector suite makes sure the TypeScript Lab application and the Rust engine produce identical canonical bytes and hashes.
 
 ## 11. Strategy levels in detail
 
@@ -474,8 +474,9 @@ Every failure produces an error and leaves the state unchanged. No step panics. 
 
 ### 13.1 Engine and invocation
 
-- The lab runs `roboperp-bot --mode backtest`, the same binary as the bot, as a job invoked by the controller. A separate `bin/roboperp-lab` is acceptable only if it links the same crates with no lab-only evaluation logic.
-- Input: package or built-in ID, parameters, dataset reference (hash), anchor, fill-model settings. Output: report, decision/action trace, equity and trade lists, and identity hashes.
+- The simulation engine stays in Ferrobot. Lab is a separate sibling project. For the MVP, a dedicated module in `bin/roboperp-bot` exposes `--mode backtest` for local runs and `--mode lab` for locked Lab jobs. Extract the lab into a Rust workspace crate when a second caller needs the same orchestration, such as a batch comparison runner.
+- The strategy logic and its tests live in `crates/strategies`. Those tests cover indicators, warmup, signals and absence of lookahead. Both backtest profiles run the same strategy code through [`PaperSession`](bin/roboperp-bot/src/paper_session.rs) with the historical feed, event clock, and shared risk and execution paths.
+- Phase 2 accepts built-in IDs. Phase 5 adds package inputs. Other backtest inputs include parameters, dataset hash, anchor and simulation profile. Outputs include the report, decision and action trace, equity and trade lists, and identity hashes.
 - Compiling the engine to WASM for the browser is not planned. Server-side jobs keep one build target and full dataset access.
 
 ### 13.2 Data
@@ -483,38 +484,77 @@ Every failure produces an error and leaves the state unchanged. No step panics. 
 - Historical candles are stored as immutable, content-addressed datasets (market, timeframe, range, source, hash). The `fixtures/<version>/` sha256 manifest convention is extended to them.
 - Gaps and anomalies are reported by the dataset validator. A backtest over a range with gaps fails, unless the gap policy explicitly splits the run into segments.
 
+Each stream declares its schema, time unit, source and availability rule. Keep market time and observation time separate. Record whether observation time is measured or simulated. The manifest covers every input used, including warmup, instrument rules, rates, settlement prices, quotes and depth where applicable. Hashes cover the files and these declarations. Validate required streams before starting a run, including the 5m settlement candles used by the current paper runtime.
+
+For a split run, reset positions, capital and strategy state per segment, warm up from contiguous history and report segments separately. Never invent a fill across a gap. Mark the interrupted position at the last valid observation and exclude interrupted runs from qualification.
+
 ### 13.3 Fill model conventions (deterministic and explicit)
 
-- Entries: protected IOC at the next available price with configured slippage. Post-only limits fill only if price trades through the limit (not merely touches it), with a configurable queue assumption.
-- **Stop and target touched within the same candle: the stop fills first** (pessimistic convention), unless intrabar data is supplied.
-- Trailing and protection updates take effect from the next candle; there is no intrabar trailing in candle-level backtests.
-- Fees: maker/taker per venue tier. Funding: applied at hourly boundaries through the existing paper funding path (`FundingCharge`). The dataset must include historical funding rates; otherwise the report flags funding as *not modelled*. Tier 3 (§9.7) is about funding as a strategy **input**, not about charging it.
-- Partial exits: rounded to venue step size, minimum size and minimum notional, using the same code as `paper-venue`.
+**Profiles.** The common profile holds execution and cost assumptions fixed across strategies. The Hyperliquid profile pins the instrument rules, fee tier, historical funding and settlement inputs, spread, slippage and size limits. Use net results for comparison and show gross results for attribution. Phase 2 supports protected IOC and static protection. Reject unsupported actions before the run. Keep strategy-directed reductions, trailing and resting post-only orders in Phase 4 (§15).
+
+**Evidence quality.** Record the quality per stream and disclose the weakest input used for each result.
+
+| Level | Available evidence | Use |
+| --- | --- | --- |
+| Basic | OHLCV with explicit synthetic bid, ask, available size and costs | Screening |
+| Intermediate | Historical funding and settlement prices with calibrated spread and depth assumptions | Robustness tests and candidates for paper under §14 |
+| Advanced | Recorded trades, quotes, depth and timestamps alongside settlement data | Execution comparison within the recorded coverage |
+
+OHLCV alone cannot establish spread, depth or intrabar order. Version the quote generator and record its parameters, calibration period and seed if applicable. Calibrate only on training data. Use the first eligible subsequent price, such as the next bar open, without exposing that bar's high, low, close or volume. Apply spread, book impact and configured slippage once each. Route generated and recorded quotes through the same paper book walk, limits, rounding and partial-fill handling. Report unfilled quantities. Reject missing required inputs instead of silently lowering the quality level.
+
+**Basic feed (P2-3).** [PaperSession::replay_dataset](bin/roboperp-bot/src/paper_session/dataset.rs) verifies the pinned manifest for the configured market, network, perpetual product and selected source. It requires the primary, configured trend and 5m streams. Daily files are checked against the verified hashes again before use. Candle observations are merged by `observed_at` across UTC file boundaries. At a tie, closed candles precede the synthetic book. Opens in `[start, end)` supply books and observations through the inclusive cutoff can drive decisions. The last close cannot use the open at the excluded end.
+
+The deterministic `open-5m/fixed-spread/v1` model uses only each 5m open, an explicit full spread in basis points and fixed bid and ask quantities in base units. It rounds the bid down and ask up to venue ticks and rejects off-grid sizes. Each side has one executable level. The model uses no calibration window or random seed. The replay returns the model parameters and ordering version. The trace includes books and reports the unfilled part of each submitted entry IOC after risk sizing. A risk block submits no IOC. Paper slippage sets the IOC protection band. The generator does not shift execution prices a second time. This Basic feed supplies no historical funding rates or measured depth.
+
+**Execution rules.** Apply taker fees per IOC fill. Use the shared gap-aware paper protection model. When both stop and target are reachable in the same bar, the stop wins unless ordered intrabar evidence resolves the sequence. A newly opened position cannot be stopped by an earlier price. Phase 4 applies trailing changes from the next candle and models post-only fills on trade-through with explicit queue assumptions and maker fees.
+
+**Funding.** Use the shared hourly paper path for the position held immediately before settlement. A late rate is applied once to that historical exposure, including after a close. Keep forecast inputs separate from settled rates. Exploratory runs with missing funding disclose affected intervals and mark net results incomplete. Missing rates or settlement prices during exposure block Hyperliquid qualification. Phase 8 concerns strategy inputs.
+
+#### Event ordering for historical feeds
+
+Replay captured events in recorded observation order, preserving source sequence. For generated streams use the following convention. Include the ordering policy version in the run identity. Both paths use the shared session and injected clock.
+
+| Boundary | Required behavior |
+| --- | --- |
+| Before the next observation at t | Drive each earlier scheduled wakeup at its own deadline, recomputing after each transition. Fail on a stalled clock. |
+| Several candles become available at t | Stage all eligible closed secondary candles before the primary evaluation. Apply §7.4 and evaluate each primary close once. A late secondary cannot rewrite a past decision. |
+| Settlement, exit and entry coincide | Preserve pre-boundary exposure for funding. Resolve existing protection before new exposure. A missing rate must never delay protection. |
+| Observation and timer share t | Preserve the session's event-before-timer rule. Dispatch the event, service due timers before the next event and deduplicate wakeups. Use stable source sequence for ties. |
+| Signal and execution | Separate decision from fill. Require a later eligible quote in event order, even when timestamps have the same resolution. Without one, report no fill. |
+| End of range | Drain due timers through the declared cutoff, mark open exposure separately and never consume a later quote to close it. |
+
+[PaperSession::replay](bin/roboperp-bot/src/paper_session/historical.rs) consumes one batch per observation timestamp, in increasing order. The vector order is the source sequence. `paper/captured/v1` preserves it. `paper/generated/v1` moves secondary candles ahead of primary evaluation, preserving relative order within each group. Pass the entire window as one iterator, or resume an activated session from a saved runtime between complete batches. Each callback receives the simulated timestamp and the event or timer response. The result reports the policy version, outstanding signal and open position at the inclusive cutoff.
+
+Use separate candle and book events. The historical path evaluates a primary once at observation, even if it is still warming up. An injected signal's embedded quote cannot fill it. Only a subsequent book is eligible, before the next primary interval expires. A superseded or expired signal is reported in the trace. For a position opened inside a 5m bar, only the close is known to follow the entry. The shared paper protection model uses that price for this bar and retains the original OHLC evidence. It resumes full OHLC checks on subsequent bars.
+
+The historical adapter must respect [PaperSession](bin/roboperp-bot/src/paper_session.rs) dispatch semantics. If staging or deferred execution requires a runtime change, implement it once in the shared path. Test simultaneous 5m/15m closes, a late secondary, a timer between bars, a timer tie, funding at entry and exit, a late rate after restart and the last signal without a quote. Perturb future data and require identical earlier decisions and fills.
 
 ### 13.4 Reports
 
 - Trade list with reasons, R multiples, MAE/MFE, fees and slippage paid.
 - Equity curve, drawdown, exposure, number of trades, win rate, expectancy in R, profit factor, and per-regime/module breakdown.
-- Every report carries the identity hashes and the fill-model settings. Reports from different engine versions are flagged when compared.
+- Every report carries the identity hashes, simulation profile and fill and cost assumptions. Reports from different engine versions are flagged when compared. Compare strategies out of sample on the same periods, starting capital, risk limits and simulation profile. Review net return, drawdown and sensitivity to higher costs.
+
+Record elapsed time, peak memory, input and output sizes separately from deterministic results. Benchmark a fixed multi-day dataset before choosing job limits. Stream bounded batches, retain manifests and evidence for promoted runs, and surface resource exhaustion as an incomplete run.
 
 ### 13.5 Overfitting controls
 
-- Each lab project declares **in-sample** and **out-of-sample** ranges. Out-of-sample results are hidden until the user "locks" the parameters, and locking is recorded.
-- Walk-forward runs (rolling in-sample/out-of-sample windows) are supported.
-- Parameter sweeps report the number of configurations tried next to the best result.
-- Minimum trade counts for qualification are configurable; small samples are flagged.
+- Declare disjoint UTC intervals for training, walk-forward validation and a final holdout. Fix windows, baseline, scoring rules, minimum trade count and stress scenarios before validation. Warmup can use earlier observations only. Exclude warmup from scoring and start each scored window flat with the declared capital.
+- Keep an append-only experiment history including rejected configurations, unsuccessful runs, number of attempts and every holdout disclosure. Lock the specification before exposing validation results. A change creates a new experiment. Once inspected, a holdout cannot serve as fresh evidence for a revised candidate.
+- Compare against a simple baseline under identical conditions. Report neighboring parameter results, higher fees, wider spreads, increased slippage, lower liquidity and results by regime and window. Show sample sizes and flag inadequate evidence.
+- Freeze a finalist before releasing its holdout. Enforce the lock across CLI, Lab and exports within the project. Local access to raw data limits what the lab can guarantee about independent experiments.
 
 ## 14. Promotion and qualification workflow
 
 ```text
-draft ──backtest IS──▶ locked ──backtest OOS──▶ lab-qualified ──paper N days──▶ paper-qualified
-      ──testnet N days──▶ testnet-qualified ──operator approval──▶ mainnet-active
+draft → locked → walk-forward validation → final holdout → lab-qualified
+      → paper-qualified → testnet-qualified → operator approval → mainnet-active
 ```
 
-- Each gate records evidence bound to `content_hash + parameter_hash + engine_version + dataset/period`. Changing any of these resets qualification to `draft`.
-- Gate thresholds (minimum trades, maximum drawdown, divergence between paper and backtest) are configuration, not code.
-- A **paper vs backtest divergence check** replays the paper period in backtest mode and compares the decisions. Any decision divergence blocks promotion.
-- Passing a gate is engineering evidence, **never** a profitability claim.
+- Hash a canonical experiment specification containing strategy content, parameters, descriptor, engine version, dataset manifests and periods, anchor, initial capital, risk policy and limits, instrument rules, simulation profile, data quality, event ordering, fill and cost models, seeds and gate configuration. Bind each result to that hash and its specific window. Changes reset the candidate to draft and preserve earlier evidence.
+- Record each subsequent paper or testnet window as separate evidence linked to the frozen candidate. Configure required duration, minimum trades, maximum drawdown and stress criteria before evaluation. Block promotion on incomplete coverage, insufficient trades or failed gates. Require at least intermediate quality for Hyperliquid paper candidates.
+- Replay the exact captured paper inputs, settings and clock sequence through the lab. Any decision divergence blocks promotion. Compare synthetic execution against observed execution separately and report differences in fills and costs. Synthetic data cannot prove exact paper parity.
+- Phase 2 produces evidence and applies the lab gates. Phase 5 adds package lifecycle enforcement. Testnet and mainnet remain subject to the existing operational approvals. Passing a gate provides engineering evidence only.
 
 ## 15. Trade lifecycle, protection and execution capabilities
 
@@ -544,7 +584,7 @@ In all cases protective stops stay active. A transition or no-regime state never
 - The runtime builds a strategy plan once per activation, derives feed and timeframe planning from the descriptor, and owns the anchor and checkpoints.
 - Entry actions map to `RiskSignal`; exit/protection/reduce actions map to durable execution and safety paths.
 - Journal, telemetry and trace record identity, versions, hashes, anchor, state hash at checkpoints, regime/module, reason codes and actions. Diagnostics are size-bounded.
-- The controller GUI generates parameter forms from descriptors and runs lab jobs through the Rust engine.
+- The Lab GUI generates parameter forms from descriptors and runs jobs through the Rust engine.
 - Trace schema changes are versioned deliberately. `trace/v1` and the `sampleBot` parity for the original built-in strategy stay stable; richer strategies use a new trace version.
 
 ## 17. Acceptance case: `Regime Router 15m` (v3)
@@ -582,10 +622,10 @@ Each one becomes an explicit parameter or a documented decision of the block:
 
 - **Indicators:** reference vectors per indicator (hand-computed or from a documented external reference, recorded with provenance); warmup positions; boundary parameters; zero-range/zero-volume rules; non-finite and malformed inputs; **batch vs incremental bit-identity** property tests on random series.
 - **Anti-lookahead:** perturbing or removing future candles never changes past decisions; the multi-timeframe as-of join is covered explicitly.
-- **Determinism:** same dataset, package, parameters, engine version and anchor give identical traces and state hashes. Restart from a checkpoint equals an uninterrupted run.
+- **Determinism:** the same §14 specification and input window give identical traces and state hashes. Restart from a checkpoint equals an uninterrupted run.
 - **Parity:** `cargo xtask gap` for EMA/ATR stays at zero gap throughout.
 - **Differential:** compiled vs L1 vs L2 equivalence (§11.5).
-- **Hashing:** a cross-language RFC 8785 test-vector suite (TypeScript controller ↔ Rust).
+- **Hashing:** a cross-language RFC 8785 test-vector suite (TypeScript Lab ↔ Rust).
 - **Hostile-input sweeps:** malformed or oversized packages, deep ASTs, extreme lookbacks, unknown versions, NaN/Inf, malformed candle series, corrupted checkpoints.
 
 ## 19. Security and trust model
@@ -609,7 +649,7 @@ Update the status here and the affected project documentation when each implemen
 - [x] Remove the duplicated `STRATEGY_ID` constant in `replay.rs` by using the one in `strategies::descriptor`.
 - [x] Prerequisites on the paper path: reconciled capital basis (PB-01) and exit trigger-candle provenance (PB-02) in Rust; serializable risk review inputs (AUDIT-PLAN PR-D4).
 
-### Phase 1 — Foundations (in progress)
+### Phase 1 — Foundations (done)
 
 PR sequence. Every PR keeps `cargo xtask ci` green and `cargo xtask gap` at zero.
 
@@ -624,25 +664,55 @@ PR sequence. Every PR keeps `cargo xtask ci` green and `cargo xtask gap` at zero
   - [x] `chop/v1` with `libm` 0.2.16.
   - [x] `vwap/v1` and `volume_sma/v1`.
   - [x] All 17 versioned [primitives](crates/strategies/src/primitives.rs) from §9.5.
-- [ ] **P1-5 · Step runtime (next).** Add the `Strategy` trait, anchoring, state hashing and `strategy_checkpoints` persistence with the restart rules of §24.1 decision 1.
-- [ ] **P1-6 · EMA/ATR on the step runtime.** Make EMA/ATR a compiled block with ring-buffer state and migrate `exchange_cli`, `paper_cli`, `paper_runtime` and `replay` to the common runtime. Keep `trace/v1` parity at zero.
+- [x] **P1-5 · Step runtime.** Added the [`Strategy` trait and common runtime](crates/strategies/src/runtime.rs), pinned anchors, canonical state hashing and [`strategy_checkpoints` persistence under the active lease](bin/roboperp-bot/src/strategy_runtime.rs). The MongoDB store uses replica-set transactions to fence writes and prune checkpoints atomically. Recovery takes the caller's last processed candle and original step inputs, and returns `not_ready` when the required history is missing.
+- [x] **P1-6 · EMA/ATR on the step runtime.** The [compiled EMA/ATR block](crates/strategies/src/ema_atr.rs) evaluates bounded rolling windows in exchange, paper and replay. Paper saves checkpoint state with its existing state file and exchange uses MongoDB. Tests cover bit-identical continuation after restart and the exclusion of future candles.
 
-Verification through P1-4 includes the [strategy tests](crates/strategies/tests/it/main.rs) for reference vectors, warmup, edge cases and batch and incremental bit identity, plus the [hostile-input corpus](xtask/src/corpus.rs). The latest `cargo xtask ci` passed with 43 strategy tests, 17 corpus cases and 20 of 20 SampleBot replay events matched.
+Verification includes [strategy tests](crates/strategies/tests/it/main.rs) for reference vectors, warmup and batch and incremental bit identity, [runtime tests](bin/roboperp-bot/tests/it/strategy_runtime.rs) for candle boundaries and checkpoint recovery, and the [hostile-input corpus](xtask/src/corpus.rs).
 
-P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-implementazione). The runtime integration and recording of strategy decisions are still open.
+P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-implementazione). Audit recording of strategy decisions is still open.
 
 ### Phase 2 — Lab MVP (compiled strategies only)
 
-- `--mode backtest` with dataset input, the §13.3 fill conventions and §13.4 reports. It reuses the existing event-driven paper runtime, made feed- and clock-injectable; there is no second evaluation loop.
-- Content-addressed historical datasets and a validator.
-- In-sample/out-of-sample ranges and locking.
-- Controller job invocation and a basic GUI (run, list, compare).
+- [x] **Shared event loop.** [`PaperSession`](bin/roboperp-bot/src/paper_session.rs) applies typed events and schedules timers for both stdin and historical feeds with an injected clock. The integration test compares actions, watchdog output and journal events from the two entry points.
+The existing [session test](bin/roboperp-bot/tests/it/main.rs#L4329) injects a signal. The [P2-7 comparison](bin/roboperp-bot/tests/it/backtest/parity.rs) covers signal generation. Keep the frozen SampleBot gap at zero throughout.
+
+| Item | Deliverable | Acceptance test |
+| --- | --- | --- |
+| P2-1 (done) | [Candle schema, canonical manifest and validator](crates/market-data/src/dataset.rs) shared with audit D6 | Reject tampering, duplicate bars, invalid OHLCV and missing streams. Detect gaps across UTC files. Round-trip a shared candle fixture. |
+| P2-2 (done) | [Historical scheduling](bin/roboperp-bot/src/paper_session/historical.rs) in the shared session | Pass all §13.3 collision, cutoff and future-data tests with an injected clock. |
+| P2-3 (done) | [Historical feed and quote generation](bin/roboperp-bot/src/paper_session/dataset.rs) | Identical inputs reproduce quotes. Thin books constrain fills. A later bar's range cannot affect an earlier entry. |
+| P2-4 (done) | [Local backtest CLI and common profile](README.md#offline-backtest) | Run EMA/ATR from an immutable dataset offline. Reject unsupported capabilities. Repeated runs match. |
+| P2-5 (done) | [Hyperliquid simulation profile](README.md#hyperliquid-simulation) | Verify fees, rounding, minimums and funding at settlement, including late delivery and missing evidence. |
+| P2-6 (done) | [Reports and experiment identity](README.md#backtest-reports) | Reconcile net results to journal and marked exposure, detect a changed assumption and benchmark resource use. |
+| P2-7 (done) | [End-to-end parity](README.md#paper-and-backtest-parity) | Feed identical candles, quotes, rates and clock events through paper and backtest without injected signals. Compare EMA/ATR decisions, actions, fills, funding, journal and final state hashes, including restart. Report the first mismatch. |
+| P2-8 (done) | [Locked experiments and robustness checks](README.md#locked-experiments) | Prevent premature holdout access, retain failed attempts and block qualification for insufficient evidence or reused holdouts. |
+| P2-9 (done) | [Lab job contract](README.md#lab-job-contract) and run/list/compare view | Match the CLI result by identity, flag incompatible comparisons and preserve lock visibility. The separate Lab project owns the UI. |
+
+P2-1 → P2-2 → P2-3 → P2-4 → P2-5 → P2-6 → P2-7 → P2-8 → P2-9. Audit D2 and D6 use the candle key in §24.1 decision 6. The CLI works independently of the controller.
 
 ### Phase 3 — `Regime Router 15m` compiled and evaluated
 
-- Resolve §17.1 ambiguities as parameters or decisions.
-- Implement as L3, using documented substitutes where capabilities are missing.
-- Evaluate in-sample/out-of-sample and walk-forward. **Decision gate:** continue investing in its execution capabilities only if the evidence justifies it.
+The compiled [Regime Router 15m](crates/strategies/src/regime_router.rs) is available in offline backtests and locked experiments. The [Phase 3 retrospective](research/regime-router-15m-evidence.md) evaluated it with static exits and protected IOC. Both validation windows underperformed flat cash. The sample and funding gates failed. The holdout remains reserved and execution extensions are deferred.
+
+Tier 1 already covers every indicator in §17. The router can proceed without Tier 2.
+
+- [x] Resolve §17.1 ambiguities as parameters or decisions.
+- [x] Implement as L3, using documented substitutes where capabilities are missing.
+- [x] Evaluate in-sample/out-of-sample and walk-forward. **Decision gate:** continue investing in its execution capabilities only if the evidence justifies it.
+
+#### Optional lab experiments with existing indicators
+
+Keep the built-in `EmaAtrPullback` and its frozen SampleBot trace unchanged. Once P2-8 is available, compare separately identified lab variants against that baseline. Change one entry filter per variant and keep exits, sizing, data, scored windows and execution assumptions fixed.
+
+| Suggested order | Filter | Question to test |
+|---|---|---|
+| First | ADX | Does requiring a minimum trend strength improve results after costs? |
+| First | CHOP | Does excluding sideways conditions reduce drawdown? |
+| First | Volume SMA (`relative`) | Does requiring above-average volume improve breakout results? |
+| Next | UTC-day VWAP | Does requiring long entries above VWAP and short entries below it improve results? |
+| Next | RSI | Does excluding extreme readings in the entry direction improve results? |
+
+Under §13.5, lock the timeframe, periods, thresholds and missing-value policy before validation. Use only closed candles. Report how many baseline signals each filter rejects, distinguish unavailable inputs from failed conditions, and compare trade count, net P&L and maximum drawdown by window and regime. Treat combinations as separate experiments.
 
 ### Phase 4 — Execution capabilities (ordered by lab evidence)
 
@@ -660,6 +730,7 @@ P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-
 ### Phase 6 — Tier 2 indicators
 
 - Added on demand from Phase 2 onwards, each with a locked specification and tests.
+- Suggested candidates by experiment are NATR for cross-market volatility comparisons, Donchian channels for multi-bar breakouts, efficiency ratio for directional persistence, Supertrend for trailing stops and Z-score for mean reversion. Use §9.4 for formulas and §18 for test coverage. For Donchian breakouts, compare the close with the previous channel to exclude the signal candle from its own threshold.
 
 ### Phase 7 — L2 rule DSL
 
@@ -670,7 +741,7 @@ P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-
 
 ### Phase 8 — Tier 3 perpetual data (optional)
 
-- Funding, open interest and basis series; `data.*` capabilities; funding in the lab fill model.
+- Funding, open interest and basis series as strategy inputs through `data.*` capabilities. Phase 2 covers funding accounting.
 
 ## 21. Definition of done
 
@@ -678,7 +749,7 @@ P1-1 supplies the types required by [AUDIT-PLAN PR-D6](AUDIT-PLAN.md#6-piano-di-
 
 - Tier 1 indicators and the §9.5 primitives, with reference, warmup, edge-case, bit-identity and hostile-input tests.
 - EMA/ATR runs through the common step runtime with unchanged descriptor hash and zero parity gap.
-- The lab runs deterministic backtests of compiled strategies on content-addressed datasets, with in-sample/out-of-sample, reports and identity hashes, invoked from the controller.
+- P2-1 through P2-9 meet their acceptance tests, including full paper replay and holdout isolation. The lab runs deterministic backtests of compiled strategies on content-addressed datasets, with in-sample/out-of-sample, reports and identity hashes, invoked from Lab.
 - The `Regime Router 15m` runs as compiled Rust in the lab, with documented substitutes and an evidence report.
 - Restart from a checkpoint is proven equal to an uninterrupted run.
 
@@ -747,11 +818,13 @@ These decisions are binding for Phases 1–2. Changing one needs a PR that updat
      - state hashes at checkpoints.
    - The comparator supports both versions. A v2 trace never claims parity with the `sampleBot` oracle.
 6. **Datasets.**
-   - **MVP format:** NDJSON, one file per `(market, timeframe, source, UTC day)`, plus a `manifest.json`. The manifest holds the sha256 of each file, the covered range, the source, the validator version and the detected gaps.
+   - **MVP format:** NDJSON, one file per `(market, timeframe, source, UTC day)`, plus a `manifest.json`. Additional timestamped streams use one file per market, stream, source and UTC day. The manifest holds the sha256 of each file, the covered range, the source, the validator version and the detected gaps.
    - **Dataset identity:** the sha256 of the canonical manifest.
    - **Storage location:** `datasets/`, gitignored, for local runs.
    - **Validator rules:** the same OHLC validation as `market-data`; finite values; `volume >= 0`; strictly increasing, contiguous `open_time` on the timeframe grid; gaps reported, never filled.
    - The audit plan's `audit_candles` (AUDIT-PLAN §4.1) uses the same record shape, so audited days can be exported as lab datasets.
+   - **Candle v1 contract:** [shared D6 fixture](crates/market-data/tests/fixtures/audit_candles.ndjson). The key is `(stream, open_time)`. The stream identifies network, product, market, source and timeframe. Timestamps are Unix milliseconds. The candle covers `[open_time, close_time)` and becomes available at `observed_at >= close_time`. OHLCV fields are exact decimal strings. The manifest labels observation times as measured or simulated.
+   - **Local workflow:** write one file per UTC opening date using `StreamId::filename`. Supply the intended range including warmup and the ordered dates present to `Manifest::build`. Save `canonical_bytes()` as `manifest.json` and pin `identity()` independently in the experiment. The dataset hash covers RFC 8785 JSON, including raw file hashes and gaps. `Manifest::verify` checks integrity even for incomplete datasets. `verify_paper` additionally requires continuous requested ranges and matching 5m settlement coverage. The optional [Hyperliquid manifest](crates/market-data/src/dataset/hyperliquid.rs) binds the fee tier, instrument rules and hourly settlement file digests to the same dataset identity. Omitting it preserves earlier candle-only identities.
    - Parquet can replace NDJSON later without changing the dataset identity rules.
 
 ### 24.2 Still open

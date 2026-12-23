@@ -4,15 +4,20 @@
 use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
 
 use domain::model::{Candle, Symbol, Timeframe};
+use domain::strategy::Readiness;
 use domain::Decimal;
 use exchange_port::{Fees, Provider};
 use hyperliquid::{HyperliquidAdapter, MarketDataState};
-use risk_engine::{AccountRiskLimits, Direction, RiskConfig, RiskSignal, StopLoss, TakeProfit};
+use risk_engine::{AccountRiskLimits, RiskConfig};
 use roboperp_bot::controller_http::{spawn_controller_server, ControllerRouter};
 use roboperp_bot::exchange_policy::validate_execution_costs;
 use roboperp_bot::qualification::{
     maintain_exchange, run_exchange_entry, Clock, ExchangeEntry, QualificationPersistence,
     QualificationScope, RunTracker, LEASE_TTL_MS,
+};
+use roboperp_bot::strategy_runtime::{
+    evaluate_ema_atr, EmaAtrCache, EmaAtrEvaluation, MongoStrategyCheckpoints,
+    StrategyExecutionSettings,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -85,20 +90,11 @@ impl StrategySettings {
         .map_err(|error| error.to_string())
     }
 
-    fn risk_signal(&self, signal: strategies::Signal, strategy: &EmaAtrPullback) -> RiskSignal {
-        RiskSignal {
-            id: signal.id,
-            market: signal.market,
-            direction: match signal.direction {
-                strategies::Direction::Long => Direction::Long,
-                strategies::Direction::Short => Direction::Short,
-            },
-            candle_open_time: signal.candle.open_time,
-            candle_close_time: signal.candle.close_time,
-            entry_interval_ms: strategy.entry_duration_ms(),
-            atr: Some(signal.indicators.atr),
-            stop_loss: StopLoss::Distance(signal.indicators.atr * self.stop_atr_multiple),
-            take_profit: self.take_profit_r.map(TakeProfit::RiskMultiple),
+    fn execution(&self) -> StrategyExecutionSettings {
+        StrategyExecutionSettings {
+            stop_atr_multiple: self.stop_atr_multiple,
+            target_r_multiple: self.take_profit_r,
+            ..StrategyExecutionSettings::default()
         }
     }
 }
@@ -148,6 +144,13 @@ impl CandleFeed {
 
     fn is_live(&self) -> bool {
         !self.rx.is_closed() && *self.state.borrow() == MarketDataState::Live
+    }
+
+    fn latest_closed(&self, now: i64) -> Option<i64> {
+        self.history
+            .range(..=now)
+            .next_back()
+            .map(|(&close, _)| close)
     }
 
     fn insert(&mut self, candle: Candle) -> Result<(), String> {
@@ -219,24 +222,26 @@ fn merge_missing_settings(stored: &mut Value, defaults: &Value) {
     }
 }
 
-fn signal_for(
+async fn signal_for(
     entry: &CandleFeed,
     trend: &CandleFeed,
     settings: &Settings,
     last_evaluated: Option<i64>,
     now: i64,
-) -> Result<Option<RiskSignal>, String> {
+    store: &MongoStrategyCheckpoints<'_, SystemClock>,
+    cache: &mut EmaAtrCache,
+) -> Result<Option<(i64, EmaAtrEvaluation)>, String> {
     if !entry.is_live() || !trend.is_live() {
         return Ok(None);
     }
-    let Some((&close, _)) = entry.history.last_key_value() else {
+    let Some(close) = entry.latest_closed(now) else {
         return Ok(None);
     };
     if last_evaluated.is_some_and(|previous| close <= previous) {
         return Ok(None);
     }
     let strategy = settings.strategy.build(&settings.market)?;
-    if close > now || now - close >= strategy.entry_duration_ms() {
+    if now - close >= strategy.entry_duration_ms() {
         return Ok(None);
     }
     let entry: Vec<_> = entry
@@ -249,10 +254,18 @@ fn signal_for(
         .range(..=close)
         .map(|(_, candle)| *candle)
         .collect();
-    Ok(strategy
-        .evaluate(&trend, &entry, now)
-        .map_err(|error| error.to_string())?
-        .map(|signal| settings.strategy.risk_signal(signal, &strategy)))
+    evaluate_ema_atr(
+        &strategy,
+        settings.strategy.execution(),
+        &trend,
+        &entry,
+        now,
+        store,
+        cache,
+    )
+    .await
+    .map(|evaluation| Some((close, evaluation)))
+    .map_err(|error| error.0)
 }
 
 /// Venue clock-skew evidence for operators: latest `venue - local` estimate,
@@ -312,6 +325,7 @@ async fn serve_exchange(
     watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_book_review = Instant::now();
     let mut last_evaluated = None;
+    let mut strategy_cache = EmaAtrCache::default();
     let mut position_open = false;
     let mut last_error = None;
     let clock = SystemClock;
@@ -321,6 +335,10 @@ async fn serve_exchange(
         let review = tokio::select! {
             result = &mut shutdown => {
                 result.map_err(|error| error.to_string())?;
+                let checkpoints = MongoStrategyCheckpoints {
+                    store, lease_id: &scope.scope_id(), owner: scope.owner, epoch: scope.epoch, clock: &clock,
+                };
+                strategy_cache.shutdown(&checkpoints).await.map_err(|error| error.0)?;
                 return Ok(());
             }
             _ = watchdog.tick() => {
@@ -422,26 +440,49 @@ async fn serve_exchange(
         }
         publish(store, controller, scope.bot, status, now).await?;
         if ready && !controller.operator_paused() {
-            match signal_for(&entry, &trend, &active, last_evaluated, now) {
-                Ok(Some(signal)) if !controller.operator_paused() => {
-                    let mut tracker = RunTracker::default();
-                    let entry = ExchangeEntry {
-                        signal: &signal,
-                        config: &active.risk,
-                        capital: active.capital,
-                        portfolio_limits: active.portfolio_limits,
-                        entries_paused: controller.operator_paused(),
-                        operator_paused: Some(&|| controller.operator_paused()),
-                    };
-                    if let Err(error) =
-                        run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
-                            .await
-                    {
-                        eprintln!("exchange entry cycle: {error}");
+            let checkpoints = MongoStrategyCheckpoints {
+                store,
+                lease_id: &scope_id,
+                owner: scope.owner,
+                epoch: scope.epoch,
+                clock: &clock,
+            };
+            match signal_for(
+                &entry,
+                &trend,
+                &active,
+                last_evaluated,
+                now,
+                &checkpoints,
+                &mut strategy_cache,
+            )
+            .await
+            {
+                Ok(Some((close, evaluation))) => {
+                    if evaluation.readiness == Readiness::Ready {
+                        last_evaluated = Some(close);
                     }
-                    last_evaluated = Some(signal.candle_close_time);
+                    if let Some(signal) =
+                        evaluation.signal.filter(|_| !controller.operator_paused())
+                    {
+                        let mut tracker = RunTracker::default();
+                        let entry = ExchangeEntry {
+                            signal: &signal,
+                            config: &active.risk,
+                            capital: active.capital,
+                            portfolio_limits: active.portfolio_limits,
+                            entries_paused: controller.operator_paused(),
+                            operator_paused: Some(&|| controller.operator_paused()),
+                        };
+                        if let Err(error) =
+                            run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
+                                .await
+                        {
+                            eprintln!("exchange entry cycle: {error}");
+                        }
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => eprintln!("exchange strategy pending: {error}"),
             }
         }
@@ -671,6 +712,12 @@ mod tests {
                 .map(|(_, candle)| (candle.close_time, candle.volume)),
             Some((1_800_000, Some(candle.volume.as_f64())))
         );
+        let mut future = candle.clone();
+        future.open_time = candle.close_time;
+        future.close_time = Timestamp(2_700_000);
+        feed.insert(future)?;
+        assert_eq!(feed.latest_closed(1_800_000), Some(1_800_000));
+        assert_eq!(feed.latest_closed(1_799_999), None);
         candle.close_time = Timestamp(1_799_998);
         assert!(feed.insert(candle).is_err());
         Ok(())

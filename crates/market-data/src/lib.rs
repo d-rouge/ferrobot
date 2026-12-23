@@ -18,6 +18,8 @@
 //! reference bit-for-bit (`ARCHITECTURE.md` §8). The MongoDB-backed store and
 //! lease operations are the adapter layer.
 
+pub mod dataset;
+
 use core::fmt;
 use core::fmt::Write as _;
 

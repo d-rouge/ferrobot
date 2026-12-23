@@ -144,6 +144,34 @@ impl EmaAtrPullback {
         self.entry_duration_ms
     }
 
+    pub fn market(&self) -> &str {
+        &self.market
+    }
+
+    pub fn parameters(&self) -> EmaAtrParameters {
+        self.parameters
+    }
+
+    /// One extra entry candle is needed for the previous EMA and the first TR.
+    pub fn minimum_history(&self) -> (usize, usize) {
+        let entry = self
+            .parameters
+            .signal_period
+            .max(self.parameters.atr_period) as usize
+            + 1;
+        (entry, self.parameters.slow_period as usize)
+    }
+
+    pub fn validate_history(
+        &self,
+        trend: &[Candle],
+        entry: &[Candle],
+        now: i64,
+    ) -> Result<(), StrategyError> {
+        validate_candles(trend, self.trend_duration_ms, now)?;
+        validate_candles(entry, self.entry_duration_ms, now)
+    }
+
     /// Evaluate and return only the signal, if any.
     pub fn evaluate(
         &self,
@@ -161,16 +189,19 @@ impl EmaAtrPullback {
         signal: &[Candle],
         now: i64,
     ) -> Result<Analysis, StrategyError> {
-        validate_candles(trend, self.trend_duration_ms, now)?;
-        validate_candles(signal, self.entry_duration_ms, now)?;
+        self.validate_history(trend, signal, now)?;
+        self.analyze_window(trend, signal, now)
+    }
 
+    pub(crate) fn analyze_window(
+        &self,
+        trend: &[Candle],
+        signal: &[Candle],
+        now: i64,
+    ) -> Result<Analysis, StrategyError> {
         let mut values = empty_analysis(trend, signal);
-        let entry_minimum = self
-            .parameters
-            .signal_period
-            .max(self.parameters.atr_period) as usize
-            + 1;
-        if trend.len() < self.parameters.slow_period as usize || signal.len() < entry_minimum {
+        let (entry_minimum, trend_minimum) = self.minimum_history();
+        if trend.len() < trend_minimum || signal.len() < entry_minimum {
             return Ok(values);
         }
 
@@ -314,6 +345,12 @@ impl EmaAtrPullback {
         ) else {
             return Ok(values);
         };
+        if ![fast, slow, current_ema, previous_ema, current_atr]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(StrategyError::new("Non-finite EMA/ATR update"));
+        }
         if current_atr <= 0.0 {
             return Ok(values);
         }
@@ -409,6 +446,7 @@ pub(crate) fn validate_candles(
             && candle.open_time % duration == 0
             && candle.open_time.checked_add(duration) == Some(candle.close_time)
             && candle.close_time <= now
+            && candle.volume.is_none_or(|v| v.is_finite() && v >= 0.0)
             && candle.open.is_finite()
             && candle.open > 0.0
             && candle.high.is_finite()

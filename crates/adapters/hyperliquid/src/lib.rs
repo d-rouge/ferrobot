@@ -96,6 +96,25 @@ pub fn client_order_id(value: &str) -> String {
     format!("0x{}", &hex[..32])
 }
 
+/// Use the same perpetual tick table as the execution adapter, without
+/// constructing a connection. Bids round down and asks round up.
+pub fn perp_book_price(
+    price: domain::Decimal,
+    size_decimals: u8,
+    ask: bool,
+) -> Option<domain::Decimal> {
+    use hypersdk::hypercore::{types::Side, PriceTick};
+    if size_decimals > 6 || price <= domain::Decimal::ZERO {
+        return None;
+    }
+    if price >= domain::Decimal::from(10_000) {
+        return Some(if ask { price.ceil() } else { price.floor() });
+    }
+    PriceTick::for_perp(size_decimals.into())
+        .round_by_side(if ask { Side::Ask } else { Side::Bid }, price, true)
+        .filter(|value| *value > domain::Decimal::ZERO)
+}
+
 /// The protected order price, rounded to the venue's price precision
 /// (floor for a LONG, ceil for a SHORT).
 pub fn order_price(
