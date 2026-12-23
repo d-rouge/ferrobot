@@ -466,3 +466,55 @@ fn legacy_documents_are_normalized_into_the_audit_input() {
     assert_eq!(bundle["schema"], "daily-audit/v1");
     assert_eq!(check(&bundle, "C14")["state"], "pass");
 }
+
+#[test]
+fn example_fixture_contains_the_planted_findings() {
+    let bundle: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/audit/example/bundle.json"
+    ))
+    .unwrap();
+    assert_eq!(bundle["schema"], "daily-audit/v1");
+    assert_eq!(bundle["verdict"]["status"], "non_determinabile");
+    assert_eq!(check(&bundle, "C08")["state"], "warn");
+    assert!(check(&bundle, "C08")["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| {
+            row["event_id"] == "stop-trade:CLOSE"
+                && row["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue == "missing_exit_price_source")
+        }));
+    assert_eq!(check(&bundle, "C10")["state"], "warn");
+    assert!(check(&bundle, "C10")["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| {
+            row["event_id"] == "stop-trade:OPEN"
+                && row["check"] == "entry_slippage"
+                && row["actual_bps"] == "10.000"
+                && row["assumed_bps"] == "2"
+        }));
+    let target = bundle["trades"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trade| trade["trade_id"] == "target-trade")
+        .unwrap();
+    assert_eq!(target["exit_reason"], "TARGET");
+    assert_eq!(target["exit_checks"][0]["path_consistent"], true);
+    assert_eq!(bundle["completeness"]["audit_log"]["available"], false);
+    assert_eq!(
+        bundle["completeness"]["sources"]["market_candles"]["read"],
+        false
+    );
+    assert!(bundle["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "C01" && check["state"] == "not_evaluable"));
+}

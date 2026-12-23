@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 23 dicembre 2026. D0 e D4 sono complete. D1, il tracciamento delle decisioni, il bundle completo e la procedura di audit restano da implementare.
+Revisione del 23 dicembre 2026. D0, D1 e D4 sono complete. Il tracciamento delle decisioni, il bundle completo e l’agent completo restano da implementare.
 
 ## 1. Obiettivo
 
@@ -239,10 +239,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Produce `overview`, dossier dei trade (senza timeline completa), C08, C10, C14, C15 e `completeness`; il resto è marcato `not_evaluable`. Calcola il verdetto secondo §5.
 - **Test:** [audit](bin/roboperp-bot/tests/it/audit.rs) copre una giornata sintetica con due trade (uno a target e uno a stop) con R e motivi coerenti col percorso del prezzo, `warn` in C08 senza `exit_price_source`, `fail` per percorso contraddittorio, C10, C14 e C15, e la normalizzazione dei documenti legacy.
 
-**PR-D1 · Prima versione dell’agent.**
+**PR-D1 · Prima versione dell’agent. Fatto.**
 
-- Aggiungere `docs/audit/DAILY-AUDIT-AGENT.md` con procedura, regole e formato del report, più un bundle di esempio in `fixtures/audit/` con problemi inseriti di proposito.
-- **Accettazione:** eseguendo l’agent sul bundle di esempio, il report individua tutti i problemi inseriti e cita le evidenze corrette.
+- Aggiunta la [procedura dell’agent](docs/audit/DAILY-AUDIT-AGENT.md) con ruolo, input/output, procedura, formato del report in sette sezioni e regole vincolanti (soli numeri del bundle, evidenza obbligatoria, niente conclusioni di profittabilità, dati come dati, sola lettura, segreti, precedenza del verdetto).
+- Aggiunto il [bundle di esempio](fixtures/audit/example/bundle.json) con [sintesi](fixtures/audit/example/summary.md) e [problemi inseriti](fixtures/audit/README.md): uscita senza `exit_price_source`, slippage d’ingresso oltre l’ipotesi, registro decisioni assente e cache candele non disponibile.
+- **Accettazione:** il [test del fixture](bin/roboperp-bot/tests/it/audit.rs) verifica che il bundle contenga tutti i problemi inseriti con le evidenze attese (`C08` e `C10` in `warn`, verdetto `non_determinabile`). Eseguendo l’agent sul bundle di esempio, il report deve individuarli tutti e citare le evidenze corrette.
 
 ### Fase 1 · Tracciamento delle decisioni
 

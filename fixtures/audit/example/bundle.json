@@ -1,0 +1,627 @@
+{
+  "schema": "daily-audit/v1",
+  "generated_at_ms": 1800090000000,
+  "bot": "audit-example",
+  "network": "testnet",
+  "mode": "paper",
+  "market": "BTC",
+  "calendar_day_utc": "2027-01-15",
+  "window": {
+    "from": 1800000000000,
+    "to": 1800086400000,
+    "semantics": "[from, to)"
+  },
+  "verdict": {
+    "status": "non_determinabile",
+    "reasons": [
+      "not evaluable checks: C01, C02, C03, C04, C05, C06, C07, C11, C12, C13"
+    ],
+    "failing": [],
+    "not_evaluable": [
+      "C01",
+      "C02",
+      "C03",
+      "C04",
+      "C05",
+      "C06",
+      "C07",
+      "C11",
+      "C12",
+      "C13"
+    ],
+    "warnings": [
+      "C08",
+      "C10"
+    ]
+  },
+  "completeness": {
+    "sources": {
+      "bot": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "capital_allocations": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "intents": {
+        "read": true,
+        "count": 2,
+        "detail": "safety_states/execution_leases"
+      },
+      "journal": {
+        "read": true,
+        "count": 4,
+        "detail": "risk_states/execution_leases"
+      },
+      "market_candles": {
+        "read": false,
+        "count": 0,
+        "detail": "rolling cache unavailable; trigger candles are carried by the journal"
+      },
+      "risk_state": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "safety_state": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      }
+    },
+    "journal_events_total": 4,
+    "journal_events_in_window": 4,
+    "journal_duplicate_ids": [],
+    "seq_range": null,
+    "audit_log": {
+      "available": false,
+      "reason": "decision audit tracking is not implemented yet (PR-D2..D7)",
+      "gap_count": 0
+    },
+    "gaps": [],
+    "missing_exit_provenance": 1,
+    "missing_candles": 0,
+    "risk_state_present": true,
+    "safety_state_present": true,
+    "tracking_started": false
+  },
+  "overview": {
+    "opening_balance": "1000",
+    "closing_balance": "1004.5974",
+    "opening_equity": "1000",
+    "closing_equity": "1004.5974",
+    "realized_gross": "5.0",
+    "realized_pnl": "4.5974",
+    "fees": "0.20260",
+    "funding": "0.2",
+    "unrealized_pnl": "0",
+    "day_pnl": "4.5974",
+    "trades": {
+      "opened": 2,
+      "closed": 2,
+      "wins": 1,
+      "losses": 1,
+      "mean_r": "0.4799338775510204081632653061",
+      "total": 2
+    },
+    "signals": {
+      "generated": null,
+      "executed": 2,
+      "blocked": null,
+      "blocked_by_reason": null,
+      "note": "strategy and risk block reasons require PR-D6"
+    },
+    "daily_loss_limit": "10.00",
+    "daily_loss_used": "0",
+    "daily_loss_fraction_used": "0",
+    "max_daily_trades": 6,
+    "readiness": {
+      "available": false,
+      "reason": "readiness history requires PR-D5/D7",
+      "last_snapshot": null
+    },
+    "exit_events": 2
+  },
+  "checks": [
+    {
+      "id": "C01",
+      "name": "Evaluation coverage",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires audit tracking (PR-D6) and saved candles (PR-D3)"
+    },
+    {
+      "id": "C02",
+      "name": "Strategy conformance",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires saved StepInput/Decision records (PR-D6/D9)"
+    },
+    {
+      "id": "C03",
+      "name": "Risk conformance",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires saved review inputs (PR-D6/D9)"
+    },
+    {
+      "id": "C04",
+      "name": "Entry admission",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires readiness and pause history (PR-D5/D7/D8)"
+    },
+    {
+      "id": "C05",
+      "name": "Daily and account limits",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires audit tracking and historical readiness (PR-D5..D8)"
+    },
+    {
+      "id": "C06",
+      "name": "Protection lifecycle",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires order and protection tracking (PR-D7/D8)"
+    },
+    {
+      "id": "C07",
+      "name": "Ambiguous outcomes",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires intent transitions and order outcomes (PR-D7/D8)"
+    },
+    {
+      "id": "C08",
+      "name": "Exit coherence",
+      "applicable": true,
+      "state": "warn",
+      "coverage": {
+        "evaluated": 1,
+        "required": 2,
+        "complete": true
+      },
+      "thresholds": {
+        "requires_exit_price_source": true,
+        "requires_trigger_candle_for": "trade_ohlc"
+      },
+      "evidence": [
+        {
+          "event_id": "stop-trade:CLOSE",
+          "reason": "STOP",
+          "exit_price_source": "missing",
+          "path_consistent": true,
+          "path_evidence": "candle 1800002700000 low=94.8 high=100 stop=95.1",
+          "issues": [
+            "missing_exit_price_source"
+          ],
+          "contradictions": []
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C09",
+      "name": "End-of-day venue reconciliation",
+      "applicable": false,
+      "state": "not_applicable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "exchange-only check; excluded in paper mode"
+    },
+    {
+      "id": "C10",
+      "name": "Cost assumptions",
+      "applicable": true,
+      "state": "warn",
+      "coverage": {
+        "evaluated": 4,
+        "required": 4,
+        "complete": true
+      },
+      "thresholds": {
+        "fee_bps": "5",
+        "slippage_bps": "2"
+      },
+      "evidence": [
+        {
+          "event_id": "stop-trade:OPEN",
+          "check": "entry_slippage",
+          "actual_bps": "10.000",
+          "assumed_bps": "2"
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C11",
+      "name": "Market data quality",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires connectivity, quote age and fallback history (PR-D7/D8)"
+    },
+    {
+      "id": "C12",
+      "name": "Audit tracking completeness",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires audit_log sequence tracking (PR-D2/D3/D5/D8)"
+    },
+    {
+      "id": "C13",
+      "name": "Configuration changes",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "requires durable command and config history (PR-D5/D8)"
+    },
+    {
+      "id": "C14",
+      "name": "Mode consistency",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 1,
+        "required": 1,
+        "complete": true
+      },
+      "thresholds": {
+        "expected_mode": "paper",
+        "expected_network": "testnet"
+      },
+      "evidence": [
+        {
+          "source": "description",
+          "execution": "hyperliquid testnet paper simulation",
+          "market": "BTC perpetual",
+          "network": "Testnet"
+        },
+        {
+          "source": "journal:target-trade:OPEN",
+          "mode": "paper"
+        },
+        {
+          "source": "journal:target-trade:CLOSE",
+          "mode": "paper"
+        },
+        {
+          "source": "journal:stop-trade:OPEN",
+          "mode": "paper"
+        },
+        {
+          "source": "journal:stop-trade:CLOSE",
+          "mode": "paper"
+        },
+        {
+          "source": "intent:intent-target-trade",
+          "mode": "paper"
+        },
+        {
+          "source": "intent:intent-stop-trade",
+          "mode": "paper"
+        },
+        {
+          "source": "bot_settings",
+          "mode": "paper"
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C15",
+      "name": "Trade risk budget",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 2,
+        "required": 2,
+        "complete": true
+      },
+      "thresholds": {
+        "rule": "loss <= approved_trade_budget"
+      },
+      "evidence": [],
+      "reason": null
+    }
+  ],
+  "conformance": {
+    "status": "not_evaluable",
+    "reason": "strategy and risk re-evaluation required saved inputs (PR-D6/D9)",
+    "strategy": {
+      "evaluated": 0,
+      "matching": 0,
+      "divergent": 0,
+      "coverage": "none"
+    },
+    "risk": {
+      "evaluated": 0,
+      "matching": 0,
+      "divergent": 0,
+      "coverage": "none"
+    }
+  },
+  "trades": [
+    {
+      "trade_id": "stop-trade",
+      "market": "BTC",
+      "direction": "LONG",
+      "opened_at": 1800002000000,
+      "closed_at": 1800003000000,
+      "entry": {
+        "event_id": "stop-trade:OPEN",
+        "price": "100.1",
+        "quantity": "1",
+        "stop": "95.1",
+        "target": "110.1",
+        "fee": "0.05005",
+        "quote_bid": "99.99",
+        "quote_ask": "100",
+        "quote_timestamp": 1800001999990,
+        "slippage_price": "0.1",
+        "slippage_bps": "10.000",
+        "slippage_within_assumption": false,
+        "signal_candle_time": 1800001400000
+      },
+      "planned": {
+        "intent_id": "intent-stop-trade",
+        "signal_id": "signal-stop-trade",
+        "price": "100.1",
+        "quantity": "1",
+        "stop": "95.1",
+        "target": "110.1",
+        "approved_trade_budget": "6",
+        "state": "PROTECTED",
+        "filled_price": "100.1",
+        "filled_quantity": "1",
+        "filled_fee": "0.05"
+      },
+      "approved_trade_budget": "6",
+      "exits": [
+        {
+          "event_id": "stop-trade:CLOSE",
+          "timestamp": 1800003000000,
+          "type": "CLOSE",
+          "price": "95.1",
+          "quantity": "1",
+          "fee": "0.04755",
+          "realized_pnl": "-5.2976",
+          "funding": "0.2",
+          "reason": "STOP",
+          "exit_price_source": null,
+          "has_trigger_candle": true,
+          "funding_unavailable": false,
+          "candle_unavailable": false
+        }
+      ],
+      "exit_checks": [
+        {
+          "event_id": "stop-trade:CLOSE",
+          "reason": "STOP",
+          "exit_price_source": "missing",
+          "path_consistent": true,
+          "path_evidence": "candle 1800002700000 low=94.8 high=100 stop=95.1",
+          "issues": [
+            "missing_exit_price_source"
+          ],
+          "contradictions": []
+        }
+      ],
+      "exit_reason": "STOP",
+      "closed": true,
+      "funding": "0.2",
+      "fees": "0.09760",
+      "gross_realized": "-5.0",
+      "net_pnl": "-5.2976",
+      "initial_risk": "5.0",
+      "r": "-1.05952",
+      "result": {
+        "status": "closed",
+        "exit_reason": "STOP",
+        "net_pnl": "-5.2976",
+        "r": "-1.05952",
+        "budget": "6",
+        "loss": "5.2976"
+      },
+      "timeline_available": false
+    },
+    {
+      "trade_id": "target-trade",
+      "market": "BTC",
+      "direction": "LONG",
+      "opened_at": 1800000100000,
+      "closed_at": 1800001000000,
+      "entry": {
+        "event_id": "target-trade:OPEN",
+        "price": "100",
+        "quantity": "1",
+        "stop": "95.1",
+        "target": "110.1",
+        "fee": "0.05",
+        "quote_bid": "99.99",
+        "quote_ask": "100",
+        "quote_timestamp": 1800000099990,
+        "slippage_price": "0",
+        "slippage_bps": "0",
+        "slippage_within_assumption": true,
+        "signal_candle_time": 1799999500000
+      },
+      "planned": {
+        "intent_id": "intent-target-trade",
+        "signal_id": "signal-target-trade",
+        "price": "100",
+        "quantity": "1",
+        "stop": "95.1",
+        "target": "110.1",
+        "approved_trade_budget": "5",
+        "state": "PROTECTED",
+        "filled_price": "100",
+        "filled_quantity": "1",
+        "filled_fee": "0.05"
+      },
+      "approved_trade_budget": "5",
+      "exits": [
+        {
+          "event_id": "target-trade:CLOSE",
+          "timestamp": 1800001000000,
+          "type": "CLOSE",
+          "price": "110",
+          "quantity": "1",
+          "fee": "0.055",
+          "realized_pnl": "9.895",
+          "funding": null,
+          "reason": "TARGET",
+          "exit_price_source": "trade_ohlc",
+          "has_trigger_candle": true,
+          "funding_unavailable": false,
+          "candle_unavailable": false
+        }
+      ],
+      "exit_checks": [
+        {
+          "event_id": "target-trade:CLOSE",
+          "reason": "TARGET",
+          "exit_price_source": "trade_ohlc",
+          "path_consistent": true,
+          "path_evidence": "candle 1800000700000 low=100 high=111 target=110.1",
+          "issues": [],
+          "contradictions": []
+        }
+      ],
+      "exit_reason": "TARGET",
+      "closed": true,
+      "funding": "0",
+      "fees": "0.105",
+      "gross_realized": "10",
+      "net_pnl": "9.895",
+      "initial_risk": "4.9",
+      "r": "2.0193877551020408163265306122",
+      "result": {
+        "status": "closed",
+        "exit_reason": "TARGET",
+        "net_pnl": "9.895",
+        "r": "2.0193877551020408163265306122",
+        "budget": "5",
+        "loss": "0"
+      },
+      "timeline_available": false
+    }
+  ],
+  "missed": [],
+  "operations": {
+    "status": "not_evaluable",
+    "reason": "operational events and latency tracking require PR-D7/D8",
+    "errors": [],
+    "ambiguous_orders": [],
+    "reconnects": [],
+    "http_fallbacks": [],
+    "latencies": null
+  },
+  "config": {
+    "active": {
+      "market": "BTC",
+      "network": "testnet",
+      "mode": "paper",
+      "fee_bps": "5",
+      "slippage_bps": "2",
+      "exit_slippage_bps": "2",
+      "max_daily_loss": "0.01",
+      "max_daily_trades": 6,
+      "paper_capital_usd": "1000",
+      "description_execution": "Hyperliquid testnet paper simulation",
+      "description": {
+        "market": "BTC perpetual",
+        "venue": "Hyperliquid",
+        "network": "Testnet",
+        "execution": "Hyperliquid testnet paper simulation",
+        "summary": "Simulates protected IOC orders in paper mode.",
+        "details": "No orders are sent to the exchange and no API agent signs orders."
+      }
+    },
+    "changes": null,
+    "binary_version": "0.1.0",
+    "policy_version": "perpetual-bot-risk/v1",
+    "changes_reason": "configuration change history requires PR-D5/D8"
+  },
+  "history": {
+    "available": false,
+    "reason": "historical bundle comparison requires PR-D10"
+  }
+}
