@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0, PR-D1 and PR-D2** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D3** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations and cached candles in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -74,11 +74,16 @@ C08, C10, C14, C15 and completeness; the remaining checks stay
 The [audit crate](crates/audit/src/lib.rs) provides the record envelope and
 types, `AuditSink`, `MemorySink` and the bounded NDJSON spool with persistent
 saturation recovery via `AuditGap`.
+[AuditStore](crates/telemetry/src/mongo/audit_store.rs) persists immutable
+records and closed candles under an active lease on a MongoDB replica set.
+The last committed sequence per scope is the durable cursor. The current
+owner can recover older unconfirmed records into `audit_late` without
+advancing that cursor.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Run D3 → D5 (durable storage in `telemetry` and the
-   recorder in the binary). Use the P2-1 candle contract for D6. D6 captures
+1. **Audit tracking.** Implement D5 (the recorder in the binary).
+   Use the P2-1 candle contract for D6. D6 captures
    strategy state and inputs for historical replay. D8a covers exchange
    reconciliation. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
@@ -481,12 +486,14 @@ cargo xtask corpus      # run the hostile-input sweep
 cargo xtask regen       # regenerate both traces (needs ../algo-trading/sampleBot built)
 ```
 
-The reservation, fencing and takeover tests need an isolated local MongoDB
+The audit persistence, reservation, fencing and takeover tests need an isolated local MongoDB
 replica set and run separately:
 
 ```bash
 MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_risk_test?replicaSet=rs' \
-  cargo test --locked --offline -p roboperp-bot --test it -- --ignored
+  cargo test --locked --offline -p roboperp-bot --test it -- --ignored --test-threads=1
+MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_audit_test?replicaSet=rs' \
+  cargo test --locked --offline -p telemetry --test it -- --ignored
 ```
 
 The trace schema (`trace/v1`) is defined as `serde` types in

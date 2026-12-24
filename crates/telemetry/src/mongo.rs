@@ -14,6 +14,8 @@ use mongodb::{Client, ClientSession, IndexModel};
 
 use crate::BotLogEntry;
 
+mod audit_store;
+pub use audit_store::{AuditAppend, AuditStore};
 mod strategy_checkpoints;
 
 const RISK_STATES: &str = "risk_states";

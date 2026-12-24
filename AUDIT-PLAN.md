@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 24 dicembre 2026. D0, D1, D2 e D4 sono complete. Persistenza e recorder (D3/D5), decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
+Revisione del 24 dicembre 2026. D0–D4 sono complete. Recorder (D5), decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
 
 ## 1. Obiettivo
 
@@ -254,17 +254,18 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Spool NDJSON durevole limitato per record e byte, con file di stato laterale. Dopo saturazione e riavvio `take_recovery_gap` restituisce una sola volta l’intervallo incerto come `AuditGapRecord`.
 - **Test:** [integrazione](crates/audit/tests/it/main.rs) per round-trip di tutte le varianti, ordine dopo riapertura, saturazione per record e byte con `AuditGap` unico dopo il riavvio, sink in memoria e input ostili; [corpus](xtask/src/corpus.rs) aggiornato con JSON troncato, stringa enorme e spool troncato.
 
-**PR-D3 · Persistenza in `telemetry`.** Collezioni `audit_log` e `audit_candles` con write concern `majority`, indici unici e nessuna API di update o delete. Test con MongoDB reale tramite `MONGODB_URI`:
+**PR-D3 · Persistenza in `telemetry`. Fatto.** [AuditStore](crates/telemetry/src/mongo/audit_store.rs) scrive in transazioni MongoDB con write concern `majority`. Le collezioni `audit_log` e `audit_candles` hanno indici unici su `(scope, seq)` e `(stream, open_time)`, senza TTL né API di modifica o cancellazione.
 
-- un `seq` duplicato viene respinto;
-- un retry identico dopo ack perso è idempotente, un contenuto discordante viene respinto e il cambio di lease impedisce scritture dal vecchio writer.
+- L’ultima sequenza confermata per scope è il cursore durevole. La transazione verifica proprietario, epoch e scadenza con l’orologio del server e scrive sullo stesso documento del lease per rilevare i cambi di proprietario concorrenti.
+- Il nuovo writer può recuperare in `audit_late` i record non confermati di epoch precedenti. Un retry identico di un record già confermato rimane idempotente anche dopo il cambio di lease.
+- [Test su replica set](crates/telemetry/tests/it/main.rs) con `MONGODB_URI` per indici, riavvio, retry, conflitti, sequenze, cambio di lease e candele della fixture condivisa.
 
 **PR-D4 · Serializzazione degli input di rischio.** Aggiungere `Serialize` a `EntryReview`, `ExitReview`, `RiskSignal`, `RiskQuote` e `RiskState`. **Fatto:** `EntryReview`, `ExitReview` e `OpenRiskPosition` sono serializzabili, e `serde_json` usa `float_roundtrip` perché un `f64` riletto da JSON sia identico all'originale. [Test](crates/risk-engine/tests/it/main.rs#L708)
 
 - **Test:** la decisione ricalcolata da un input serializzato e poi deserializzato è identica all’originale.
 - Questa PR non cambia comportamento né la traccia di parità.
 
-**PR-D5 · Recorder nel binario.** Recorder con orologio iniettato, spool e policy di guasto; motivo di readiness `audit_unavailable`; record `Startup`, `OperatorCommand` e `ConfigChanged`. Test:
+**PR-D5 · Recorder nel binario.** Usare `AuditStore::lease_id` con il riferimento account opaco e assegnare con `with_record_id` un ID stabile che distingua anche account ed epoch, perché il costruttore D2 non li include nell’ID predefinito. Recorder con orologio iniettato, spool e policy di guasto; motivo di readiness `audit_unavailable`; record `Startup`, `OperatorCommand` e `ConfigChanged`. Test:
 
 - con MongoDB non disponibile una protezione procede e il record finisce nello spool;
 - con doppio guasto e riavvio senza chiusura le entry restano sospese fino al ripristino, la protezione procede e il bundle segnala la lacuna anche senza salti numerici.

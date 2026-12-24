@@ -1,0 +1,226 @@
+//! Immutable audit evidence. The indexed log tail is the durable cursor, so a
+//! crash cannot leave a separate counter ahead of (or behind) the last insert.
+
+use audit::{AuditRecord, AuditScope};
+use domain::trace::Mode;
+use market_data::dataset::CandleRecord;
+use mongodb::bson::{self, doc, Document};
+use mongodb::options::{IndexOptions, ReadConcern, WriteConcern};
+use mongodb::{ClientSession, IndexModel};
+
+use super::{error, LeaseRecord, MongoStore, StoreError, EXECUTION_LEASES};
+
+const LOG: &str = "audit_log";
+const LATE: &str = "audit_late";
+const CANDLES: &str = "audit_candles";
+
+pub struct AuditStore<'a>(&'a MongoStore);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuditAppend {
+    Committed,
+    /// Recovered by the current owner from a previous epoch. Does not
+    /// consume a sequence in the live log.
+    Late,
+}
+
+impl MongoStore {
+    /// Require the unique indexes before exposing any append operation.
+    pub async fn audit_store(&self) -> Result<AuditStore<'_>, StoreError> {
+        for (name, keys) in [
+            (LOG, doc! { "scope": 1, "seq": 1 }),
+            (CANDLES, doc! { "stream": 1, "open_time": 1 }),
+        ] {
+            self.majority_collection::<Document>(name)
+                .create_index(
+                    IndexModel::builder()
+                        .keys(keys)
+                        .options(IndexOptions::builder().unique(true).build())
+                        .build(),
+                )
+                .await?;
+        }
+        Ok(AuditStore(self))
+    }
+}
+
+fn scope_key(scope: &AuditScope) -> Result<Document, StoreError> {
+    scope.validate().map_err(|e| StoreError(e.0))?;
+    bson::to_document(scope).map_err(|_| error("invalid audit scope"))
+}
+
+fn sequence(tail: Option<Document>) -> Result<u64, StoreError> {
+    match tail {
+        None => Ok(0),
+        Some(row) => row
+            .get_i64("seq")
+            .ok()
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| error("invalid audit cursor")),
+    }
+}
+
+impl AuditStore<'_> {
+    /// Zero means an empty scope. Append rechecks this value under the lease.
+    pub async fn cursor(&self, scope: &AuditScope) -> Result<u64, StoreError> {
+        sequence(
+            self.0
+                .database
+                .collection::<Document>(LOG)
+                .find_one(doc! {"scope": scope_key(scope)?})
+                .read_concern(ReadConcern::majority())
+                .sort(doc! {"seq": -1})
+                .projection(doc! {"seq": 1})
+                .await?,
+        )
+    }
+
+    /// Key for MongoStore::acquire_lease. Only use the opaque account reference.
+    pub fn lease_id(scope: &AuditScope) -> Result<String, StoreError> {
+        scope.validate().map_err(|e| StoreError(e.0))?;
+        let mode = match scope.mode {
+            Mode::Paper => "paper",
+            Mode::Exchange => "exchange",
+        };
+        Ok(format!(
+            "{}:{}:{}:{mode}:{}",
+            scope.bot, scope.network, scope.market, scope.account_ref
+        ))
+    }
+
+    async fn fence(
+        &self,
+        scope: &AuditScope,
+        lease: &LeaseRecord,
+    ) -> Result<ClientSession, StoreError> {
+        let id = Self::lease_id(scope)?;
+        if lease.lease_id != id || lease.owner.is_empty() {
+            return Err(error("audit lease scope mismatch"));
+        }
+        let epoch = i64::try_from(lease.epoch).map_err(|_| error("lease epoch overflow"))?;
+        let mut session = self.0._client.start_session().await?;
+        session
+            .start_transaction()
+            .write_concern(WriteConcern::majority())
+            .await?;
+        // A read alone would allow a concurrent takeover under snapshot
+        // isolation. Write the same lease document and use the server clock.
+        let result = self
+            .0
+            .database
+            .collection::<Document>(EXECUTION_LEASES)
+            .update_one(
+                doc! {
+                    "_id": id, "owner": &lease.owner, "epoch": epoch,
+                    "$expr": {"$gt": ["$expiresAt", "$$NOW"]},
+                },
+                doc! {"$inc": {"auditRevision": 1_i64}},
+            )
+            .session(&mut session)
+            .await?;
+        if result.matched_count != 1 {
+            session.abort_transaction().await?;
+            return Err(error("audit requires active lease"));
+        }
+        Ok(session)
+    }
+
+    /// Record IDs must be unique across accounts and epochs, including
+    /// recovered spool entries. Use AuditRecord::with_record_id when a
+    /// sequence might be reused by a different account or after takeover.
+    pub async fn append(
+        &self,
+        lease: &LeaseRecord,
+        record: &AuditRecord,
+    ) -> Result<AuditAppend, StoreError> {
+        let line = record.to_json_line().map_err(|e| StoreError(e.0))?;
+        let env = &record.envelope;
+        let scope = scope_key(&env.scope)?;
+        let seq = i64::try_from(env.seq).map_err(|_| error("audit sequence overflow"))?;
+        if env.fencing_epoch > lease.epoch {
+            return Err(error("audit epoch ahead of lease"));
+        }
+        let mut session = self.fence(&env.scope, lease).await?;
+        let log = self.0.database.collection::<Document>(LOG);
+        let late = self.0.database.collection::<Document>(LATE);
+        let key = doc! {"_id": &env.record_id};
+        // Check the live log first even after takeover: an acknowledgement
+        // may have been lost before the previous owner stopped.
+        for (collection, outcome) in [(&log, AuditAppend::Committed), (&late, AuditAppend::Late)] {
+            if let Some(existing) = collection
+                .find_one(key.clone())
+                .session(&mut session)
+                .await?
+            {
+                // Dropping a session aborts asynchronously. Release the
+                // lease write before the caller can submit another record.
+                if existing.get_str("record").ok() != Some(line.as_str()) {
+                    session.abort_transaction().await?;
+                    return Err(error("conflicting audit record_id"));
+                }
+                session.commit_transaction().await?;
+                return Ok(outcome);
+            }
+        }
+        let (target, outcome) = if env.fencing_epoch < lease.epoch {
+            (late, AuditAppend::Late)
+        } else {
+            let tail = log
+                .find_one(doc! {"scope": &scope})
+                .sort(doc! {"seq": -1})
+                .projection(doc! {"seq": 1})
+                .session(&mut session)
+                .await?;
+            if sequence(tail)?.checked_add(1) != Some(env.seq) {
+                session.abort_transaction().await?;
+                return Err(error("duplicate or non-contiguous audit sequence"));
+            }
+            (log, AuditAppend::Committed)
+        };
+        // Preserve the validated D2 wire representation, including unsigned
+        // payload values outside BSON's signed integer range.
+        target
+            .insert_one(doc! {"_id": &env.record_id, "scope": scope, "seq": seq, "record": line})
+            .session(&mut session)
+            .await?;
+        session.commit_transaction().await?;
+        Ok(outcome)
+    }
+
+    pub async fn append_candle(
+        &self,
+        scope: &AuditScope,
+        lease: &LeaseRecord,
+        candle: &CandleRecord,
+    ) -> Result<(), StoreError> {
+        candle
+            .validate()
+            .map_err(|_| error("invalid audit candle"))?;
+        if candle.stream.network != scope.network || candle.stream.market != scope.market {
+            return Err(error("audit candle scope mismatch"));
+        }
+        let row = bson::to_document(candle).map_err(|_| error("cannot encode audit candle"))?;
+        let key = doc! {
+            "stream": row.get_document("stream").map_err(|_| error("invalid candle stream"))?,
+            "open_time": row.get_i64("open_time").map_err(|_| error("invalid candle time"))?,
+        };
+        let mut session = self.fence(scope, lease).await?;
+        let candles = self.0.database.collection::<Document>(CANDLES);
+        if let Some(existing) = candles
+            .find_one(key)
+            .projection(doc! {"_id": 0})
+            .session(&mut session)
+            .await?
+        {
+            if existing != row {
+                session.abort_transaction().await?;
+                return Err(error("conflicting audit candle"));
+            }
+        } else {
+            candles.insert_one(row).session(&mut session).await?;
+        }
+        session.commit_transaction().await?;
+        Ok(())
+    }
+}

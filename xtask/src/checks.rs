@@ -167,7 +167,7 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
         "capital" => ["domain"].as_slice(),
         "paper-venue" => ["domain", "exchange-port", "journal", "market-data"].as_slice(),
         "strategies" => ["domain"].as_slice(),
-        "telemetry" => ["domain", "journal", "capital"].as_slice(),
+        "telemetry" => ["domain", "journal", "capital", "audit", "market-data"].as_slice(),
         "hyperliquid" => ["domain", "exchange-port"].as_slice(),
         "mock-exchange" => ["domain", "exchange-port"].as_slice(),
         "roboperp-bot" => [

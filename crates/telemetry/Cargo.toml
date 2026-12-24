@@ -9,12 +9,17 @@ description = "MongoDB and HTTP controller contract"
 
 [dependencies]
 domain = { workspace = true }
+audit.workspace = true
+market-data.workspace = true
 journal = { workspace = true }
 capital = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 mongodb = "3.10.2"
 futures = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
