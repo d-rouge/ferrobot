@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 24 dicembre 2026. D0–D4 sono complete. Recorder (D5), decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
+Revisione del 24 dicembre 2026. D0–D5 sono complete. Decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
 
 ## 1. Obiettivo
 
@@ -265,11 +265,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - **Test:** la decisione ricalcolata da un input serializzato e poi deserializzato è identica all’originale.
 - Questa PR non cambia comportamento né la traccia di parità.
 
-**PR-D5 · Recorder nel binario.** Usare `AuditStore::lease_id` con il riferimento account opaco e assegnare con `with_record_id` un ID stabile che distingua anche account ed epoch, perché il costruttore D2 non li include nell’ID predefinito. Recorder con orologio iniettato, spool e policy di guasto; motivo di readiness `audit_unavailable`; record `Startup`, `OperatorCommand` e `ConfigChanged`. Test:
+**PR-D5 · Recorder nel binario. Fatto.** [Recorder](bin/roboperp-bot/src/recorder.rs), [worker](bin/roboperp-bot/src/recorder/writer.rs) e [configurazione](README.md#audit-recorder).
 
-- con MongoDB non disponibile una protezione procede e il record finisce nello spool;
-- con doppio guasto e riavvio senza chiusura le entry restano sospese fino al ripristino, la protezione procede e il bundle segnala la lacuna anche senza salti numerici.
-- un `/stop` viene registrato con il suo motivo. Verificare la rimozione dei segreti con valori sintetici.
+- Il recorder usa un orologio iniettabile, un lease per scope con account opaco e ID che distinguono sessione, account, epoch e sequenza. Registra `Startup`, `OperatorCommand` e `ConfigChanged`. I motivi ammessi sono codici espliciti e le differenze di configurazione contengono solo campi numerici autorizzati.
+- Il worker gestisce timeout, spool limitato e recupero in ordine. Il lease conserva il marcatore di sessione aperta. In caso di perdita, `audit_unavailable` sospende le entry. Le protezioni restano operative. Il bundle e la sintesi riportano gli intervalli incerti anche con sequenze contigue.
+- [Test](bin/roboperp-bot/tests/it/recorder.rs) per protezione durante indisponibilità e saturazione, redazione, avvio paper con URI ostili e riavvio su replica set MongoDB. Nella prova locale su replica set, un avvio paper, un comando HTTP `/stop` e 128 pause NDJSON hanno prodotto 130 record consecutivi, con spool vuoto e chiusura confermata. Dimensionare i limiti sul volume reale delle decisioni in D6.
 
 **PR-D6 · Decisioni.** `StrategyEvaluated` (incluso il motivo per cui non c’è segnale), `EntryReviewed`, `PortfolioReviewed` ed `ExitReviewed` nei runtime paper ed exchange; salvataggio delle candele in `audit_candles`.
 

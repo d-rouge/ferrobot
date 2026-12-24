@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::paper_runtime::PaperRuntime;
+use crate::recorder::{Recorder, UNAVAILABLE};
 
 const MAX_BODY_BYTES: usize = 1_048_576;
 
@@ -36,6 +37,7 @@ pub struct ControllerRouter {
     store: Option<MongoStore>,
     paper: Option<Arc<PaperRuntime>>,
     exchange: bool,
+    audit: Option<Recorder>,
 }
 
 impl ControllerRouter {
@@ -56,6 +58,7 @@ impl ControllerRouter {
             store,
             paper,
             exchange: false,
+            audit: None,
         }
     }
 
@@ -63,6 +66,25 @@ impl ControllerRouter {
         Self {
             exchange: true,
             ..Self::new(bot_name, settings, Some(store), None)
+        }
+    }
+
+    pub fn with_audit(mut self, audit: Option<Recorder>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    pub fn audit_blocked(&self) -> bool {
+        self.audit.as_ref().is_some_and(Recorder::blocked)
+    }
+
+    pub fn entry_paused(&self) -> bool {
+        self.operator_paused() || self.audit_blocked()
+    }
+
+    pub async fn shutdown_audit(&self) {
+        if let Some(audit) = &self.audit {
+            audit.shutdown().await;
         }
     }
 
@@ -93,6 +115,9 @@ impl ControllerRouter {
     }
 
     fn entry_admission(&self, state: &RouterState, now_ms: i64) -> (bool, Option<String>) {
+        if self.audit_blocked() {
+            return (false, Some(UNAVAILABLE.into()));
+        }
         if let Some(paper) = &self.paper {
             let reason = paper.entry_block_reason();
             return (reason.is_none(), reason);
@@ -157,6 +182,12 @@ impl ControllerRouter {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                if let Some(audit) = &self.audit {
+                    health.insert("audit".into(), audit.metrics());
+                    if self.audit_blocked() {
+                        health.insert("reason".into(), json!(UNAVAILABLE));
+                    }
+                }
                 health.insert("live".to_string(), json!(true));
                 if self.paper.is_some() || !entries_allowed {
                     health.insert("ready".to_string(), json!(entries_allowed));
@@ -202,6 +233,12 @@ impl ControllerRouter {
                     paper.set_entries_paused(false, None);
                 }
                 state.stopped_by_operator = false;
+                if let Some(audit) = &self.audit {
+                    audit.command(
+                        false,
+                        body.and_then(|v| v.get("reason")).and_then(Value::as_str),
+                    );
+                }
                 let (entries_allowed, pause_reason) = self.entry_admission(&state, now_ms);
                 (
                     200,
@@ -214,6 +251,12 @@ impl ControllerRouter {
                     paper.set_entries_paused(true, Some("controller_stop"));
                 }
                 state.stopped_by_operator = true;
+                if let Some(audit) = &self.audit {
+                    audit.command(
+                        true,
+                        body.and_then(|v| v.get("reason")).and_then(Value::as_str),
+                    );
+                }
                 (
                     200,
                     json!({"stopped": true, "entriesAllowed": false, "pauseReason": "controller_stop"}),
@@ -319,6 +362,9 @@ impl ControllerRouter {
             return (409, json!({"error": "settings_conflict"}));
         }
         state.settings = replacement.clone();
+        if let Some(audit) = &self.audit {
+            audit.changed(original, replacement);
+        }
         (200, json!({"saved": true, "settings": state.settings}))
     }
 }

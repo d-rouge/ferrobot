@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D3** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D5** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations and cached candles in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -78,12 +78,13 @@ saturation recovery via `AuditGap`.
 records and closed candles under an active lease on a MongoDB replica set.
 The last committed sequence per scope is the durable cursor. The current
 owner can recover older unconfirmed records into `audit_late` without
-advancing that cursor.
+advancing that cursor. The [recorder](bin/roboperp-bot/src/recorder.rs)
+tracks startup, controller commands, accepted configuration changes and
+uncertain intervals. The daily bundle includes gaps that overlap the window.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D5 (the recorder in the binary).
-   Use the P2-1 candle contract for D6. D6 captures
+1. **Audit tracking.** Implement D6 using the P2-1 candle contract. D6 captures
    strategy state and inputs for historical replay. D8a covers exchange
    reconciliation. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
@@ -474,6 +475,35 @@ The [shared risk contract](RISK-POLICY.md) defines per-bot sizing, the UTC loss 
 Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Supply `MONGODB_URI` for a replica set, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
 
 The [pre-mainnet qualification record](RISK-QUALIFICATION.md) records the testnet evidence; the [checks](#checks) cover the automated tests.
+
+## Audit recorder
+
+Exchange mode starts the recorder automatically. Paper mode enables it when
+`MONGODB_URI` or `ROBOPER_AUDIT_DIR` is set. Leave both unset for deterministic
+offline paper runs. Use a replica set URI with a database name and place
+`ROBOPER_AUDIT_DIR` on persistent storage (default `./audit-spool`). Keep the
+same directory across restarts. A directory alone exercises offline spooling
+and keeps new entries blocked until a lease can be verified.
+
+The worker accepts up to 256 pending messages. It bounds MongoDB operations
+at two seconds and writes unconfirmed records to a per-scope NDJSON spool
+(up to 10,000 records or 64 MiB). A lease lasts 30 seconds. The worker retries
+the oldest pending record first. During startup, lease expiry or a loss of
+audit coverage, `/health` reports `audit_unavailable` and new entries stay
+blocked. Operator play cannot override this condition. Position protection
+continues independently. A missing clean shutdown produces an `AuditGap`
+on recovery even if sequence numbers are contiguous.
+
+Monitor `health.audit` for availability, the last write latency, spool count,
+age, bytes, remaining spool budget and bytes recorded this session on the
+current UTC day. The budget measures capacity under the configured spool cap.
+Provision disk and alert on backlog growth before enabling a workload.
+
+The recorder stores the account as a digest. Command reasons use the codes
+`maintenance`, `operator`, `manual`, `emergency`, `risk_limit`, `controller_stop`
+or `test`. Other text becomes `redacted`. Client actor claims are omitted.
+Settings changes retain hashes and numeric differences from an explicit
+allowlist. Protect the spool as operational data.
 
 ## Checks
 

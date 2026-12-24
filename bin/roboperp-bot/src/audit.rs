@@ -717,6 +717,16 @@ fn infer_scope(
     let mut networks = BTreeSet::new();
     let mut modes = BTreeSet::new();
     let mut markets = BTreeSet::new();
+    for row in &documents.audit_gaps {
+        if let Some(scope) = row.get("scope") {
+            if let Some(network) = scope.get("network").and_then(Value::as_str) {
+                networks.insert(network.to_string());
+            }
+            if let Some(mode) = scope.get("mode").and_then(Value::as_str) {
+                modes.insert(mode.to_lowercase());
+            }
+        }
+    }
     for value in documents
         .risk_states
         .iter()
@@ -1111,6 +1121,23 @@ pub fn build_input(
         },
     );
     let market = market.or_else(|| events.first().map(|event| event.market.clone()));
+    let audit_gaps = documents
+        .audit_gaps
+        .iter()
+        .filter(|row| {
+            action_matches(
+                row.pointer("/scope/network")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                &network,
+                row.pointer("/scope/mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                &mode,
+            )
+        })
+        .filter_map(|row| row.get("gap").cloned())
+        .collect();
     Ok(AuditInput {
         bot: bot.to_string(),
         network,
@@ -1130,7 +1157,7 @@ pub fn build_input(
         seed_capital,
         mode_sources,
         sources,
-        audit_gaps: Vec::new(),
+        audit_gaps,
         risk_state_present,
         safety_state_present,
         readiness_snapshot,

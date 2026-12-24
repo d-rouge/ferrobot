@@ -1,7 +1,7 @@
 //! Immutable audit evidence. The indexed log tail is the durable cursor, so a
 //! crash cannot leave a separate counter ahead of (or behind) the last insert.
 
-use audit::{AuditRecord, AuditScope};
+use audit::{AuditEvent, AuditRecord, AuditScope};
 use domain::trace::Mode;
 use market_data::dataset::CandleRecord;
 use mongodb::bson::{self, doc, Document};
@@ -10,11 +10,11 @@ use mongodb::{ClientSession, IndexModel};
 
 use super::{error, LeaseRecord, MongoStore, StoreError, EXECUTION_LEASES};
 
-const LOG: &str = "audit_log";
-const LATE: &str = "audit_late";
+pub(super) const LOG: &str = "audit_log";
+pub(super) const LATE: &str = "audit_late";
 const CANDLES: &str = "audit_candles";
 
-pub struct AuditStore<'a>(&'a MongoStore);
+pub struct AuditStore(MongoStore);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuditAppend {
@@ -26,7 +26,7 @@ pub enum AuditAppend {
 
 impl MongoStore {
     /// Require the unique indexes before exposing any append operation.
-    pub async fn audit_store(&self) -> Result<AuditStore<'_>, StoreError> {
+    pub async fn audit_store(&self) -> Result<AuditStore, StoreError> {
         for (name, keys) in [
             (LOG, doc! { "scope": 1, "seq": 1 }),
             (CANDLES, doc! { "stream": 1, "open_time": 1 }),
@@ -40,7 +40,7 @@ impl MongoStore {
                 )
                 .await?;
         }
-        Ok(AuditStore(self))
+        Ok(AuditStore(self.clone()))
     }
 }
 
@@ -61,7 +61,7 @@ fn sequence(tail: Option<Document>) -> Result<u64, StoreError> {
     }
 }
 
-impl AuditStore<'_> {
+impl AuditStore {
     /// Zero means an empty scope. Append rechecks this value under the lease.
     pub async fn cursor(&self, scope: &AuditScope) -> Result<u64, StoreError> {
         sequence(
@@ -87,6 +87,69 @@ impl AuditStore<'_> {
             "{}:{}:{}:{mode}:{}",
             scope.bot, scope.network, scope.market, scope.account_ref
         ))
+    }
+
+    /// Persist the open session on the lease, independently of local disk.
+    /// Keep the previous marker through failed starts and lost acknowledgments.
+    pub async fn begin_session(
+        &self,
+        scope: &AuditScope,
+        lease: &LeaseRecord,
+        now: i64,
+    ) -> Result<(u64, Option<i64>), StoreError> {
+        let mut session = self.fence(scope, lease).await?;
+        let prior = self
+            .0
+            .database
+            .collection::<Document>(EXECUTION_LEASES)
+            .find_one_and_update(
+                doc! {"_id": &lease.lease_id},
+                doc! {"$min":{"auditOpenSince":now}},
+            )
+            .session(&mut session)
+            .await?
+            .ok_or_else(|| error("missing audit lease"))?;
+        let tail = self
+            .0
+            .database
+            .collection::<Document>(LOG)
+            .find_one(doc! {"scope":scope_key(scope)?})
+            .sort(doc! {"seq":-1})
+            .projection(doc! {"seq":1,"recordedAt":1})
+            .session(&mut session)
+            .await?;
+        let confirmed = tail.as_ref().and_then(|row| row.get_i64("recordedAt").ok());
+        let unfinished = if prior.contains_key("auditOpenSince") {
+            let since = prior
+                .get_i64("auditOpenSince")
+                .map_err(|_| error("invalid audit session"))?;
+            Some(confirmed.unwrap_or(since).max(since))
+        } else {
+            None
+        };
+        let cursor = sequence(tail)?;
+        session.commit_transaction().await?;
+        Ok((cursor, unfinished))
+    }
+
+    /// Called only after every queued record and any recovery gap are durable.
+    pub async fn finish_session(
+        &self,
+        scope: &AuditScope,
+        lease: &LeaseRecord,
+    ) -> Result<(), StoreError> {
+        let mut session = self.fence(scope, lease).await?;
+        self.0
+            .database
+            .collection::<Document>(EXECUTION_LEASES)
+            .update_one(
+                doc! {"_id":&lease.lease_id},
+                doc! {"$unset":{"auditOpenSince":""}},
+            )
+            .session(&mut session)
+            .await?;
+        session.commit_transaction().await?;
+        Ok(())
     }
 
     async fn fence(
@@ -180,10 +243,14 @@ impl AuditStore<'_> {
         };
         // Preserve the validated D2 wire representation, including unsigned
         // payload values outside BSON's signed integer range.
-        target
-            .insert_one(doc! {"_id": &env.record_id, "scope": scope, "seq": seq, "record": line})
-            .session(&mut session)
-            .await?;
+        let mut row = doc! {"_id": &env.record_id, "scope": scope, "seq": seq, "record": line, "recordedAt":env.recorded_at_ms};
+        if let AuditEvent::AuditGap(gap) = &record.event {
+            row.insert(
+                "gap",
+                bson::to_document(gap).map_err(|_| error("invalid audit gap"))?,
+            );
+        }
+        target.insert_one(row).session(&mut session).await?;
         session.commit_transaction().await?;
         Ok(outcome)
     }

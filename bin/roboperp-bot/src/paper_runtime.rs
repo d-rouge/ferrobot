@@ -540,6 +540,7 @@ pub struct PersistedPaperRuntime {
 }
 
 pub struct PaperRuntime {
+    audit: Option<crate::recorder::Recorder>,
     config: PaperRuntimeConfig,
     shared: Arc<Mutex<SharedState>>,
     venue: PaperVenue,
@@ -603,6 +604,7 @@ impl PaperRuntime {
             PaperVenue::with_order_sequence(config.paper.clone(), ledger.clone(), last_order_id);
         let symbol = Symbol::from(config.market.clone());
         Ok(Self {
+            audit: None,
             config,
             shared,
             venue,
@@ -766,7 +768,21 @@ impl PaperRuntime {
         self.lock().inner.paused
     }
 
+    pub fn with_audit(mut self, audit: Option<crate::recorder::Recorder>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    fn audit_blocked(&self) -> bool {
+        self.audit
+            .as_ref()
+            .is_some_and(crate::recorder::Recorder::blocked)
+    }
+
     pub fn entries_paused(&self) -> bool {
+        if self.audit_blocked() {
+            return true;
+        }
         let state = self.lock();
         state.inner.paused
             || state
@@ -776,6 +792,9 @@ impl PaperRuntime {
     }
 
     pub(crate) fn entry_block_reason(&self) -> Option<String> {
+        if self.audit_blocked() {
+            return Some(crate::recorder::UNAVAILABLE.into());
+        }
         let state = self.lock();
         if state.inner.paused {
             return Some(
@@ -807,6 +826,13 @@ impl PaperRuntime {
 
     /// Controller Pause/Play: stops only new entries. Protection, funding and
     /// open-position risk reviews stay active.
+    pub(crate) fn operator_pause(&self, paused: bool, reason: Option<&str>) {
+        self.set_entries_paused(paused, reason);
+        if let Some(audit) = &self.audit {
+            audit.command(paused, reason);
+        }
+    }
+
     pub fn set_entries_paused(&self, paused: bool, reason: Option<&str>) {
         let mut state = self.lock();
         state.inner.paused = paused;
@@ -1560,6 +1586,14 @@ impl PaperRuntime {
         state.inner.last_quote = Some(StoredQuote::from_market_quote(quote, observed_at_ms));
         if !Self::accounting_ready(&state, observed_at_ms) {
             return Ok(accounting_pending(event_id));
+        }
+        if self.audit_blocked() {
+            return Ok(PaperActionResult {
+                event_id: event_id.into(),
+                outcome: PaperActionOutcome::Blocked {
+                    reason: crate::recorder::UNAVAILABLE.into(),
+                },
+            });
         }
         let paused = state.inner.paused
             || state

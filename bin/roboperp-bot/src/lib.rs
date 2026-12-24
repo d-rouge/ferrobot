@@ -20,6 +20,7 @@ pub mod paper_runtime;
 pub mod paper_session;
 pub mod protection_policy;
 pub mod qualification;
+pub mod recorder;
 pub mod risk_runtime;
 pub mod runtime_status;
 pub mod strategy_runtime;

@@ -4959,6 +4959,7 @@ name = "roboperp-bot"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "audit",
  "axum",
  "capital",
  "chrono",

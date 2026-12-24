@@ -435,11 +435,28 @@ async fn serve_exchange(
         }
         let ready = status.get("entriesAllowed").and_then(Value::as_bool) == Some(true);
         let mut status = status;
+        if controller.audit_blocked() {
+            if let Some(fields) = status.as_object_mut() {
+                fields.insert("entriesAllowed".into(), json!(false));
+                fields.insert(
+                    "pauseReason".into(),
+                    json!(roboperp_bot::recorder::UNAVAILABLE),
+                );
+            }
+            if let Some(health) = status
+                .get_mut("health")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                health.insert("ready".into(), json!(false));
+                health.insert("state".into(), json!("NOT_READY"));
+                health.insert("reason".into(), json!(roboperp_bot::recorder::UNAVAILABLE));
+            }
+        }
         if let Some(fields) = status.as_object_mut() {
             fields.insert("clockSkew".into(), clock_skew_status(adapter));
         }
         publish(store, controller, scope.bot, status, now).await?;
-        if ready && !controller.operator_paused() {
+        if ready && !controller.entry_paused() {
             let checkpoints = MongoStrategyCheckpoints {
                 store,
                 lease_id: &scope_id,
@@ -462,17 +479,15 @@ async fn serve_exchange(
                     if evaluation.readiness == Readiness::Ready {
                         last_evaluated = Some(close);
                     }
-                    if let Some(signal) =
-                        evaluation.signal.filter(|_| !controller.operator_paused())
-                    {
+                    if let Some(signal) = evaluation.signal.filter(|_| !controller.entry_paused()) {
                         let mut tracker = RunTracker::default();
                         let entry = ExchangeEntry {
                             signal: &signal,
                             config: &active.risk,
                             capital: active.capital,
                             portfolio_limits: active.portfolio_limits,
-                            entries_paused: controller.operator_paused(),
-                            operator_paused: Some(&|| controller.operator_paused()),
+                            entries_paused: controller.entry_paused(),
+                            operator_paused: Some(&|| controller.entry_paused()),
                         };
                         if let Err(error) =
                             run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
@@ -573,11 +588,18 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         {
             return Err("exchange settings were updated during startup".to_string());
         }
-        let controller = Arc::new(ControllerRouter::exchange(
+        let audit_scope = roboperp_bot::recorder::scope(
             scope.bot,
-            effective,
-            mongo.clone(),
-        ));
+            scope.network,
+            scope.market,
+            scope.account,
+            domain::trace::Mode::Exchange,
+        );
+        let audit =
+            roboperp_bot::recorder::Recorder::start(audit_scope, &effective, Some(mongo.clone()))?;
+        let controller = Arc::new(
+            ControllerRouter::exchange(scope.bot, effective, mongo.clone()).with_audit(Some(audit)),
+        );
         if let Some(checkpoint) = mongo.load_checkpoint(&scope, SystemClock.now_ms()).await? {
             controller.restore_operator_pause(checkpoint.safety.entries_paused);
         }
@@ -594,6 +616,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         let result =
             serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller, fees).await;
         server.shutdown();
+        controller.shutdown_audit().await;
         result
     }
     .await;

@@ -130,6 +130,7 @@ pub struct AccountRiskLock {
 /// JSON-normalized copies; the audit command never writes through this API.
 #[derive(Debug, Clone, Default)]
 pub struct AuditDocuments {
+    pub audit_gaps: Vec<serde_json::Value>,
     pub bot: Option<serde_json::Value>,
     pub risk_states: Vec<serde_json::Value>,
     pub safety_states: Vec<serde_json::Value>,
@@ -1274,7 +1275,21 @@ impl MongoStore {
                 .await?,
         )
         .await?;
+        let mut audit_gaps = Vec::new();
+        for name in [audit_store::LOG, audit_store::LATE] {
+            let rows = self
+                .database
+                .collection::<Document>(name)
+                .find(doc! {
+                    "scope.bot":bot, "gap.from_ms":{"$lt":to_ms}, "gap.to_ms":{"$gt":from_ms}
+                })
+                .projection(doc! {"scope.network":1,"scope.mode":1,"gap":1,"_id":0})
+                .read_concern(mongodb::options::ReadConcern::majority())
+                .await?;
+            audit_gaps.extend(collect_audit_documents(rows).await?);
+        }
         Ok(AuditDocuments {
+            audit_gaps,
             bot: bot_document,
             risk_states,
             safety_states,

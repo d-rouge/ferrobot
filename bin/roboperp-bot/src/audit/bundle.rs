@@ -1634,6 +1634,20 @@ pub fn render_summary(bundle: &Value) -> Result<String, String> {
         text(completeness.and_then(|value| value.get("missing_exit_provenance"))),
         text(completeness.and_then(|value| value.get("missing_candles"))),
     );
+    if let Some(gaps) = completeness
+        .and_then(|c| c.get("gaps"))
+        .and_then(Value::as_array)
+    {
+        for gap in gaps {
+            let _ = writeln!(
+                out,
+                "- Audit gap from {} to {} UTC (Unix ms), {} dropped records reported",
+                text(gap.get("from_ms")),
+                text(gap.get("to_ms")),
+                text(gap.get("dropped_records"))
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "- Decision audit log: {}",

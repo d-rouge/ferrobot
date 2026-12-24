@@ -9,6 +9,7 @@ mod audit;
 mod backtest;
 mod dataset_feed;
 mod historical;
+mod recorder;
 mod strategy_runtime;
 
 use std::io::{BufRead, Write};

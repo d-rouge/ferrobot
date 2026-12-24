@@ -599,7 +599,7 @@ impl PaperSession {
                 action_json(result)
             }
             PaperEvent::Pause { paused, reason } => {
-                rt.set_entries_paused(paused, reason.as_deref());
+                rt.operator_pause(paused, reason.as_deref());
                 json!({"event": "paused", "paused": paused, "reason": reason})
             }
             PaperEvent::NextWakeup { now_ms } => {

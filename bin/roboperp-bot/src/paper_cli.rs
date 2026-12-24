@@ -223,14 +223,34 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let response = match event {
             PaperEvent::Start(start) => {
                 let (config, strategy) = start.build()?;
-                let loaded = Arc::new(load_state(&config, &state_path)?);
+                let loaded = load_state(&config, &state_path)?;
+                let settings = settings_snapshot(&config);
+                let audit = if std::env::var_os("ROBOPER_AUDIT_DIR").is_some()
+                    || std::env::var_os("MONGODB_URI").is_some()
+                {
+                    let store = match std::env::var("MONGODB_URI") {
+                        Ok(uri) => telemetry::MongoStore::connect(&uri).await.ok(),
+                        Err(_) => None,
+                    };
+                    let key = roboperp_bot::recorder::scope(
+                        &config.bot_name,
+                        &config.network,
+                        &config.market,
+                        &config.account,
+                        domain::trace::Mode::Paper,
+                    );
+                    Some(roboperp_bot::recorder::Recorder::start(
+                        key, &settings, store,
+                    )?)
+                } else {
+                    None
+                };
+                let loaded = Arc::new(loaded.with_audit(audit.clone()));
                 let scope = loaded.scope_id();
-                let controller = Arc::new(ControllerRouter::new(
-                    &config.bot_name,
-                    settings_snapshot(&config),
-                    None,
-                    Some(loaded.clone()),
-                ));
+                let controller = Arc::new(
+                    ControllerRouter::new(&config.bot_name, settings, None, Some(loaded.clone()))
+                        .with_audit(audit),
+                );
                 controller.update_effective_state(paper_effective_state(&loaded));
                 let server = spawn_controller_server(&listen_addr, controller.clone())?;
                 let controller_url = server.local_url();
@@ -266,12 +286,15 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mut server) = controller_server {
         server.shutdown();
     }
+    if let Some(controller) = router {
+        controller.shutdown_audit().await;
+    }
     Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()?;
     runtime.block_on(run_async(args))
 }

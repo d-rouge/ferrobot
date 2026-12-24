@@ -823,6 +823,31 @@ fn hostile_audit_inputs() -> Result<(), String> {
     )
 }
 
+// Only the real paper entrypoint builds its Tokio runtime. A library
+// call from a test runtime would hide disabled network I/O in the binary.
+fn hostile_paper_mongo_startup() -> Result<(), String> {
+    let output = std::process::Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "--offline",
+            "-p",
+            "roboperp-bot",
+            "--test",
+            "it",
+            "recorder::hostile_paper_mongo_startup_spools_without_driver_panics",
+            "--",
+            "--exact",
+        ])
+        .output()
+        .map_err(|e| format!("paper startup regression: {e}"))?;
+    check(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "hostile_paper_mongo_startup",
+        "paper startup regression missing or failed",
+    )
+}
+
 type HostileCase = fn() -> Result<(), String>;
 
 pub fn run() -> Result<usize, String> {
@@ -863,6 +888,7 @@ pub fn run() -> Result<usize, String> {
         ("invalid_volume_series", invalid_volume_series),
         ("invalid_primitive_inputs", invalid_primitive_inputs),
         ("hostile_audit_inputs", hostile_audit_inputs),
+        ("hostile_paper_mongo_startup", hostile_paper_mongo_startup),
     ];
     for &(name, case) in cases {
         match catch_unwind(AssertUnwindSafe(case)) {

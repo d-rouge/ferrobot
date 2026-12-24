@@ -14,6 +14,7 @@ serde_json_canonicalizer = "0.3.2"
 rust_decimal = { workspace = true }
 sha2 = { workspace = true }
 domain = { workspace = true }
+audit.workspace = true
 exchange-port = { workspace = true }
 market-data = { workspace = true }
 safety = { workspace = true }
