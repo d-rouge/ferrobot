@@ -175,15 +175,22 @@ impl EmaAtrCheckpointStore for LocalCheckpoints {
 
 /// Most recent in-process fold, including candles between durable checkpoints.
 #[derive(Default)]
-pub struct EmaAtrCache(Option<(StrategyActivation, StrategyCheckpoint)>);
+pub struct EmaAtrCache {
+    latest: Option<(StrategyActivation, StrategyCheckpoint)>,
+    audit: Option<crate::recorder::Recorder>,
+}
 
 impl EmaAtrCache {
+    pub fn set_audit(&mut self, recorder: Option<crate::recorder::Recorder>) {
+        self.audit = recorder;
+    }
+
     pub(crate) fn snapshot(&self) -> Option<(StrategyActivation, StrategyCheckpoint)> {
-        self.0.clone()
+        self.latest.clone()
     }
 
     pub async fn shutdown(&self, store: &impl CheckpointStore) -> Result<(), StrategyError> {
-        if let Some((activation, checkpoint)) = &self.0 {
+        if let Some((activation, checkpoint)) = &self.latest {
             store.save(activation, checkpoint).await?;
         }
         Ok(())
@@ -256,7 +263,7 @@ pub async fn evaluate_ema_atr(
     }
     let id = configuration_hash(strategy, execution)?;
     let cached = cache
-        .0
+        .latest
         .as_ref()
         .filter(|(activation, _)| activation.activation_id == id);
     let known = match cached {
@@ -306,8 +313,16 @@ pub async fn evaluate_ema_atr(
         store,
         previous: cached.map(|(_, checkpoint)| checkpoint),
     };
-    let mut runtime = match StepRuntime::resume_before(
+    let observed = crate::recorder::Observed::new(
         block,
+        cache.audit.as_ref(),
+        &activation,
+        || configuration(strategy, execution),
+        Some(current_open),
+        now,
+    );
+    let mut runtime = match StepRuntime::resume_before(
+        observed,
         seed,
         store,
         activation.clone(),
@@ -339,7 +354,7 @@ pub async fn evaluate_ema_atr(
         None => runtime.current_checkpoint()?,
     };
     if let Some(checkpoint) = checkpoint {
-        cache.0 = Some((activation, checkpoint));
+        cache.latest = Some((activation, checkpoint));
     }
     Ok(entry_evaluation(
         outcome.decision,
@@ -411,13 +426,20 @@ pub(crate) fn configuration_hash(
     strategy: &EmaAtrPullback,
     settings: StrategyExecutionSettings,
 ) -> Result<String, StrategyError> {
-    let value = serde_json::json!({
-        "market": strategy.market(), "entry_ms": strategy.entry_duration_ms(),
-        "trend_ms": strategy.trend_duration_ms(), "periods": strategy.parameters(), "execution": settings
-    });
+    let value = configuration(strategy, settings);
     let bytes = serde_json_canonicalizer::to_vec(&value)
         .map_err(|error| StrategyError::new(format!("encode EMA/ATR settings: {error}")))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn configuration(
+    strategy: &EmaAtrPullback,
+    settings: StrategyExecutionSettings,
+) -> serde_json::Value {
+    serde_json::json!({
+        "market": strategy.market(), "entry_ms": strategy.entry_duration_ms(),
+        "trend_ms": strategy.trend_duration_ms(), "periods": strategy.parameters(), "execution": settings
+    })
 }
 
 fn block(

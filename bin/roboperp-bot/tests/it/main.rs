@@ -1486,6 +1486,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         max_daily_loss_pct: 0.0,
     };
     let request = |id: &'static str, notional: f64| AccountGuardRequest {
+        audit: None,
         scope: AccountGuardScope {
             bot_name: &bot,
             venue: guard_scope.venue,
@@ -3111,6 +3112,7 @@ mod qualification_mocks {
 
     fn scope<'a>(owner: &'a str) -> QualificationScope<'a> {
         QualificationScope {
+            audit: None,
             bot: "paperbot",
             account: "testnet-account",
             network: "testnet",
@@ -3318,7 +3320,7 @@ mod qualification_mocks {
             .unwrap();
         let original = QualificationScope {
             epoch: acquired.epoch,
-            ..original
+            ..original.clone()
         };
         let mut signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
         signal.stop_loss = StopLoss::Distance(10.0);
@@ -3429,7 +3431,7 @@ mod qualification_mocks {
         let switched = QualificationScope {
             market: "ETH",
             owner: "switch",
-            ..original
+            ..original.clone()
         };
         let switch_lease = store
             .acquire_lease(&switched.scope_id(), switched.owner, 60_000, takeover)
@@ -3451,7 +3453,7 @@ mod qualification_mocks {
         let second = QualificationScope {
             owner: "second",
             epoch: lease.epoch,
-            ..original
+            ..original.clone()
         };
         let mutations_before = venue.state.lock().unwrap().mutations.clone();
         let stale = maintain_exchange(

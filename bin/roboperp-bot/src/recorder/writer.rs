@@ -107,6 +107,7 @@ impl Writer {
     }
 
     fn mark_gap(&mut self, since: i64) {
+        self.status.force_anchor.store(true, Ordering::Release);
         self.status.ready_until.store(0, Ordering::Release);
         self.uncertain = Some(self.uncertain.map_or(since, |old| old.min(since)));
     }
@@ -158,12 +159,28 @@ impl Writer {
         Ok(())
     }
 
-    fn record(&self, event: AuditEvent, at: i64) -> Result<AuditRecord, ()> {
+    fn record(&self, item: Observation) -> Result<AuditRecord, ()> {
+        // Reject off-grid candles before spooling. Retrying them against
+        // the immutable archive would block every subsequent observation.
+        if let AuditEvent::CandleObserved(c) = &item.event {
+            market_data::dataset::CandleRecord::from_perp_snapshot(&self.scope.network, c)
+                .validate()
+                .map_err(|_| ())?;
+        }
         let epoch = self.lease.as_ref().map_or(0, |l| l.epoch);
         let seq = self.seq.checked_add(1).ok_or(())?;
         let key = AuditStore::lease_id(&self.scope).map_err(|_| ())?;
         let id = hash(format!("{key}|{}|{epoch}|{seq}", self.owner).as_bytes());
-        Ok(AuditRecord::new(self.scope.clone(), seq, at, at, epoch, event).with_record_id(id))
+        Ok(AuditRecord::new(
+            self.scope.clone(),
+            seq,
+            item.recorded,
+            item.observed,
+            epoch,
+            item.event,
+        )
+        .with_record_id(id)
+        .correlate(item.signal.as_deref(), None, item.trade.as_deref(), None))
     }
 
     async fn persist(&mut self, row: &AuditRecord) -> Result<(), ()> {
@@ -177,8 +194,9 @@ impl Writer {
         Ok(())
     }
 
-    async fn write(&mut self, event: AuditEvent, at: i64) -> Result<(), ()> {
-        let row = self.record(event, at)?;
+    async fn write(&mut self, item: Observation) -> Result<(), ()> {
+        let at = item.recorded;
+        let row = self.record(item)?;
         let bytes = row.to_json_line().map_err(|_| ())?.len() as u64;
         let start = Instant::now();
         // Never bypass an older unacknowledged record, even on a retry.
@@ -254,7 +272,8 @@ impl Writer {
             };
             // A cancellation must not occur between a lost Mongo ack
             // and persisting the exact record to the spool for retry.
-            self.write(AuditEvent::AuditGap(gap), now).await?;
+            self.write(Observation::new(AuditEvent::AuditGap(gap), now))
+                .await?;
             self.uncertain = None;
             self.dropped = 0;
         }
@@ -325,12 +344,12 @@ impl Writer {
         clean.then_some(()).ok_or(())
     }
 
-    async fn submit(&mut self, event: AuditEvent, at: i64) {
+    async fn submit(&mut self, item: Observation) {
         self.losses();
         if self.uncertain.is_some() && self.lease.is_some() {
             self.tick().await;
         }
-        if self.write(event, at).await.is_err() {
+        if self.write(item).await.is_err() {
             self.mark_gap(self.confirmed);
             self.dropped = self.dropped.saturating_add(1);
         }
@@ -338,7 +357,8 @@ impl Writer {
 
     pub(super) async fn run(mut self, mut rx: mpsc::Receiver<Message>, startup: AuditEvent) {
         self.tick().await;
-        self.submit(startup, self.clock.now_ms()).await;
+        self.submit(Observation::new(startup, self.clock.now_ms()))
+            .await;
         self.publish();
         let interval = Duration::from_secs(2);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -353,7 +373,7 @@ impl Writer {
                 msg = rx.recv() => msg,
             };
             match message {
-                Some(Message::Event(at, event)) => self.submit(*event, at).await,
+                Some(Message::Event(item)) => self.submit(*item).await,
                 Some(Message::Close(reply)) => {
                     rx.close();
                     let clean = timeout(Duration::from_secs(4), self.close()).await == Ok(Ok(()));
@@ -366,6 +386,18 @@ impl Writer {
                 None => break,
             }
             self.publish();
+        }
+    }
+}
+
+impl Observation {
+    fn new(event: AuditEvent, at: i64) -> Self {
+        Self {
+            recorded: at,
+            observed: at,
+            signal: None,
+            trade: None,
+            event,
         }
     }
 }

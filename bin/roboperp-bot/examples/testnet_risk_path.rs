@@ -55,6 +55,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bot = "roboperp-testnet-risk";
     let owner = format!("qualification-{}", std::process::id());
     let scope = QualificationScope {
+        audit: None,
         bot,
         account: &account,
         network: "testnet",

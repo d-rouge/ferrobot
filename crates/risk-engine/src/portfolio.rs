@@ -10,7 +10,7 @@
 use domain::trace::AccountSource;
 
 /// Account snapshot values the guard consumes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PortfolioSnapshot {
     pub account_value_usd: f64,
     pub margin_used_usd: f64,
@@ -34,7 +34,7 @@ pub struct AccountRiskLimits {
 }
 
 /// Summed unexpired in-flight reservations.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReservationTotals {
     pub count: u32,
     pub notional_usd: f64,
@@ -42,7 +42,8 @@ pub struct ReservationTotals {
 }
 
 /// The outcome of a portfolio-guard check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
 pub enum PortfolioDecision {
     Allowed,
     Blocked { reason: &'static str },

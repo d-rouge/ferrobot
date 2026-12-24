@@ -1074,6 +1074,7 @@ pub async fn maintain_exchange(
             verified_mark: None,
         },
     };
+    state.runtime.set_audit(scope.audit.clone());
     state
         .safety
         .set_entry_pause(entries_paused, entries_paused.then_some("controller_stop"));

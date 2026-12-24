@@ -124,6 +124,7 @@ pub struct FundingForecast {
 }
 
 pub struct RiskRuntime {
+    audit: Option<crate::recorder::Recorder>,
     bot_name: String,
     account: String,
     network: String,
@@ -136,6 +137,10 @@ pub struct RiskRuntime {
 }
 
 impl RiskRuntime {
+    pub fn set_audit(&mut self, audit: Option<crate::recorder::Recorder>) {
+        self.audit = audit;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         bot_name: &str,
@@ -195,6 +200,7 @@ impl RiskRuntime {
             mode,
         });
         Ok(Self {
+            audit: None,
             bot_name: bot_name.to_string(),
             account: account.to_string(),
             network: network.to_string(),
@@ -1011,7 +1017,16 @@ impl RiskRuntime {
             entries_paused,
             action_pending,
         };
-        let assessment = self.policy.review_entry(&review)?;
+        let result = self.policy.review_entry(&review);
+        if let Some(audit) = &self.audit {
+            audit.entry(
+                &review,
+                &self.config,
+                self.max_data_age_ms,
+                result.as_ref().ok(),
+            );
+        }
+        let assessment = result?;
         if let Some(budget) = assessment.approved_trade_budget {
             self.state
                 .approved_budgets
@@ -1021,7 +1036,16 @@ impl RiskRuntime {
     }
 
     pub fn review_open(&self, review: &ExitReview) -> Result<PositionRiskDecision, RiskError> {
-        self.policy.review_open(review)
+        let result = self.policy.review_open(review);
+        if let Some(audit) = &self.audit {
+            audit.exit(
+                review,
+                &self.config,
+                self.max_data_age_ms,
+                result.as_ref().ok(),
+            );
+        }
+        result
     }
 
     /// Build an open-position review from reconciled journal cash P&L, the
@@ -1064,9 +1088,23 @@ impl RiskRuntime {
             .approved_budget(&position.trade_id)
             .ok_or_else(|| error("approved trade budget is unavailable"))?;
         let Some(size_decimals) = position.size_decimals else {
-            return Ok(PositionRiskDecision::Reconcile {
+            let decision = PositionRiskDecision::Reconcile {
                 reason: "size_precision_unverified",
-            });
+            };
+            if let Some(audit) = &self.audit {
+                audit.observe(
+                    ::audit::AuditEvent::ExitReviewed(::audit::ExitReviewedRecord {
+                        input: serde_json::json!({"observations":observations,"size_decimals":null,
+                        "config":self.config,"max_data_age_ms":self.max_data_age_ms}),
+                        decision: serde_json::json!(decision),
+                        policy_version: PerpetualRisk::CONTRACT.id.into(),
+                    }),
+                    observations.now_ms,
+                    None,
+                    Some(&position.trade_id),
+                );
+            }
+            return Ok(decision);
         };
         if self
             .policy
@@ -1096,11 +1134,11 @@ impl RiskRuntime {
             next_funding_debit_per_unit,
             action_pending: observations.action_pending,
         };
-        Ok(self.policy.review_open(&review)?)
+        Ok(self.review_open(&review)?)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenRiskObservations {
     pub event_id: String,
     pub trigger: RiskTrigger,

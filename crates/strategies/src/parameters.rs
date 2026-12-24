@@ -7,7 +7,7 @@
 use core::fmt;
 
 /// The four numeric EMA/ATR periods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmaAtrParameters {
     pub fast_period: u32,
     pub slow_period: u32,

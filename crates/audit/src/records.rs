@@ -177,6 +177,9 @@ pub struct StrategyEvaluatedRecord {
     pub descriptor_hash: String,
     pub parameters: Value,
     pub anchor: StrategyAnchor,
+    /// Inline anchor independent of the rotating operational checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_state_before: Option<String>,
     pub state_hash_before: String,
     pub state_hash_after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +387,7 @@ pub struct AuditGapRecord {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditEvent {
     Startup(StartupRecord),
+    CandleObserved(domain::trace::CandleSnapshot),
     StrategyEvaluated(Box<StrategyEvaluatedRecord>),
     EntryReviewed(EntryReviewedRecord),
     PortfolioReviewed(PortfolioReviewedRecord),
@@ -404,6 +408,7 @@ impl AuditEvent {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Startup(_) => "startup",
+            Self::CandleObserved(_) => "candle_observed",
             Self::StrategyEvaluated(_) => "strategy_evaluated",
             Self::EntryReviewed(_) => "entry_reviewed",
             Self::PortfolioReviewed(_) => "portfolio_reviewed",
@@ -427,6 +432,21 @@ impl AuditEvent {
                 valid_bounded(&record.binary_version, MAX_SHORT_BYTES, "binary_version")?;
                 valid_bounded(&record.config_hash, MAX_ID_BYTES, "config_hash")?;
                 valid_optional(&record.policy_version, MAX_ID_BYTES, "policy_version")
+            }
+            Self::CandleObserved(c) => {
+                valid_bounded(&c.market.0, MAX_SHORT_BYTES, "market")?;
+                valid_bounded(&c.source.0, 40, "source")?;
+                valid_bounded(&c.timeframe.0, 40, "timeframe")?;
+                if c.open_time.0 >= c.close_time.0
+                    || c.close_time.0 > c.observed_at.0
+                    || c.low <= Decimal::ZERO
+                    || c.low > c.open.min(c.close)
+                    || c.high < c.open.max(c.close)
+                    || c.volume < Decimal::ZERO
+                {
+                    return Err(invalid("invalid closed candle"));
+                }
+                Ok(())
             }
             Self::StrategyEvaluated(record) => {
                 valid_bounded(&record.candle_id.0, MAX_ID_BYTES, "candle_id")?;

@@ -60,6 +60,7 @@ pub(super) async fn run(
     let bot = format!("roboperp-testnet-{scenario}-{started_at}");
     let owner = format!("qualification-{}", std::process::id());
     let scope = QualificationScope {
+        audit: None,
         bot: &bot,
         account,
         network: "testnet",

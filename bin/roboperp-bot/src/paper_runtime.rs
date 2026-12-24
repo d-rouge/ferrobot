@@ -769,8 +769,13 @@ impl PaperRuntime {
     }
 
     pub fn with_audit(mut self, audit: Option<crate::recorder::Recorder>) -> Self {
+        self.lock().runtime.set_audit(audit.clone());
         self.audit = audit;
         self
+    }
+
+    pub(crate) fn recorder(&self) -> Option<&crate::recorder::Recorder> {
+        self.audit.as_ref()
     }
 
     fn audit_blocked(&self) -> bool {
@@ -1094,8 +1099,16 @@ impl PaperRuntime {
             .find(|entry| entry.open_time == stored.open_time)
         {
             stored.volume = stored.volume.or(existing.volume);
+            if stored != *existing {
+                if let Some(audit) = &self.audit {
+                    audit.paper_candle(&self.config.market, timeframe, &stored, observed_at_ms);
+                }
+            }
             *existing = stored;
         } else {
+            if let Some(audit) = &self.audit {
+                audit.paper_candle(&self.config.market, timeframe, &stored, observed_at_ms);
+            }
             entries.push(stored);
             entries.sort_by_key(|entry| entry.open_time);
         }
@@ -1462,6 +1475,7 @@ impl PaperRuntime {
                 history(strategy.trend_duration_ms()),
             )
         };
+        cache.set_audit(self.audit.clone());
         evaluate_ema_atr(
             strategy,
             execution,

@@ -1,10 +1,12 @@
 //! Non-blocking admission gate and controller audit producer. Persistence
 //! runs on its own thread, including all filesystem syncs and Mongo waits.
+mod decisions;
 mod writer;
+pub(crate) use decisions::Observed;
 
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -46,6 +48,8 @@ pub fn scope(bot: &str, network: &str, market: &str, account: &str, mode: Mode) 
 
 #[derive(Default)]
 struct Status {
+    force_anchor: AtomicBool,
+    chain: std::sync::Mutex<Option<(String, chrono::NaiveDate, String)>>,
     ready_until: AtomicI64,
     lost: AtomicU64,
     queued: AtomicU64,
@@ -56,8 +60,16 @@ struct Status {
     day_bytes: AtomicU64,
 }
 
+struct Observation {
+    recorded: i64,
+    observed: i64,
+    signal: Option<String>,
+    trade: Option<String>,
+    event: AuditEvent,
+}
+
 enum Message {
-    Event(i64, Box<AuditEvent>),
+    Event(Box<Observation>),
     Close(oneshot::Sender<()>),
 }
 
@@ -66,6 +78,12 @@ pub struct Recorder {
     tx: mpsc::Sender<Message>,
     status: Arc<Status>,
     clock: TimeSource,
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder").finish_non_exhaustive()
+    }
 }
 
 impl Recorder {
@@ -98,7 +116,9 @@ impl Recorder {
         let key = telemetry::AuditStore::lease_id(&scope).map_err(|e| e.0)?;
         limits.validate().map_err(|e| e.0)?;
         let path = dir.join(format!("{}.ndjson", hash(key.as_bytes())));
-        let (tx, rx) = mpsc::channel(256);
+        // The two history feeds and a full EMA warmup can deliver up to
+        // 1,500 observations before the worker gets a scheduling turn.
+        let (tx, rx) = mpsc::channel(2048);
         let recorder = Self {
             tx,
             status: Arc::default(),
@@ -141,13 +161,31 @@ impl Recorder {
     }
 
     fn emit(&self, event: AuditEvent) {
-        if self
-            .tx
-            .try_send(Message::Event(self.clock.now_ms(), Box::new(event)))
-            .is_err()
-        {
-            self.status.lost.fetch_add(1, Ordering::AcqRel);
+        self.observe(event, self.clock.now_ms(), None, None);
+    }
+
+    pub(crate) fn observe(
+        &self,
+        event: AuditEvent,
+        observed: i64,
+        signal: Option<&str>,
+        trade: Option<&str>,
+    ) {
+        let item = Observation {
+            recorded: self.clock.now_ms(),
+            observed,
+            signal: signal.map(str::to_owned),
+            trade: trade.map(str::to_owned),
+            event,
+        };
+        if self.tx.try_send(Message::Event(Box::new(item))).is_err() {
+            self.loss();
         }
+    }
+
+    pub(crate) fn loss(&self) {
+        self.status.force_anchor.store(true, Ordering::Release);
+        self.status.lost.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn command(&self, stop: bool, reason: Option<&str>) {

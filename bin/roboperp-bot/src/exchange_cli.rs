@@ -153,7 +153,11 @@ impl CandleFeed {
             .map(|(&close, _)| close)
     }
 
-    fn insert(&mut self, candle: Candle) -> Result<(), String> {
+    fn insert(
+        &mut self,
+        candle: Candle,
+        audit: Option<&roboperp_bot::recorder::Recorder>,
+    ) -> Result<(), String> {
         let open_time =
             i64::try_from(candle.open_time.0).map_err(|_| "invalid exchange candle time")?;
         let venue_close =
@@ -163,6 +167,12 @@ impl CandleFeed {
             .ok_or("invalid exchange candle time")?;
         if venue_close != close_time && venue_close.checked_add(1) != Some(close_time) {
             return Err("invalid exchange candle duration".into());
+        }
+        if let Some(audit) = audit {
+            audit.exchange_candle(
+                &candle,
+                u64::try_from(close_time).map_err(|_| "invalid exchange close")?,
+            );
         }
         self.history.insert(
             close_time,
@@ -326,6 +336,7 @@ async fn serve_exchange(
     let mut last_book_review = Instant::now();
     let mut last_evaluated = None;
     let mut strategy_cache = EmaAtrCache::default();
+    strategy_cache.set_audit(scope.audit.clone());
     let mut position_open = false;
     let mut last_error = None;
     let clock = SystemClock;
@@ -358,7 +369,7 @@ async fn serve_exchange(
             }
             candle = entry.rx.recv(), if !entry.rx.is_closed() || !entry.rx.is_empty() => {
                 if let Some(candle) = candle {
-                    if let Err(error) = entry.insert(candle) {
+                    if let Err(error) = entry.insert(candle,scope.audit.as_ref()) {
                         eprintln!("exchange entry candle rejected: {error}");
                     }
                 }
@@ -366,7 +377,7 @@ async fn serve_exchange(
             }
             candle = trend.rx.recv(), if !trend.rx.is_closed() || !trend.rx.is_empty() => {
                 if let Some(candle) = candle {
-                    if let Err(error) = trend.insert(candle) {
+                    if let Err(error) = trend.insert(candle,scope.audit.as_ref()) {
                         eprintln!("exchange trend candle rejected: {error}");
                     }
                 }
@@ -552,6 +563,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     let now = SystemClock.now_ms();
     let owner = format!("exchange-{}-{now}", std::process::id());
     let mut scope = QualificationScope {
+        audit: None,
         bot: &settings.bot_name,
         account: &account,
         network: settings.network.as_str(),
@@ -597,6 +609,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         );
         let audit =
             roboperp_bot::recorder::Recorder::start(audit_scope, &effective, Some(mongo.clone()))?;
+        scope.audit = Some(audit.clone());
         let controller = Arc::new(
             ControllerRouter::exchange(scope.bot, effective, mongo.clone()).with_audit(Some(audit)),
         );
@@ -725,9 +738,9 @@ mod tests {
             source: PriceSource("exchange".into()),
             observed_at: Timestamp(1_800_000),
         };
-        feed.insert(candle.clone())?;
+        feed.insert(candle.clone(), None)?;
         candle.close_time = Timestamp(1_800_000);
-        feed.insert(candle.clone())?;
+        feed.insert(candle.clone(), None)?;
         assert_eq!(feed.history.len(), 1);
         assert_eq!(
             feed.history
@@ -738,11 +751,11 @@ mod tests {
         let mut future = candle.clone();
         future.open_time = candle.close_time;
         future.close_time = Timestamp(2_700_000);
-        feed.insert(future)?;
+        feed.insert(future, None)?;
         assert_eq!(feed.latest_closed(1_800_000), Some(1_800_000));
         assert_eq!(feed.latest_closed(1_799_999), None);
         candle.close_time = Timestamp(1_799_998);
-        assert!(feed.insert(candle).is_err());
+        assert!(feed.insert(candle, None).is_err());
         Ok(())
     }
 }

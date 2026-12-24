@@ -250,6 +250,13 @@ impl AuditStore {
                 bson::to_document(gap).map_err(|_| error("invalid audit gap"))?,
             );
         }
+        // A crash cannot acknowledge the observation without archiving
+        // the corresponding candle, including during old-epoch recovery.
+        if let AuditEvent::CandleObserved(c) = &record.event {
+            let candle = CandleRecord::from_perp_snapshot(&env.scope.network, c);
+            self.insert_candle(&env.scope, &candle, &mut session, true)
+                .await?;
+        }
         target.insert_one(row).session(&mut session).await?;
         session.commit_transaction().await?;
         Ok(outcome)
@@ -260,6 +267,20 @@ impl AuditStore {
         scope: &AuditScope,
         lease: &LeaseRecord,
         candle: &CandleRecord,
+    ) -> Result<(), StoreError> {
+        let mut session = self.fence(scope, lease).await?;
+        self.insert_candle(scope, candle, &mut session, false)
+            .await?;
+        session.commit_transaction().await?;
+        Ok(())
+    }
+
+    async fn insert_candle(
+        &self,
+        scope: &AuditScope,
+        candle: &CandleRecord,
+        session: &mut ClientSession,
+        observation: bool,
     ) -> Result<(), StoreError> {
         candle
             .validate()
@@ -272,22 +293,31 @@ impl AuditStore {
             "stream": row.get_document("stream").map_err(|_| error("invalid candle stream"))?,
             "open_time": row.get_i64("open_time").map_err(|_| error("invalid candle time"))?,
         };
-        let mut session = self.fence(scope, lease).await?;
+
         let candles = self.0.database.collection::<Document>(CANDLES);
-        if let Some(existing) = candles
+        if let Some(mut existing) = candles
             .find_one(key)
             .projection(doc! {"_id": 0})
-            .session(&mut session)
+            .session(&mut *session)
             .await?
         {
+            // The archive keeps the first observation. Subsequent observations
+            // have their own immutable timestamp in the log.
+            if observation {
+                existing.insert(
+                    "observed_at",
+                    row.get_i64("observed_at")
+                        .map_err(|_| error("invalid candle observation"))?,
+                );
+            }
             if existing != row {
                 session.abort_transaction().await?;
                 return Err(error("conflicting audit candle"));
             }
         } else {
-            candles.insert_one(row).session(&mut session).await?;
+            candles.insert_one(row).session(&mut *session).await?;
         }
-        session.commit_transaction().await?;
+
         Ok(())
     }
 }

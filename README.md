@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D5** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D6** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations and cached candles in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -79,13 +79,13 @@ records and closed candles under an active lease on a MongoDB replica set.
 The last committed sequence per scope is the durable cursor. The current
 owner can recover older unconfirmed records into `audit_late` without
 advancing that cursor. The [recorder](bin/roboperp-bot/src/recorder.rs)
-tracks startup, controller commands, accepted configuration changes and
-uncertain intervals. The daily bundle includes gaps that overlap the window.
+tracks startup, controller commands, accepted configuration changes, closed
+candles, strategy decisions, risk reviews and uncertain intervals. The daily bundle includes gaps that overlap the window.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D6 using the P2-1 candle contract. D6 captures
-   strategy state and inputs for historical replay. D8a covers exchange
+1. **Audit tracking.** Implement D7 to record order outcomes, protection
+   changes and operational transitions. D8a covers exchange
    reconciliation. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
@@ -485,7 +485,16 @@ offline paper runs. Use a replica set URI with a database name and place
 same directory across restarts. A directory alone exercises offline spooling
 and keeps new entries blocked until a lease can be verified.
 
-The worker accepts up to 256 pending messages. It bounds MongoDB operations
+The [decision recorder](bin/roboperp-bot/src/recorder/decisions.rs) captures
+strategy inputs, parameters, decisions (including no signal) and state hashes
+during warmup, recovery and live evaluation. It saves the canonical starting
+state at activation, on a new UTC candle day and after a discontinuity.
+Risk records include entry and exit reviews and, in exchange mode, portfolio
+guard decisions. MongoDB commits closed candles to `audit_candles` in the
+same transaction as the observation. Paper candles without measured volume
+use the strategy's zero fallback in a separate `paper_no_volume` stream.
+
+The worker accepts up to 2,048 pending messages. It bounds MongoDB operations
 at two seconds and writes unconfirmed records to a per-scope NDJSON spool
 (up to 10,000 records or 64 MiB). A lease lasts 30 seconds. The worker retries
 the oldest pending record first. During startup, lease expiry or a loss of

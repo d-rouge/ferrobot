@@ -156,6 +156,27 @@ impl StreamId {
 }
 
 impl CandleRecord {
+    /// Map an exclusive-close observation onto the shared perpetual dataset.
+    pub fn from_perp_snapshot(network: &str, c: &domain::trace::CandleSnapshot) -> Self {
+        Self {
+            stream: StreamId {
+                network: network.to_owned(),
+                product: "perp".into(),
+                market: c.market.0.clone(),
+                source: c.source.0.clone(),
+                timeframe: c.timeframe.0.clone(),
+            },
+            open_time: Timestamp(c.open_time.0),
+            close_time: Timestamp(c.close_time.0),
+            observed_at: Timestamp(c.observed_at.0),
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+        }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         let duration = self.stream.duration()?;
         utc(self.observed_at)?;

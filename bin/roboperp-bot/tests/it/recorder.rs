@@ -163,7 +163,25 @@ async fn protections_settle_during_mongo_and_spool_outage() {
         ));
         assert!(rt.position().is_none());
         router.shutdown_audit().await;
-        assert_eq!(read(&dir).len(), capacity.min(2));
+        let rows = read(&dir);
+        let expected = [
+            "startup",
+            "operator_command",
+            "candle_observed",
+            "candle_observed",
+        ];
+        assert_eq!(
+            rows.iter().map(|r| r.event.kind()).collect::<Vec<_>>(),
+            expected.iter().take(capacity).copied().collect::<Vec<_>>()
+        );
+        if capacity > 1 {
+            let AuditEvent::CandleObserved(c) = &rows[3].event else {
+                panic!("missing protective candle")
+            };
+            assert_eq!(c.close_time.0, stop as u64);
+            assert_eq!(c.observed_at.0, stop as u64);
+            assert_eq!(c.source.0, "paper_no_volume");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -330,4 +348,346 @@ fn hostile_paper_mongo_startup_spools_without_driver_panics() {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn daily_loss_and_open_reviews_replay_from_spool() {
+    let (dir, key) = fixture("review");
+    let recorder = Recorder::spawn(
+        key,
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW + 1)),
+    )
+    .unwrap();
+    let mut rt = runtime();
+    rt.set_audit(Some(recorder.clone()));
+    let capital = Decimal::from(1000);
+    rt.open_day(NOW, capital, Decimal::from(100), capital)
+        .unwrap();
+    rt.mark_funding_complete_through(Timestamp(NOW as u64))
+        .unwrap();
+    let (signal, quote) = entry_observations(NOW);
+    let assessment = rt
+        .review_entry(&signal, &quote, NOW, None, capital, false, false)
+        .unwrap();
+    assert!(matches!(
+        assessment.decision,
+        RiskDecision::Blocked {
+            reason: "daily_loss_limit"
+        }
+    ));
+    let exit = ExitReview {
+        trigger: RiskTrigger::Book,
+        event_id: "book-update".into(),
+        now_ms: NOW,
+        quote_as_of_ms: NOW,
+        protection_as_of_ms: NOW,
+        position: OpenRiskPosition {
+            trade_id: "open-trade".into(),
+            market: "BTC".into(),
+            direction: RiskDirection::Long,
+            quantity: Decimal::ONE,
+            entry_price: Decimal::from(100),
+            net_cash_pnl: Decimal::ZERO,
+            approved_trade_budget: Decimal::from(10),
+            size_decimals: 5,
+        },
+        executable_close_price: Decimal::from(75),
+        stop_trigger: Decimal::from(95),
+        stop_covered_quantity: Decimal::ONE,
+        next_funding_debit_per_unit: Decimal::ZERO,
+        action_pending: false,
+    };
+    rt.review_open(&exit).unwrap();
+    recorder.shutdown().await;
+    let rows = read(&dir);
+    let policy = |v: &serde_json::Value| {
+        PerpetualRisk::new(
+            serde_json::from_value(v["config"].clone()).unwrap(),
+            v["max_data_age_ms"].as_i64().unwrap(),
+        )
+        .unwrap()
+    };
+    let AuditEvent::EntryReviewed(entry) = &rows[1].event else {
+        panic!("missing entry")
+    };
+    let review: EntryReview = serde_json::from_value(entry.input["review"].clone()).unwrap();
+    let replay = policy(&entry.input).review_entry(&review).unwrap();
+    assert_eq!(json!(replay), entry.assessment);
+    assert!(matches!(
+        replay.decision,
+        RiskDecision::Blocked {
+            reason: "daily_loss_limit"
+        }
+    ));
+    assert_eq!(rows[1].envelope.signal_id.as_ref(), Some(&signal.id));
+    assert_eq!(rows[1].envelope.observed_at_ms, NOW);
+    assert_eq!(rows[1].envelope.recorded_at_ms, NOW + 1);
+    let AuditEvent::ExitReviewed(record) = &rows[2].event else {
+        panic!("missing exit")
+    };
+    let review: ExitReview = serde_json::from_value(record.input["review"].clone()).unwrap();
+    assert_eq!(
+        json!(policy(&record.input).review_open(&review).unwrap()),
+        record.decision
+    );
+    assert_eq!(
+        rows[2].envelope.trade_id.as_ref(),
+        Some(&exit.position.trade_id)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn replay_ema_steps_from_archived_state_including_warmup_and_no_signal() {
+    use roboperp_bot::strategy_runtime::{evaluate_ema_atr, EmaAtrCache, LocalCheckpoints};
+    use sha2::{Digest, Sha256};
+    use strategies::{
+        ema_atr::{EmaAtrBlock, EmaAtrState},
+        runtime::Strategy,
+        EmaAtrPullback, EMA_ATR_DEFAULTS,
+    };
+    let (dir, key) = fixture("steps");
+    let rec = Recorder::spawn(
+        key,
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let strategy = EmaAtrPullback::new(EMA_ATR_DEFAULTS, "BTC").unwrap();
+    let settings = super::strategy_runtime::SETTINGS;
+    let (trend, mut entry) = super::strategy_runtime::ema_history();
+    let mut cache = EmaAtrCache::default();
+    cache.set_audit(Some(rec.clone()));
+    let store = LocalCheckpoints::default();
+    let signal = evaluate_ema_atr(&strategy, settings, &trend, &entry, NOW, &store, &mut cache)
+        .await
+        .unwrap()
+        .signal
+        .unwrap();
+    for i in 0..2 {
+        entry.push(strategies::Candle {
+            open_time: NOW + i * 300000,
+            close_time: NOW + (i + 1) * 300000,
+            open: 115.,
+            high: 121.,
+            low: 114.,
+            close: 115.,
+            volume: None,
+        });
+    }
+    evaluate_ema_atr(
+        &strategy,
+        settings,
+        &trend,
+        &entry,
+        NOW + 600000,
+        &store,
+        &mut cache,
+    )
+    .await
+    .unwrap();
+    rec.shutdown().await;
+    let rows = read(&dir);
+    let mut state: Option<EmaAtrState> = None;
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut no_signal = false;
+    let mut correlated = false;
+    let digest = |v: &EmaAtrState| {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json_canonicalizer::to_vec(v).unwrap())
+        )
+    };
+    for row in rows.iter().skip(1) {
+        let AuditEvent::StrategyEvaluated(r) = &row.event else {
+            panic!("expected strategy step")
+        };
+        if let Some(text) = &r.canonical_state_before {
+            state = Some(serde_json::from_str(text).unwrap());
+        }
+        let before = state.as_ref().unwrap();
+        assert_eq!(digest(before), r.state_hash_before);
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json_canonicalizer::to_vec(&r.parameters).unwrap())
+            ),
+            r.parameter_hash
+        );
+        let params: roboperp_bot::strategy_runtime::StrategyExecutionSettings =
+            serde_json::from_value(r.parameters["execution"].clone()).unwrap();
+        let entry_ms = r.parameters["entry_ms"].as_i64().unwrap();
+        let strategy = EmaAtrPullback::with_timeframes(
+            serde_json::from_value(r.parameters["periods"].clone()).unwrap(),
+            r.parameters["market"].as_str().unwrap(),
+            r.parameters["trend_ms"].as_i64().unwrap(),
+            entry_ms,
+        )
+        .unwrap();
+        let anchor = r
+            .anchor
+            .primary
+            .0
+            .rsplit('|')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let bars = (r.activation.activation_open.0 - anchor) / entry_ms as u64;
+        let block = EmaAtrBlock::new(
+            strategy,
+            bars.try_into().unwrap(),
+            params.entry_history_bars,
+            params.trend_history_bars,
+            params.stop_atr_multiple,
+            params.target_r_multiple,
+        )
+        .unwrap();
+        let (after, decision) = block.step(before, &r.step_input, &Ok(None)).unwrap();
+        assert_eq!(decision, r.decision);
+        assert_eq!(digest(&after), r.state_hash_after);
+        state = Some(after);
+        correlated |= row.envelope.signal_id.as_ref() == Some(&signal.id);
+        no_signal |=
+            r.decision.actions.is_empty() && !r.decision.diagnostics.reason_codes.is_empty();
+        kinds.insert(json!(r.evaluation_kind).to_string());
+    }
+    assert!(no_signal && correlated);
+    assert_eq!(kinds.len(), 3);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated local MongoDB replica set"]
+async fn portfolio_block_replays_without_the_account_or_reservation_key() {
+    use risk_engine::{evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision};
+    use roboperp_bot::account_guard::{
+        reserve_account_risk, AccountGuardRequest, AccountGuardScope,
+    };
+    let (dir, mut key) = fixture("portfolio");
+    key.mode = Mode::Exchange;
+    let rec = Recorder::spawn(
+        key.clone(),
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let store = MongoStore::connect(&std::env::var("MONGODB_URI").unwrap())
+        .await
+        .unwrap();
+    let account = format!("private-{}", key.bot);
+    let request = AccountGuardRequest {
+        audit: Some((&rec, "entry-signal")),
+        scope: AccountGuardScope {
+            bot_name: &key.bot,
+            venue: "hyperliquid",
+            network: "testnet",
+            account: &account,
+            scope_id: "private-scope",
+        },
+        reservation_id: "private-reservation",
+        notional_usd: 200.,
+        margin_usd: 20.,
+        limits: AccountRiskLimits {
+            max_notional_usd: 100.,
+            max_margin_utilization: 1.,
+            max_open_positions: 4,
+            max_daily_loss_pct: 0.,
+        },
+        daily_start_equity_usd: Some(1000.),
+        daily_net_transfers_usd: 5.,
+        now_ms: 1_700_000_000_000,
+        max_snapshot_age_ms: 30000,
+        max_clock_skew_ms: risk_engine::DEFAULT_MAX_CLOCK_SKEW_MS,
+        reservation_ttl_ms: 60000,
+        lock_ttl_ms: 5000,
+    };
+    let outcome = reserve_account_risk(
+        &store,
+        &mock_exchange::MockExchange::default(),
+        &request,
+        async |_, _| Ok(Decimal::ZERO),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome.decision,
+        PortfolioDecision::Blocked {
+            reason: "account_notional_limit"
+        }
+    ));
+    rec.shutdown().await;
+    let rows = read(&dir);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private-"));
+    let AuditEvent::PortfolioReviewed(r) = &rows[1].event else {
+        panic!("missing guard")
+    };
+    let v = &r.snapshot;
+    let decision = evaluate_account_risk_at(
+        &serde_json::from_value(v["account"].clone()).unwrap(),
+        &serde_json::from_value(r.reservations.clone()).unwrap(),
+        v["notional_usd"].as_f64().unwrap(),
+        v["margin_usd"].as_f64().unwrap(),
+        &serde_json::from_value(r.limits.clone()).unwrap(),
+        v["daily_start_equity_usd"].as_f64(),
+        v["daily_net_transfers_usd"].as_f64().unwrap(),
+        v["now_ms"].as_i64().unwrap(),
+        v["max_snapshot_age_ms"].as_i64().unwrap(),
+        v["max_clock_skew_ms"].as_i64().unwrap(),
+    );
+    assert_eq!(json!(decision), r.decision);
+    assert_eq!(rows[1].envelope.signal_id.as_deref(), Some("entry-signal"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn off_grid_observation_does_not_poison_the_retry_queue() {
+    use domain::model::{Candle, Symbol, Timeframe, Timestamp};
+    use domain::trace::PriceSource;
+    let (dir, key) = fixture("grid");
+    let rec = Recorder::spawn(
+        key,
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    for open in [1, 900_000] {
+        let c = Candle {
+            symbol: Symbol::from("BTC"),
+            timeframe: Timeframe("15m".into()),
+            open_time: Timestamp(open),
+            close_time: Timestamp(open + 899_999),
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ONE,
+            source: PriceSource("exchange".into()),
+            observed_at: Timestamp(open + 900_000),
+        };
+        rec.exchange_candle(&c, open + 900_000);
+    }
+    rec.shutdown().await;
+    let rows = read(&dir);
+    assert_eq!(rows.len(), 2);
+    let AuditEvent::CandleObserved(c) = &rows[1].event else {
+        panic!("missing valid exchange candle")
+    };
+    assert_eq!(c.open_time.0, 900_000);
+    assert_eq!(c.close_time, c.observed_at);
+    assert_eq!(rows[1].envelope.seq, rows[0].envelope.seq + 1);
+    fs::remove_dir_all(dir).unwrap();
 }

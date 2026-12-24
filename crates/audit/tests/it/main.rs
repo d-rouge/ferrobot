@@ -145,6 +145,7 @@ fn strategy_record() -> StrategyEvaluatedRecord {
             primary: CursorId("BTC|5m|1800000000000".into()),
             secondary: BTreeMap::new(),
         },
+        canonical_state_before: None,
         state_hash_before: "before".into(),
         state_hash_after: "after".into(),
         state_reference: Some("checkpoint-1".into()),
@@ -157,6 +158,19 @@ fn strategy_record() -> StrategyEvaluatedRecord {
 fn all_events() -> Vec<AuditEvent> {
     vec![
         startup("0.1.0"),
+        AuditEvent::CandleObserved(domain::trace::CandleSnapshot {
+            market: domain::trace::MarketId("BTC".into()),
+            timeframe: Timeframe("5m".into()),
+            source: domain::trace::PriceSource("paper".into()),
+            open_time: domain::trace::TimestampMs(0),
+            close_time: domain::trace::TimestampMs(300000),
+            observed_at: domain::trace::TimestampMs(300001),
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ZERO,
+        }),
         AuditEvent::StrategyEvaluated(Box::new(strategy_record())),
         AuditEvent::EntryReviewed(EntryReviewedRecord {
             input: json!({"signal": "signal-1"}),

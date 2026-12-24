@@ -153,3 +153,90 @@ async fn audit_is_immutable_and_fenced_across_restart() {
         record
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated local MongoDB replica set"]
+async fn candle_archive_and_log_commit_together_even_on_reobservation() {
+    use domain::trace::{CandleSnapshot, MarketId, PriceSource, Timeframe, TimestampMs};
+    let uri = std::env::var("MONGODB_URI").unwrap();
+    let store = MongoStore::connect(&uri).await.unwrap();
+    let audit = store.audit_store().await.unwrap();
+    let fixture: CandleRecord = serde_json::from_str(
+        include_str!("../../../market-data/tests/fixtures/audit_candles.ndjson")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let bot = ObjectId::new().to_hex();
+    let scope = AuditScope {
+        bot: bot.clone(),
+        market: fixture.stream.market.clone(),
+        network: fixture.stream.network.clone(),
+        account_ref: "opaque".into(),
+        mode: Mode::Exchange,
+    };
+    let lease = store
+        .acquire_lease(
+            &AuditStore::lease_id(&scope).unwrap(),
+            "observer",
+            60000,
+            DateTime::now().timestamp_millis(),
+        )
+        .await
+        .unwrap();
+    let make = |seq, volume| {
+        let observed_at = fixture.observed_at.0 + seq;
+        AuditRecord::new(
+            scope.clone(),
+            seq,
+            observed_at as i64,
+            observed_at as i64,
+            lease.epoch,
+            AuditEvent::CandleObserved(CandleSnapshot {
+                market: MarketId(scope.market.clone()),
+                timeframe: Timeframe(fixture.stream.timeframe.clone()),
+                source: PriceSource(bot.clone()),
+                open_time: TimestampMs(fixture.open_time.0),
+                close_time: TimestampMs(fixture.close_time.0),
+                observed_at: TimestampMs(observed_at),
+                open: fixture.open,
+                high: fixture.high,
+                low: fixture.low,
+                close: fixture.close,
+                volume,
+            }),
+        )
+    };
+    audit
+        .append(&lease, &make(1, fixture.volume))
+        .await
+        .unwrap();
+    audit
+        .append(&lease, &make(2, fixture.volume))
+        .await
+        .unwrap();
+    assert!(audit
+        .append(&lease, &make(3, fixture.volume + domain::Decimal::ONE))
+        .await
+        .is_err());
+    assert_eq!(audit.cursor(&scope).await.unwrap(), 2);
+    let db = mongodb::Client::with_uri_str(&uri)
+        .await
+        .unwrap()
+        .default_database()
+        .unwrap();
+    let candles = db.collection::<Document>("audit_candles");
+    let filter = doc! {"stream.source":&bot};
+    assert_eq!(candles.count_documents(filter.clone()).await.unwrap(), 1);
+    let row = candles.find_one(filter).await.unwrap().unwrap();
+    assert_eq!(row.get_str("open").unwrap(), fixture.open.to_string());
+    assert_eq!(
+        row.get_i64("close_time").unwrap(),
+        fixture.close_time.0 as i64
+    );
+    assert_eq!(
+        row.get_i64("observed_at").unwrap(),
+        fixture.observed_at.0 as i64 + 1
+    );
+}

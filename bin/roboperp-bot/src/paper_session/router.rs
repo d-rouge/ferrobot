@@ -17,7 +17,7 @@ use strategies::{
     Candle,
 };
 
-type Runtime = StepRuntime<Router, LocalCheckpoints>;
+type Runtime = StepRuntime<crate::recorder::Observed<Router>, LocalCheckpoints>;
 pub(super) struct Run {
     activation: StrategyActivation,
     params: Params,
@@ -123,7 +123,14 @@ impl Run {
             }
             self.runtime = Some(
                 StepRuntime::restore(
-                    Router::default(),
+                    crate::recorder::Observed::new(
+                        Router::default(),
+                        rt.recorder(),
+                        &self.activation,
+                        || serde_json::json!(self.params),
+                        None,
+                        c.close_time,
+                    ),
                     self.params,
                     LocalCheckpoints::default(),
                     self.activation.clone(),

@@ -667,6 +667,7 @@ struct CheckpointPayload {
 
 #[derive(Debug, Clone)]
 pub struct QualificationScope<'a> {
+    pub audit: Option<crate::recorder::Recorder>,
     pub bot: &'a str,
     pub account: &'a str,
     pub network: &'a str,
@@ -1220,6 +1221,7 @@ async fn run_entry_cycle(
             (0, RuntimeState::default(), runtime)
         }
     };
+    runtime.set_audit(scope.audit.clone());
     if revision == 0 && runtime.persisted_state().events.is_empty() {
         runtime
             .mark_funding_complete_through(Timestamp(quote_ts as u64))
@@ -1314,6 +1316,10 @@ async fn run_entry_cycle(
     let reservation = reservation_id(&scope_id, &entry_cloid.0);
     let guard_now = clock.now_ms();
     let guard = AccountGuardRequest {
+        audit: scope
+            .audit
+            .as_ref()
+            .map(|audit| (audit, signal.id.as_str())),
         scope: guard_scope.clone(),
         reservation_id: &reservation,
         notional_usd: notional.as_f64(),

@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 24 dicembre 2026. D0–D5 sono complete. Decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
+Revisione del 24 dicembre 2026. D0–D6 sono complete. Esecuzione (D7), bundle completo e agent completo restano da implementare.
 
 ## 1. Obiettivo
 
@@ -40,10 +40,10 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | --- | --- | --- |
 | Trade eseguiti, prezzi, fee, funding, motivo di uscita | Sì, journal `execution_events`. [Modello](crates/journal/src/lib.rs#L89) | Provenienza delle uscite incompleta sui record storici ([PB-02, PB-05](PAPERBOT-AUDIT-FOLLOWUP.md)). |
 | Intento, budget approvato, osservazione del quote | Sì, `execution_intents`. [EntryIntent](crates/safety/src/runtime.rs#L48) | Lo stato viene sovrascritto: la sequenza e la durata delle transizioni si perdono. |
-| **Perché un segnale è stato bloccato** | No | Le decisioni di rischio sono pubblicate solo come ultimo stato. [Guardia](bin/roboperp-bot/src/account_guard.rs#L283), [stato runtime](bin/roboperp-bot/src/runtime_status.rs#L130) |
-| **Perché la strategia non ha generato segnali** | No | `analyze` produce il motivo di blocco, ma non viene salvato. [Strategia](crates/strategies/src/strategy.rs#L158) |
-| Input delle revisioni di rischio (entry ed exit) | Serializzabili da D4 | Manca la registrazione cronologica degli input e degli esiti in D6. [Tipi](crates/risk-engine/src/perpetual.rs#L127) |
-| Candele dell’intera giornata | Solo parzialmente | La cache conserva le barre richieste più un’ora: circa 11 ore sul 5 minuti. A fine giornata le candele del mattino possono essere già sparite. [Ritenzione](crates/market-data/src/lib.rs#L190) |
+| **Perché un segnale è stato bloccato** | Con recorder attivo | Il [guard di portafoglio](bin/roboperp-bot/src/account_guard.rs) interviene solo in modalità exchange. |
+| **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | La verifica automatica dell’intera giornata è prevista in D9. |
+| Input delle revisioni di rischio (entry ed exit) | Sì, [input ed esiti](bin/roboperp-bot/src/recorder/decisions.rs) | Lo storico inizia con l’attivazione del recorder. |
+| Candele dell’intera giornata | [Archivio](crates/telemetry/src/mongo/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
 | Errori, ambiguità, reconnect, stato di readiness nel tempo | No | `bot_events` è previsto ma il runtime non lo scrive. [Store](crates/telemetry/src/mongo.rs#L1055) |
 | Comandi dell’operatore e cambi di configurazione | Solo l’ultimo stato in `bots` | Nessuno storico di chi ha cambiato cosa e quando. [Router](bin/roboperp-bot/src/controller_http.rs#L199) |
 | Tempi di reazione (segnale → invio → fill → protezione) | No | I timestamp intermedi non sono conservati. |
@@ -271,10 +271,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Il worker gestisce timeout, spool limitato e recupero in ordine. Il lease conserva il marcatore di sessione aperta. In caso di perdita, `audit_unavailable` sospende le entry. Le protezioni restano operative. Il bundle e la sintesi riportano gli intervalli incerti anche con sequenze contigue.
 - [Test](bin/roboperp-bot/tests/it/recorder.rs) per protezione durante indisponibilità e saturazione, redazione, avvio paper con URI ostili e riavvio su replica set MongoDB. Nella prova locale su replica set, un avvio paper, un comando HTTP `/stop` e 128 pause NDJSON hanno prodotto 130 record consecutivi, con spool vuoto e chiusura confermata. Dimensionare i limiti sul volume reale delle decisioni in D6.
 
-**PR-D6 · Decisioni.** `StrategyEvaluated` (incluso il motivo per cui non c’è segnale), `EntryReviewed`, `PortfolioReviewed` ed `ExitReviewed` nei runtime paper ed exchange; salvataggio delle candele in `audit_candles`.
+**PR-D6 · Decisioni. Fatto.** Il [recorder](bin/roboperp-bot/src/recorder/decisions.rs) registra `StrategyEvaluated` prima della conversione del segnale, inclusi i passi senza segnale, `EntryReviewed` ed `ExitReviewed` in paper ed exchange. In exchange registra anche `PortfolioReviewed`.
 
-- P1-5 e P1-6 forniscono il runtime comune. Usare lo schema di P2-1 per le candele e il contratto di stato del §4.1 per `StepInput` e `Decision`. [Contratto Rust](crates/domain/src/strategy.rs) · [Roadmap della strategia](STRATEGY-PROPOSAL.md#phase-1--foundations-done)
-- **Test:** una entry bloccata per `daily_loss_limit` lascia un record il cui input, rivalutato, produce lo stesso blocco.
+- Ogni passo conserva input, decisione, parametri, hash degli stati e fase di valutazione. Lo stato canonico iniziale è archiviato a ogni attivazione, cambio di giorno UTC della candela e discontinuità.
+- Lo [store](crates/telemetry/src/mongo/audit_store.rs) salva `CandleObserved` e la candela P2-1 in `audit_candles` nella stessa transazione. Una nuova osservazione con gli stessi valori mantiene l’ora della prima osservazione nell’archivio.
+- I [test di replay](bin/roboperp-bot/tests/it/recorder.rs) riproducono il blocco `daily_loss_limit`, l’uscita, le valutazioni EMA/ATR e la decisione del guard di portafoglio. I [test MongoDB](crates/telemetry/tests/it/main.rs) verificano anche il rollback su valori discordanti.
 
 **PR-D7 · Esecuzione e operatività.** `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`, con proiezione verso `bot_events` per chiudere la lacuna di [§6.2](ARCHITECTURE.md#62-operational-logs-bot_events). Test con `mock-exchange`:
 

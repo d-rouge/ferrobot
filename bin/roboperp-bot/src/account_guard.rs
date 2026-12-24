@@ -41,6 +41,7 @@ impl AccountGuardScope<'_> {
 
 #[derive(Debug, Clone)]
 pub struct AccountGuardRequest<'a> {
+    pub audit: Option<(&'a crate::recorder::Recorder, &'a str)>,
     pub scope: AccountGuardScope<'a>,
     pub reservation_id: &'a str,
     pub notional_usd: f64,
@@ -247,6 +248,29 @@ async fn reserve_locked(
         request.max_snapshot_age_ms,
         request.max_clock_skew_ms,
     );
+    if let Some((audit, signal)) = request.audit {
+        let input = serde_json::json!({
+            "account": snapshot,
+            "daily_start_equity_usd": daily_start,
+            "daily_net_transfers_usd": daily_net_transfers_usd,
+            "now_ms": now,
+            "notional_usd": request.notional_usd,
+            "margin_usd": request.margin_usd,
+            "max_snapshot_age_ms": request.max_snapshot_age_ms,
+            "max_clock_skew_ms": request.max_clock_skew_ms,
+        });
+        audit.observe(
+            ::audit::AuditEvent::PortfolioReviewed(::audit::PortfolioReviewedRecord {
+                snapshot: input,
+                reservations: serde_json::json!(reservations_before),
+                limits: serde_json::json!(request.limits),
+                decision: serde_json::json!(decision),
+            }),
+            now,
+            Some(signal),
+            None,
+        );
+    }
     let reservation_installed = if decision == PortfolioDecision::Allowed {
         store
             .insert_account_reservation(
@@ -344,6 +368,20 @@ async fn publish_decision(
         PortfolioDecision::Allowed => (true, "ok"),
         PortfolioDecision::Blocked { reason } => (false, reason),
     };
+    // A guard may fail closed before the arithmetic has any inputs.
+    if let (None, Some((audit, signal))) = (&outcome.snapshot, request.audit) {
+        audit.observe(
+            ::audit::AuditEvent::PortfolioReviewed(::audit::PortfolioReviewedRecord {
+                snapshot: serde_json::Value::Null,
+                reservations: serde_json::Value::Null,
+                limits: serde_json::json!(request.limits),
+                decision: serde_json::json!(outcome.decision),
+            }),
+            now_ms,
+            Some(signal),
+            None,
+        );
+    }
     let snapshot = outcome.snapshot.as_ref();
     let payload = serde_json::json!({
             "allowed": allowed,
