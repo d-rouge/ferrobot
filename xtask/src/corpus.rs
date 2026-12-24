@@ -5,6 +5,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use audit::{AuditError, AuditRecord, AuditScope, AuditSpool, SpoolConfig};
 use domain::model::{BookLevel as DomainBookLevel, Direction, Timestamp};
 use domain::trace::Mode;
 use domain::Decimal;
@@ -763,6 +764,65 @@ fn invalid_primitive_inputs() -> Result<(), String> {
     )
 }
 
+fn hostile_audit_inputs() -> Result<(), String> {
+    let fixture = "hostile_audit_inputs";
+    check(
+        AuditRecord::from_json_line("{\"schema_version\":\"audit/v1\",\"record_id\":").is_err(),
+        fixture,
+        "truncated audit JSON was accepted",
+    )?;
+    let mut huge = String::from("{\"schema_version\":\"audit/v1\",\"record_id\":\"");
+    huge.push_str(&"a".repeat(300 * 1024));
+    huge.push_str("\"}");
+    check(
+        AuditRecord::from_json_line(&huge).is_err(),
+        fixture,
+        "oversized audit JSON string was accepted",
+    )?;
+    let scope = AuditScope {
+        bot: "bot".into(),
+        account_ref: "acct".into(),
+        network: "testnet".into(),
+        mode: Mode::Paper,
+        market: "BTC".into(),
+    };
+    let record = AuditRecord::new(
+        scope,
+        1,
+        1_000,
+        1_000,
+        1,
+        audit::AuditEvent::ErrorClassified(audit::ErrorClassifiedRecord {
+            shape: domain::trace::ErrorShape::Transport,
+            classification: domain::trace::ErrorClass::Retryable,
+            operation: "read".into(),
+            message: "x".repeat(2_000),
+            cause_chain: Vec::new(),
+        }),
+    );
+    check(
+        record.validate().is_err(),
+        fixture,
+        "oversized classified message was accepted",
+    )?;
+    let dir = std::env::temp_dir().join(format!("roboperp-audit-hostile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{fixture}: create temp dir: {e}"))?;
+    let path = dir.join("spool.ndjson");
+    std::fs::write(
+        &path,
+        "{\"schema_version\":\"audit/v1\",\"record_id\":\"broken",
+    )
+    .map_err(|e| format!("{fixture}: write temp spool: {e}"))?;
+    let result = AuditSpool::open(&path, SpoolConfig::default());
+    let _ = std::fs::remove_dir_all(&dir);
+    check(
+        matches!(result, Err(AuditError(_))),
+        fixture,
+        "truncated spool record was accepted",
+    )
+}
+
 type HostileCase = fn() -> Result<(), String>;
 
 pub fn run() -> Result<usize, String> {
@@ -802,6 +862,7 @@ pub fn run() -> Result<usize, String> {
         ("invalid_chop_series", invalid_chop_series),
         ("invalid_volume_series", invalid_volume_series),
         ("invalid_primitive_inputs", invalid_primitive_inputs),
+        ("hostile_audit_inputs", hostile_audit_inputs),
     ];
     for &(name, case) in cases {
         match catch_unwind(AssertUnwindSafe(case)) {

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/domain",
+    "crates/audit",
     "crates/exchange-port",
     "crates/market-data",
     "crates/safety",
@@ -40,6 +41,7 @@ reqwest = { version = "0.13", default-features = true, features = ["json"] }
 axum = "0.8"
 
 domain = { path = "crates/domain" }
+audit = { path = "crates/audit" }
 exchange-port = { path = "crates/exchange-port" }
 market-data = { path = "crates/market-data" }
 safety = { path = "crates/safety" }

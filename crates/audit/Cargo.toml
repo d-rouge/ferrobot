@@ -1,0 +1,17 @@
+[package]
+name = "audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Audit record types, sinks and bounded local spool"
+
+[dependencies]
+domain = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ const REQUIRED_ATTRIBUTES: &[&str] = &[
 /// Names of every internal (workspace) crate, in dependency-key form.
 const MEMBERS: &[&str] = &[
     "domain",
+    "audit",
     "exchange-port",
     "market-data",
     "safety",
@@ -157,6 +158,7 @@ fn parse_internal_deps(manifest: &Path) -> Result<(String, Vec<String>), String>
 fn allowed(name: &str) -> Option<&'static [&'static str]> {
     let list: &'static [&'static str] = match name {
         "domain" => [].as_slice(),
+        "audit" => ["domain"].as_slice(),
         "exchange-port" => ["domain"].as_slice(),
         "market-data" => ["domain"].as_slice(),
         "safety" => ["domain", "exchange-port"].as_slice(),

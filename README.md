@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 and PR-D1** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0, PR-D1 and PR-D2** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations and cached candles in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -71,13 +71,17 @@ C08, C10, C14, C15 and completeness; the remaining checks stay
 `warn` in C08, and a verified failure determines `non_conforme`. The
 [audit agent procedure](docs/audit/DAILY-AUDIT-AGENT.md) and the
 [example bundle with planted problems](fixtures/audit/README.md) are committed.
+The [audit crate](crates/audit/src/lib.rs) provides the record envelope and
+types, `AuditSink`, `MemorySink` and the bounded NDJSON spool with persistent
+saturation recovery via `AuditGap`.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Run D2 → D3 → D5 (recorder and durable storage). Use
-   the P2-1 candle contract for D6. D6 captures strategy state and inputs for
-   historical replay. D8a covers exchange reconciliation. Incomplete evidence
-   limits the daily verdict. [Audit dependencies](AUDIT-PLAN.md#dipendenze)
+1. **Audit tracking.** Run D3 → D5 (durable storage in `telemetry` and the
+   recorder in the binary). Use the P2-1 candle contract for D6. D6 captures
+   strategy state and inputs for historical replay. D8a covers exchange
+   reconciliation. Incomplete evidence limits the daily verdict.
+   [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss
      adjustment, then operator sign-off ([cutover review](RISK-QUALIFICATION.md#cutover-review)).

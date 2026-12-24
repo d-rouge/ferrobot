@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 23 dicembre 2026. D0, D1 e D4 sono complete. Il tracciamento delle decisioni, il bundle completo e l’agent completo restano da implementare.
+Revisione del 24 dicembre 2026. D0, D1, D2 e D4 sono complete. Persistenza e recorder (D3/D5), decisioni ed esecuzione (D6/D7), bundle completo e agent completo restano da implementare.
 
 ## 1. Obiettivo
 
@@ -247,11 +247,12 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 ### Fase 1 · Tracciamento delle decisioni
 
-**PR-D2 · Crate `audit` e sink.** Tipi dei record ed envelope, trait `AuditSink`, `MemorySink`, spool NDJSON limitato; registrazione in `xtask layers` e `roots`. Test:
+**PR-D2 · Crate `audit` e sink. Fatto.** [Crate](crates/audit/src/lib.rs), [tipi dei record](crates/audit/src/records.rs), [sink](crates/audit/src/sink.rs) e [spool](crates/audit/src/spool.rs), registrati in [layers](xtask/src/checks.rs) e `roots`.
 
-- lo spool preserva l’ordine dopo una riapertura;
-- dopo saturazione e riavvio il primo ripristino utile segnala l’intervallo incerto con `AuditGap`;
-- input ostili (JSON troncato, stringhe enormi) restituiscono errori e vengono aggiunti al corpus.
+- Envelope comune (`schema_version = audit/v1`, `record_id`, scope con riferimento account opaco, `seq`, timestamp, `fencing_epoch`, correlazioni) e tutti i tipi di record previsti: `Startup`, `StrategyEvaluated`, `EntryReviewed`, `PortfolioReviewed`, `ExitReviewed`, `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged`, `ErrorClassified`, `OperatorCommand`, `ConfigChanged` e `AuditGap`.
+- `AuditSink` e `MemorySink` ordinato e idempotente verso i retry identici; conflitti di `record_id` e `seq` respinti.
+- Spool NDJSON durevole limitato per record e byte, con file di stato laterale. Dopo saturazione e riavvio `take_recovery_gap` restituisce una sola volta l’intervallo incerto come `AuditGapRecord`.
+- **Test:** [integrazione](crates/audit/tests/it/main.rs) per round-trip di tutte le varianti, ordine dopo riapertura, saturazione per record e byte con `AuditGap` unico dopo il riavvio, sink in memoria e input ostili; [corpus](xtask/src/corpus.rs) aggiornato con JSON troncato, stringa enorme e spool troncato.
 
 **PR-D3 · Persistenza in `telemetry`.** Collezioni `audit_log` e `audit_candles` con write concern `majority`, indici unici e nessuna API di update o delete. Test con MongoDB reale tramite `MONGODB_URI`:
 

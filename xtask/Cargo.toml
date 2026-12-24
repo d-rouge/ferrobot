@@ -9,6 +9,7 @@ description = "Repository tooling: ci, gap, roots, layers, corpus"
 
 [dependencies]
 domain = { workspace = true }
+audit = { workspace = true }
 journal = { workspace = true }
 risk-engine = { workspace = true }
 paper-venue = { workspace = true }
