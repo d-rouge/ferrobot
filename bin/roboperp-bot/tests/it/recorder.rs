@@ -447,6 +447,20 @@ async fn daily_loss_and_open_reviews_replay_from_spool() {
         rows[2].envelope.trade_id.as_ref(),
         Some(&exit.position.trade_id)
     );
+    let replayed = replay_report(rows.clone(), NOW + 1, NOW + 2);
+    assert_eq!(replay_state(&replayed, "C03"), "pass");
+    assert_eq!(replayed["conformance"]["risk"]["matching"], 2);
+    let mut edited = rows.clone();
+    let AuditEvent::ExitReviewed(r) = &mut edited[2].event else {
+        panic!()
+    };
+    r.decision = json!({"decision":"hold"});
+    let mismatch = replay_report(edited, NOW + 1, NOW + 2);
+    assert_eq!(replay_state(&mismatch, "C03"), "fail");
+    assert_eq!(
+        mismatch["conformance"]["risk"]["details"][0]["record_id"],
+        rows[2].envelope.record_id
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -832,4 +846,280 @@ async fn lost_ack_is_reconciled_without_resubmitting_the_entry() {
         .any(|r| matches!(&r.event,AuditEvent::OrderSubmitted(o) if o.reduce_only)));
     assert!(rows.iter().any(|r|matches!(&r.event,AuditEvent::ReconStateChanged(s) if s.state==domain::trace::ReconState::VerifiedFlat)));
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn replay_report(mut rows: Vec<AuditRecord>, from: i64, to: i64) -> serde_json::Value {
+    use roboperp_bot::audit::{build_bundle, build_input};
+    let scope = rows.first().unwrap().envelope.scope.clone();
+    let end = rows.last().unwrap().envelope.seq + 1;
+    rows.push(AuditRecord::new(
+        scope.clone(),
+        end,
+        to,
+        to,
+        rows.last().unwrap().envelope.fencing_epoch,
+        AuditEvent::ReadinessChanged(::audit::ReadinessChangedRecord {
+            ready: true,
+            entries_paused: false,
+            reason: None,
+        }),
+    ));
+    let docs = telemetry::AuditDocuments {
+        audit_log: rows,
+        ..Default::default()
+    };
+    let input = build_input(&docs, &scope.bot, None, None, "replay", from, to, to + 1).unwrap();
+    build_bundle(&input).unwrap()
+}
+
+fn replay_state(report: &serde_json::Value, id: &str) -> serde_json::Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap()["state"]
+        .clone()
+}
+
+async fn archived_day() -> Vec<AuditRecord> {
+    use domain::model::{Candle, Symbol, Timeframe};
+    use roboperp_bot::strategy_runtime::{evaluate_ema_atr, EmaAtrCache, LocalCheckpoints};
+    use strategies::{runtime::CheckpointStore, EmaAtrPullback, EMA_ATR_DEFAULTS};
+    let (dir, key) = fixture("daily-replay");
+    let rec = Recorder::spawn(
+        key.clone(),
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let (mut trend, mut entry) = super::strategy_runtime::ema_history();
+    let strategy = EmaAtrPullback::new(EMA_ATR_DEFAULTS, "BTC").unwrap();
+    let settings = super::strategy_runtime::SETTINGS;
+    let store = LocalCheckpoints::default();
+    let mut cache = EmaAtrCache::default();
+    cache.set_audit(Some(rec.clone()));
+    let mut rt = runtime();
+    rt.set_audit(Some(rec.clone()));
+    let capital = Decimal::from(1000);
+    rt.open_day(NOW, capital, Decimal::from(100), capital)
+        .unwrap();
+    rt.mark_funding_complete_through(Timestamp(NOW as u64))
+        .unwrap();
+    let (signal, quote) = entry_observations(NOW);
+    rt.review_entry(&signal, &quote, NOW, None, capital, false, false)
+        .unwrap();
+    for index in 0..4 {
+        let now = NOW + index * 300_000;
+        if index > 0 {
+            let bar = strategies::Candle {
+                open_time: now - 300_000,
+                close_time: now,
+                open: 115.,
+                high: 121.,
+                low: 114.,
+                close: 115.,
+                volume: None,
+            };
+            entry.push(bar);
+            if index == 3 {
+                trend.push(strategies::Candle {
+                    open_time: now - 900_000,
+                    ..bar
+                });
+            }
+        }
+        let c = entry.last().unwrap();
+        let dec = |v: f64| v.to_string().parse::<Decimal>().unwrap();
+        rec.exchange_candle(
+            &Candle {
+                symbol: Symbol::from("BTC"),
+                timeframe: Timeframe("5m".into()),
+                open_time: Timestamp(c.open_time as u64),
+                close_time: Timestamp(now as u64 - 1),
+                open: dec(c.open),
+                high: dec(c.high),
+                low: dec(c.low),
+                close: dec(c.close),
+                volume: Decimal::ZERO,
+                source: domain::trace::PriceSource("exchange".into()),
+                observed_at: Timestamp(now as u64),
+            },
+            now as u64,
+        );
+        evaluate_ema_atr(&strategy, settings, &trend, &entry, now, &store, &mut cache)
+            .await
+            .unwrap();
+        cache.shutdown(&store).await.unwrap();
+    }
+    rec.shutdown().await;
+    let rows = read(&dir);
+    fs::remove_dir_all(dir).unwrap();
+    let operational: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| match &r.event {
+            AuditEvent::StrategyEvaluated(s)
+                if s.evaluation_kind == ::audit::EvaluationKind::Operational =>
+            {
+                Some((i, s))
+            }
+            _ => None,
+        })
+        .collect();
+    let retained = store.load(&operational[0].1.activation).await.unwrap();
+    assert_eq!(
+        retained.len(),
+        domain::strategy::STRATEGY_CHECKPOINT_RETENTION
+    );
+    assert!(retained
+        .iter()
+        .all(|c| c.candle_id != operational[0].1.candle_id));
+    rows
+}
+
+#[tokio::test]
+async fn daily_replay_survives_checkpoint_rotation_and_attributes_divergences() {
+    let rows = archived_day().await;
+    let key = rows.first().unwrap().envelope.scope.clone();
+    let report = |rows| replay_report(rows, NOW, NOW + 900_001);
+    let clean = report(rows.clone());
+    for id in ["C01", "C02", "C03"] {
+        assert_eq!(replay_state(&clean, id), "pass", "{}", clean["conformance"]);
+    }
+    assert_eq!(clean["conformance"]["status"], "pass");
+    let index = rows.iter().enumerate().filter(|(_,r)| matches!(&r.event,AuditEvent::StrategyEvaluated(s) if s.evaluation_kind==::audit::EvaluationKind::Operational)).nth(1).unwrap().0;
+    let mut changed = rows.clone();
+    let AuditEvent::StrategyEvaluated(step) = &mut changed[index].event else {
+        panic!()
+    };
+    step.parameters["execution"]["stop_atr_multiple"] = json!(9.5);
+    let divergence = report(changed);
+    assert_eq!(replay_state(&divergence, "C02"), "fail");
+    let issue = &divergence["conformance"]["strategy"]["details"][0];
+    assert_eq!(issue["record_id"], rows[index].envelope.record_id);
+    assert_eq!(issue["reason"], "parameter_hash");
+    let mut unavailable = rows.clone();
+    let AuditEvent::StrategyEvaluated(s) = &mut unavailable[index].event else {
+        panic!()
+    };
+    s.engine_version = "unsupported".into();
+    let unknown = report(unavailable);
+    assert_eq!(replay_state(&unknown, "C02"), "not_evaluable");
+    assert_eq!(
+        unknown["conformance"]["strategy"]["details"][0]["reason"],
+        "unsupported_strategy_version"
+    );
+    let mut altered = rows.clone();
+    let AuditEvent::StrategyEvaluated(s) = &mut altered[index].event else {
+        panic!()
+    };
+    s.decision.diagnostics.reason_codes.push("altered".into());
+    let mismatch = report(altered);
+    assert_eq!(mismatch["conformance"]["strategy"]["divergent"], 1);
+    assert_eq!(mismatch["conformance"]["strategy"]["unavailable"], 0);
+    let mut incomplete = rows.clone();
+    incomplete.remove(index);
+    let gap = report(incomplete);
+    assert_eq!(replay_state(&gap, "C02"), "not_evaluable");
+    assert!(
+        gap["conformance"]["strategy"]["unavailable"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let mut duplicate = rows.clone();
+    let mut extra = rows[index].clone();
+    extra.envelope.seq = rows.last().unwrap().envelope.seq + 1;
+    extra.envelope.record_id = "another-evaluation".into();
+    duplicate.push(extra);
+    assert_eq!(replay_state(&report(duplicate), "C01"), "fail");
+    let mut reduced = rows.clone();
+    reduced.push(AuditRecord::new(
+        key,
+        rows.last().unwrap().envelope.seq + 1,
+        NOW + 900_000,
+        NOW + 900_000,
+        rows.last().unwrap().envelope.fencing_epoch,
+        AuditEvent::HoldSummary {
+            from_ms: NOW,
+            to_ms: NOW + 900_000,
+            total: 5,
+            retained: 0,
+        },
+    ));
+    let partial = report(reduced);
+    assert_eq!(replay_state(&partial, "C03"), "not_evaluable");
+    assert_eq!(partial["conformance"]["risk"]["omitted"], 5);
+    assert_eq!(partial["conformance"]["risk"]["coverage"], "partial");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated local MongoDB replica set"]
+async fn subday_replay_recovers_archive_before_left_boundary() {
+    let rows = archived_day().await;
+    let key = rows.first().unwrap().envelope.scope.clone();
+    let store = MongoStore::connect(&std::env::var("MONGODB_URI").unwrap())
+        .await
+        .unwrap();
+    let audit = store.audit_store().await.unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = AuditStore::lease_id(&key).unwrap();
+    let lease = store
+        .acquire_lease(&id, "replay", 60000, now)
+        .await
+        .unwrap();
+    audit.begin_session(&key, &lease, now).await.unwrap();
+    let mut seq = 0;
+    for row in rows {
+        if let AuditEvent::StrategyEvaluated(s) = row.event {
+            seq += 1;
+            let at = s.step_input.candle.close_time.0 as i64;
+            let record = AuditRecord::new(
+                key.clone(),
+                seq,
+                at,
+                at,
+                lease.epoch,
+                AuditEvent::StrategyEvaluated(s),
+            );
+            audit.append(&lease, &record).await.unwrap();
+        }
+    }
+    let from = NOW + 600_000;
+    let docs = store
+        .load_audit_documents(&key.bot, from, from + 1)
+        .await
+        .unwrap();
+    let input = roboperp_bot::audit::build_input(
+        &docs,
+        &key.bot,
+        None,
+        None,
+        "sample",
+        from,
+        from + 1,
+        now,
+    )
+    .unwrap();
+    let report = roboperp_bot::audit::build_bundle(&input).unwrap();
+    assert_eq!(
+        replay_state(&report, "C02"),
+        "pass",
+        "{}",
+        report["conformance"]
+    );
+    assert_eq!(report["conformance"]["strategy"]["matching"], 1);
+    store
+        .release_lease(
+            &id,
+            "replay",
+            lease.epoch,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .unwrap();
 }

@@ -61,12 +61,12 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D8a** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D9** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations, candles and audit records in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
 under `reports/audit/<bot>/<day>/`. It builds trade timelines, reports
-operational incidents and evaluates C04–C15 where the recorded
+operational incidents and evaluates C01–C15 where the recorded
 evidence permits. See [daily audit thresholds](#daily-audit-thresholds). A missing `exit_price_source` produces
 `warn` in C08, and a verified failure determines `non_conforme`. The
 [audit agent procedure](docs/audit/DAILY-AUDIT-AGENT.md) and the
@@ -83,6 +83,17 @@ tracks startup, controller commands, accepted configuration changes, closed
 candles, strategy decisions, risk reviews, execution and operational changes.
 The daily bundle includes gaps that overlap the window.
 
+The [decision replay](bin/roboperp-bot/src/audit/bundle/replay.rs) compares
+operational evaluations with observed entry candles (C01), reruns EMA/ATR
+and regime router steps from archived state (C02), and reruns the recorded
+entry and open-position risk reviews (C03). It uses the committed log in
+sequence order. Warmup and recovery steps rebuild state without adding
+operational evaluations. A missing input or an unsupported version interrupts
+strategy replay until a verified state is available. The `conformance` section
+identifies discrepancies by record and lists unavailable and omitted reviews.
+The recorder retains full reviews. Imported `hold_summary` records with
+omitted inputs make risk coverage partial.
+
 For C09 the perpetual exchange runtime samples venue positions every 15
 minutes, pages through fills and refreshes the previous 24 hours of funding.
 It stores immutable, account-scoped intervals in `audit_venue_history`.
@@ -94,7 +105,7 @@ coverage yields `not_evaluable`. Paper runs exclude C09.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D9 for strategy and risk replay. Incomplete evidence limits the daily verdict.
+1. **Audit tracking.** Implement D10 for blocked signal estimates and historical comparisons. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss

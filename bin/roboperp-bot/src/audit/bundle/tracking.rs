@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Report {
+    pub complete: bool,
     pub checks: Vec<Value>,
     pub log: Value,
     pub operations: Value,
@@ -983,6 +984,7 @@ pub(super) fn analyze(input: &AuditInput, dossiers: &mut [Value]) -> Result<Repo
         ),
     ];
     Ok(Report {
+        complete,
         checks,
         log,
         operations,

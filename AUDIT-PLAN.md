@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D8a sono complete. Segue D9 per la rivalutazione delle decisioni.
+Revisione del 26 dicembre 2026. D0–D9 sono complete. Segue D10 per i segnali bloccati e lo storico.
 
 ## 1. Obiettivo
 
@@ -41,14 +41,14 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | Trade eseguiti, prezzi, fee, funding, motivo di uscita | Sì, journal `execution_events`. [Modello](crates/journal/src/lib.rs#L89) | Provenienza delle uscite incompleta sui record storici ([PB-02, PB-05](PAPERBOT-AUDIT-FOLLOWUP.md)). |
 | Intento, budget approvato, osservazione del quote | Sì, `execution_intents`. [EntryIntent](crates/safety/src/runtime.rs#L48) | Le transizioni sono disponibili nel log da D7. |
 | **Perché un segnale è stato bloccato** | Con recorder attivo | Il [guard di portafoglio](bin/roboperp-bot/src/account_guard.rs) interviene solo in modalità exchange. |
-| **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | La verifica automatica dell’intera giornata è prevista in D9. |
+| **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | D9 richiede lo stato iniziale e gli input di ogni passo. |
 | Input delle revisioni di rischio (entry ed exit) | Sì, [input ed esiti](bin/roboperp-bot/src/recorder/decisions.rs) | Lo storico inizia con l’attivazione del recorder. |
 | Candele dell’intera giornata | [Archivio](crates/telemetry/src/mongo/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
 | Errori, ambiguità, reconnect, stato di readiness nel tempo | [Eventi operativi](bin/roboperp-bot/src/recorder/operations.rs) e proiezione in `bot_events` | Da D8 il watchdog exchange registra anche i contatori di trasporto e lo scarto dell’orologio. |
 | Comandi dell’operatore e cambi di configurazione | Sì, con recorder attivo | Le motivazioni libere vengono oscurate. |
 | Tempi di reazione (segnale → invio → fill → protezione) | Timestamp e correlazioni nel log | D8 calcola le latenze nel bundle. |
 
-**Conseguenza.** Con i dati attuali un agent può ricostruire *cosa* è successo sui trade eseguiti. Non può dire *perché* il bot non ha operato, né verificare che le decisioni rispettassero la logica.
+**Copertura.** Il bundle distingue decisioni riprodotte, divergenze e input mancanti. La stima del risultato ipotetico dei segnali bloccati resta in D10.
 
 ## 4. Architettura
 
@@ -296,11 +296,10 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Il [test con mock-exchange](bin/roboperp-bot/tests/it/audit.rs) verifica due giorni adiacenti, riduzione parziale a mezzanotte, duplicati e funding tardivo. Una fee discordante produce `fail` con copertura completa. Una pagina mancante produce `not_evaluable`.
 - Il [test MongoDB](crates/telemetry/tests/it/main.rs) verifica immutabilità e rilettura dello snapshot e dei movimenti dopo la riconnessione.
 
-**PR-D9 · Rivalutazione.** C01–C03: la strategia viene rieseguita dallo stato verificato con gli input originali e il rischio con gli input salvati, e ogni divergenza viene riportata. Test:
+**PR-D9 · Rivalutazione. Fatto.** Il [replay](bin/roboperp-bot/src/audit/bundle/replay.rs) verifica la copertura delle candele di ingresso (C01), le decisioni, i motivi e gli hash di stato di EMA/ATR e del router di regime (C02), le valutazioni di ingresso e di posizione aperta con la policy archiviata (C03). La sezione `conformance` attribuisce le divergenze ai record originali.
 
-- una giornata conforme produce zero divergenze;
-- alterando un parametro nel record la divergenza viene individuata e attribuita alla decisione corretta.
-- riprodurre la giornata dopo la rotazione dei tre checkpoint operativi. Rimuovere un input e verificare che la copertura si interrompa. Una serie di `Hold` aggregati impedisce un verdetto di piena conformità.
+- Il [lettore MongoDB](crates/telemetry/src/mongo/audit_store.rs) recupera lo stato precedente anche per una finestra infragiornaliera. Warmup e recupero contribuiscono al replay senza duplicare le valutazioni operative.
+- I [test](bin/roboperp-bot/tests/it/recorder.rs) coprono rotazione dei tre checkpoint, input mancanti, parametri alterati, decisioni discordanti e revisioni omesse. Il recorder mantiene la modalità completa. Il lettore riconosce i riepiloghi `hold_summary` e segnala copertura parziale.
 
 **PR-D10 · Segnali mancati e storico.** Stima dell’esito dei segnali bloccati e confronto con i bundle precedenti. Le stime sono sempre etichettate come tali.
 

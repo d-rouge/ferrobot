@@ -418,13 +418,29 @@ impl MongoStore {
                     .await?;
                 if let Some(row) = prior {
                     let previous = validated_record(row)?;
-                    // Keep the state needed across midnight without loading
-                    // historical strategy inputs, candles or book reviews.
+                    // Keep operational state across midnight without loading old book reviews.
                     let mut history=collection.find(doc!{"scope":&scope,"seq":{"$lt":i64::try_from(previous.envelope.seq).map_err(|_|error("invalid audit sequence"))?},
                         "record":{"$regex":r#""event":\{"kind":"(startup|config_changed|operator_command|readiness_changed|intent_transition|order_submitted|order_outcome|protection_changed|audit_gap)""#}
                     }).sort(doc!{"seq":1}).await?;
                     while let Some(row) = history.try_next().await? {
                         result.push(validated_record(row)?);
+                    }
+                    // A sub-day report can start between two archived states.
+                    // Read back to the most recent independent strategy anchor.
+                    if !matches!(&previous.event,AuditEvent::StrategyEvaluated(r) if r.canonical_state_before.is_some())
+                    {
+                        let mut steps = collection.find(doc!{"scope":&scope,"seq":{"$lt":i64::try_from(previous.envelope.seq).map_err(|_|error("invalid audit sequence"))?},
+                            "record":{"$regex":r#""event":\{"kind":"strategy_evaluated""#}
+                        }).sort(doc!{"seq":-1}).await?;
+                        while let Some(row) = steps.try_next().await? {
+                            let step = validated_record(row)?;
+                            let anchor = matches!(&step.event,AuditEvent::StrategyEvaluated(r) if r.canonical_state_before.is_some());
+                            result.push(step);
+                            if anchor {
+                                break;
+                            }
+                        }
+                        result.sort_by_key(|r| r.envelope.seq);
                     }
                     result.push(previous);
                 }

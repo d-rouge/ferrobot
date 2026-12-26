@@ -18,6 +18,17 @@ use candles::CandlePlan;
 
 pub use candles::strategy_anchor;
 
+/// Apply the same candle grid, identity and secondary-history checks to an
+/// archived step as to a live step, without writing operational checkpoints.
+pub fn validate_archived_input(
+    descriptor: &StrategyDescriptor,
+    activation: &StrategyActivation,
+    input: &StepInput,
+) -> Result<bool, StrategyError> {
+    CandlePlan::from_activation(descriptor, activation)?
+        .validate_input(input.candle.open_time, input)
+}
+
 const CHECKPOINT_INTERVAL: u64 = 12;
 
 /// A pure fold over closed candles and execution feedback.

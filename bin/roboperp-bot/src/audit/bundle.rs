@@ -1,5 +1,6 @@
 //! Deterministic daily accounting and operational audit.
 mod reconciliation;
+mod replay;
 mod tracking;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1372,22 +1373,8 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
     );
 
     let mut tracking = tracking::analyze(input, &mut dossiers)?;
-    let mut checks = vec![
-        not_evaluable_check(
-            "C01",
-            "Evaluation coverage",
-            "requires audit tracking (PR-D6) and saved candles (PR-D3)",
-        ),
-        not_evaluable_check(
-            "C02",
-            "Strategy conformance",
-            "requires saved StepInput/Decision records (PR-D6/D9)",
-        ),
-        not_evaluable_check(
-            "C03",
-            "Risk conformance",
-            "requires saved review inputs (PR-D6/D9)",
-        ),
+    let (mut checks, conformance) = replay::analyze(input, tracking.complete);
+    checks.extend([
         c08,
         if effective_mode == "paper" {
             check_json(
@@ -1407,7 +1394,7 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
         c10,
         c14,
         c15,
-    ];
+    ]);
     checks.append(&mut tracking.checks);
     checks.sort_by_key(|v| {
         v.get("id")
@@ -1501,13 +1488,6 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
         "binary_version": input.config.binary_version,
         "policy_version": input.config.policy_version,
 
-    });
-
-    let conformance = json!({
-        "status": "not_evaluable",
-        "reason": "strategy and risk re-evaluation required saved inputs (PR-D6/D9)",
-        "strategy": {"evaluated": 0, "matching": 0, "divergent": 0, "coverage": "none"},
-        "risk": {"evaluated": 0, "matching": 0, "divergent": 0, "coverage": "none"},
     });
 
     Ok(json!({
@@ -1659,6 +1639,26 @@ pub fn render_summary(bundle: &Value) -> Result<String, String> {
         ),
     ] {
         let _ = writeln!(out, "- {name}  {}", text(bundle.pointer(path)));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Decision replay");
+    let _ = writeln!(
+        out,
+        "| Area | Total | Matching | Divergent | Unavailable | Omitted |"
+    );
+    let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: | ---: |");
+    for area in ["strategy", "risk"] {
+        let result = bundle.get("conformance").and_then(|v| v.get(area));
+        let count = |key| text(result.and_then(|v| v.get(key)));
+        let _ = writeln!(
+            out,
+            "| {area} | {} | {} | {} | {} | {} |",
+            count("total"),
+            count("matching"),
+            count("divergent"),
+            count("unavailable"),
+            count("omitted")
+        );
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Checks");

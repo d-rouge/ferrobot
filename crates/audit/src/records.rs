@@ -400,6 +400,13 @@ pub enum AuditEvent {
     EntryReviewed(EntryReviewedRecord),
     PortfolioReviewed(PortfolioReviewedRecord),
     ExitReviewed(ExitReviewedRecord),
+    /// Counts for reduced logging. Retained reviews have separate ExitReviewed rows.
+    HoldSummary {
+        from_ms: i64,
+        to_ms: i64,
+        total: u64,
+        retained: u64,
+    },
     OrderSubmitted(OrderSubmittedRecord),
     OrderOutcome(OrderOutcomeRecord),
     ProtectionChanged(ProtectionChangedRecord),
@@ -422,6 +429,7 @@ impl AuditEvent {
             Self::EntryReviewed(_) => "entry_reviewed",
             Self::PortfolioReviewed(_) => "portfolio_reviewed",
             Self::ExitReviewed(_) => "exit_reviewed",
+            Self::HoldSummary { .. } => "hold_summary",
             Self::OrderSubmitted(_) => "order_submitted",
             Self::OrderOutcome(_) => "order_outcome",
             Self::ProtectionChanged(_) => "protection_changed",
@@ -489,6 +497,17 @@ impl AuditEvent {
                 object_size_guard(&record.reservations, "reservations")?;
                 object_size_guard(&record.limits, "limits")?;
                 object_size_guard(&record.decision, "decision")
+            }
+            Self::HoldSummary {
+                from_ms,
+                to_ms,
+                total,
+                retained,
+            } => {
+                if *from_ms < 0 || from_ms >= to_ms || *total == 0 || retained >= total {
+                    return Err(invalid("invalid omitted Hold interval"));
+                }
+                Ok(())
             }
             Self::ExitReviewed(record) => {
                 valid_bounded(&record.policy_version, MAX_ID_BYTES, "policy_version")?;
