@@ -1185,3 +1185,147 @@ fn exchange_history_must_match_checkpoint_account_and_as_of_time() {
     assert_eq!(state(&docs, TO), "not_evaluable");
     assert_eq!(state(&docs, TO + 1), "pass");
 }
+
+#[test]
+fn daily_reports_preserve_verdict_coverage_and_finding_references() {
+    for (case, expected, failures) in [
+        ("example", "non_determinabile", vec![]),
+        (
+            "violations",
+            "non_conforme",
+            vec!["C02", "C04", "C06", "C15"],
+        ),
+    ] {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audit")
+            .join(case);
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let bundle: Value = serde_json::from_str(&read("bundle.json")).unwrap();
+        assert_eq!(render_summary(&bundle).unwrap(), read("summary.md"));
+        let verdict = &bundle["verdict"];
+        assert_eq!(verdict["status"], expected);
+        assert_eq!(verdict["failing"], json!(failures));
+        assert!(!verdict["not_evaluable"].as_array().unwrap().is_empty());
+
+        let report = read("report.md");
+        let sections: Vec<_> = report
+            .split("## ")
+            .skip(1)
+            .map(|s| s.split_once('\n').unwrap())
+            .collect();
+        assert_eq!(
+            sections.iter().map(|(title, _)| *title).collect::<Vec<_>>(),
+            [
+                "Esito",
+                "Rispetto della logica",
+                "Problemi",
+                "Perché è andata così",
+                "Cosa correggere",
+                "Cosa ha funzionato",
+                "Limiti"
+            ]
+        );
+        assert!(sections[0].1.trim().starts_with(&format!("**{expected}**")));
+        let rows: Vec<_> = sections[1]
+            .1
+            .lines()
+            .filter(|s| s.starts_with("| C"))
+            .collect();
+        assert_eq!(rows.len(), 15);
+        for (i, row) in rows.iter().enumerate() {
+            let id = format!("C{:02}", i + 1);
+            let c = check(&bundle, &id);
+            let coverage = &c["coverage"];
+            let applicable = c["applicable"].as_bool().unwrap();
+            let state = c["state"].as_str().unwrap();
+            let cells: Vec<_> = row.split('|').map(str::trim).collect();
+            assert_eq!(cells[1], id);
+            assert_eq!(cells[3], if applicable { "sì" } else { "no" });
+            assert_eq!(cells[4], format!("`{state}`"));
+            let partial = if applicable && coverage["complete"] == false {
+                " parziale"
+            } else {
+                ""
+            };
+            assert_eq!(
+                cells[5],
+                format!(
+                    "{}/{}{partial}",
+                    coverage["evaluated"], coverage["required"]
+                )
+            );
+            if matches!(state, "fail" | "warn") {
+                let problem = sections[2]
+                    .1
+                    .lines()
+                    .find(|line| line.starts_with(&format!("- **{id} ")))
+                    .unwrap();
+                let evidence = c["evidence"].as_array().unwrap();
+                assert!(!evidence.is_empty());
+                for item in evidence {
+                    let reference = ["record_id", "event_id", "trade_id"]
+                        .iter()
+                        .find_map(|key| item[*key].as_str())
+                        .unwrap();
+                    assert!(
+                        problem.contains(&format!("`{reference}`")),
+                        "{id}: {reference}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn violations_report_explains_the_four_failures_even_with_partial_admission_history() {
+    let bundle: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/audit/violations/bundle.json"
+    ))
+    .unwrap();
+    let problems = include_str!("../../../../fixtures/audit/violations/report.md")
+        .split("## Problemi")
+        .nth(1)
+        .unwrap()
+        .split("##")
+        .next()
+        .unwrap();
+    let timeline = bundle["trades"][0]["timeline"].as_array().unwrap();
+    let admission = check(&bundle, "C04");
+    assert_eq!(admission["coverage"]["complete"], false);
+    let pause = timeline
+        .windows(2)
+        .find(|pair| pair[1]["record_id"] == admission["evidence"][0]["record_id"])
+        .unwrap();
+    assert_eq!(pause[0]["detail"]["entries_paused"], true);
+    assert!(problems.contains(pause[0]["record_id"].as_str().unwrap()));
+    assert!(problems.contains("entries_paused=true"));
+
+    let decision = &check(&bundle, "C02")["evidence"][0];
+    let reasons = |side: &str| {
+        decision[side]["diagnostics"]["reason_codes"]
+            .as_array()
+            .unwrap()
+    };
+    let extra = reasons("recorded")
+        .iter()
+        .find(|code| !reasons("replayed").contains(code))
+        .unwrap();
+    assert!(problems.contains(extra.as_str().unwrap()));
+
+    let protection = check(&bundle, "C06");
+    let verified = timeline
+        .iter()
+        .find(|row| row["record_id"] == protection["evidence"][0]["record_id"])
+        .unwrap();
+    assert!(problems.contains(&format!(
+        "{} ms contro {} ms",
+        verified["elapsed_ms"], protection["thresholds"]["window_ms"]
+    )));
+    let loss = &check(&bundle, "C15")["evidence"][0];
+    assert!(problems.contains(&format!(
+        "{} supera il budget {}",
+        loss["loss"].as_str().unwrap(),
+        loss["budget"].as_str().unwrap()
+    )));
+}

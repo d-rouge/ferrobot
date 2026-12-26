@@ -1,0 +1,930 @@
+{
+  "schema": "daily-audit/v1",
+  "generated_at_ms": 1800090000000,
+  "bot": "test-bot",
+  "network": "testnet",
+  "mode": "paper",
+  "market": "BTC",
+  "calendar_day_utc": "2027-01-15",
+  "window": {
+    "from": 1799971200000,
+    "to": 1800057600000,
+    "semantics": "[from, to)"
+  },
+  "verdict": {
+    "status": "non_conforme",
+    "reasons": [
+      "failed checks: C02, C04, C06, C15"
+    ],
+    "failing": [
+      "C02",
+      "C04",
+      "C06",
+      "C15"
+    ],
+    "not_evaluable": [
+      "C01",
+      "C03",
+      "C05",
+      "C11"
+    ],
+    "warnings": []
+  },
+  "completeness": {
+    "sources": {
+      "audit_log": {
+        "read": true,
+        "count": 127,
+        "detail": null
+      },
+      "bot": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "capital_allocations": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "intents": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "journal": {
+        "read": true,
+        "count": 2,
+        "detail": null
+      },
+      "market_candles": {
+        "read": false,
+        "count": 0,
+        "detail": null
+      },
+      "risk_state": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      },
+      "safety_state": {
+        "read": true,
+        "count": 1,
+        "detail": null
+      }
+    },
+    "journal_events_total": 2,
+    "journal_events_in_window": 2,
+    "journal_duplicate_ids": [],
+    "seq_range": {
+      "first": 1,
+      "last": 127
+    },
+    "audit_log": {
+      "available": true,
+      "records": 127,
+      "gap_count": 0,
+      "gaps": [],
+      "sequence_holes": [],
+      "lease_changes": [],
+      "late_record_ids": [],
+      "start_covered": true,
+      "end_covered": true,
+      "complete": true
+    },
+    "gaps": [],
+    "candle_gaps": [],
+    "missing_exit_provenance": 0,
+    "missing_candles": 0,
+    "risk_state_present": true,
+    "safety_state_present": true,
+    "tracking_started": true
+  },
+  "overview": {
+    "opening_balance": "1000",
+    "closing_balance": "994.9025",
+    "opening_equity": "1000",
+    "closing_equity": "994.9025",
+    "realized_gross": "-5",
+    "realized_pnl": "-5.0975",
+    "fees": "0.0975",
+    "funding": "0",
+    "unrealized_pnl": "0",
+    "day_pnl": "-5.0975",
+    "trades": {
+      "opened": 1,
+      "closed": 1,
+      "wins": 0,
+      "losses": 1,
+      "mean_r": "-1.0195",
+      "total": 1
+    },
+    "signals": {
+      "generated": 1,
+      "executed": 1,
+      "blocked": 0,
+      "blocked_by_reason": {},
+      "complete": true
+    },
+    "daily_loss_limit": "10.00",
+    "daily_loss_used": "5.0975",
+    "daily_loss_fraction_used": "0.50975",
+    "max_daily_trades": 6,
+    "readiness": {
+      "available": true,
+      "ready_ms": 57599800,
+      "not_ready_ms": 150,
+      "unknown_ms": 28800050,
+      "intervals": [
+        {
+          "from": 1799971200000,
+          "to": 1800000000050,
+          "state": "unknown"
+        },
+        {
+          "from": 1800000000050,
+          "to": 1800000000200,
+          "state": "not_ready"
+        },
+        {
+          "from": 1800000000200,
+          "to": 1800057600000,
+          "state": "ready"
+        }
+      ],
+      "last_snapshot": null,
+      "complete": false
+    },
+    "exit_events": 1
+  },
+  "checks": [
+    {
+      "id": "C01",
+      "name": "Evaluation coverage",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 1,
+        "required": 192,
+        "complete": false
+      },
+      "thresholds": {
+        "entry_ms": 300000
+      },
+      "evidence": [],
+      "reason": "Missing closed candles or incomplete log"
+    },
+    {
+      "id": "C02",
+      "name": "Strategy conformance",
+      "applicable": true,
+      "state": "fail",
+      "coverage": {
+        "evaluated": 120,
+        "required": 120,
+        "complete": true
+      },
+      "thresholds": {},
+      "evidence": [
+        {
+          "record_id": "test-bot:testnet:paper:BTC:121",
+          "seq": 121,
+          "signal_id": "trade",
+          "trade_id": "trade",
+          "candle_id": "BTC|5m|1799999700000",
+          "reason": "decision",
+          "recorded": {
+            "actions": [
+              {
+                "kind": "enter",
+                "direction": "long",
+                "signal_id": "BTC:1799999700000:LONG",
+                "stop": {
+                  "kind": "distance",
+                  "value": 3.4224489795918354
+                },
+                "target_policy": {
+                  "kind": "risk_multiple",
+                  "value": 1.5
+                },
+                "execution": {
+                  "kind": "protected_ioc"
+                },
+                "reason": "signal"
+              }
+            ],
+            "diagnostics": {
+              "regime": null,
+              "module": null,
+              "reason_codes": [
+                "signal",
+                "unexpected_override"
+              ],
+              "indicators": {
+                "atr": 2.8520408163265296,
+                "previous_signal_ema": 110.84999999999998,
+                "signal_ema": 111.13095238095237,
+                "trend_fast_ema": 118.94999999999999,
+                "trend_slow_ema": 117.44999999999997
+              }
+            },
+            "readiness": {
+              "status": "ready"
+            }
+          },
+          "replayed": {
+            "actions": [
+              {
+                "kind": "enter",
+                "direction": "long",
+                "signal_id": "BTC:1799999700000:LONG",
+                "stop": {
+                  "kind": "distance",
+                  "value": 3.4224489795918354
+                },
+                "target_policy": {
+                  "kind": "risk_multiple",
+                  "value": 1.5
+                },
+                "execution": {
+                  "kind": "protected_ioc"
+                },
+                "reason": "signal"
+              }
+            ],
+            "diagnostics": {
+              "regime": null,
+              "module": null,
+              "reason_codes": [
+                "signal"
+              ],
+              "indicators": {
+                "atr": 2.8520408163265296,
+                "previous_signal_ema": 110.84999999999998,
+                "signal_ema": 111.13095238095237,
+                "trend_fast_ema": 118.94999999999999,
+                "trend_slow_ema": 117.44999999999997
+              }
+            },
+            "readiness": {
+              "status": "ready"
+            }
+          }
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C03",
+      "name": "Risk conformance",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "Incomplete log, unavailable replay inputs or omitted reviews"
+    },
+    {
+      "id": "C04",
+      "name": "Entry admission",
+      "applicable": true,
+      "state": "fail",
+      "coverage": {
+        "evaluated": 1,
+        "required": 1,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [
+        {
+          "record_id": "test-bot:testnet:paper:BTC:123",
+          "reason": "entry_while_blocked"
+        }
+      ],
+      "reason": "Missing admission history or submission evidence"
+    },
+    {
+      "id": "C05",
+      "name": "Daily and account limits",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 1,
+        "complete": false
+      },
+      "thresholds": {
+        "source": "recorded_review"
+      },
+      "evidence": [],
+      "reason": "Incomplete policy or account evidence"
+    },
+    {
+      "id": "C06",
+      "name": "Protection lifecycle",
+      "applicable": true,
+      "state": "fail",
+      "coverage": {
+        "evaluated": 4,
+        "required": 4,
+        "complete": true
+      },
+      "thresholds": {
+        "window_ms": 10
+      },
+      "evidence": [
+        {
+          "record_id": "test-bot:testnet:paper:BTC:126",
+          "reason": "protection_deadline_exceeded"
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C07",
+      "name": "Ambiguous outcomes",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 2,
+        "required": 2,
+        "complete": true
+      },
+      "thresholds": {
+        "max_submissions_per_intent": 1
+      },
+      "evidence": [],
+      "reason": null
+    },
+    {
+      "id": "C08",
+      "name": "Exit coherence",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 1,
+        "required": 1,
+        "complete": true
+      },
+      "thresholds": {
+        "requires_exit_price_source": true,
+        "requires_trigger_candle_for": "trade_ohlc"
+      },
+      "evidence": [],
+      "reason": null
+    },
+    {
+      "id": "C09",
+      "name": "End-of-day venue reconciliation",
+      "applicable": false,
+      "state": "not_applicable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": "exchange-only check; excluded in paper mode"
+    },
+    {
+      "id": "C10",
+      "name": "Cost assumptions",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 2,
+        "required": 2,
+        "complete": true
+      },
+      "thresholds": {
+        "fee_bps": "5",
+        "slippage_bps": "2"
+      },
+      "evidence": [],
+      "reason": null
+    },
+    {
+      "id": "C11",
+      "name": "Market data quality",
+      "applicable": true,
+      "state": "not_evaluable",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": false
+      },
+      "thresholds": {
+        "source": "recorded_review",
+        "max_reconnects": null,
+        "max_http_fallbacks": null
+      },
+      "evidence": [],
+      "reason": "Incomplete data observations or missing connection thresholds"
+    },
+    {
+      "id": "C12",
+      "name": "Audit tracking completeness",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 382,
+        "required": 382,
+        "complete": true
+      },
+      "thresholds": {
+        "sequence_step": 1
+      },
+      "evidence": [],
+      "reason": null
+    },
+    {
+      "id": "C13",
+      "name": "Configuration changes",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 0,
+        "required": 0,
+        "complete": true
+      },
+      "thresholds": {},
+      "evidence": [],
+      "reason": null
+    },
+    {
+      "id": "C14",
+      "name": "Mode consistency",
+      "applicable": true,
+      "state": "pass",
+      "coverage": {
+        "evaluated": 1,
+        "required": 1,
+        "complete": true
+      },
+      "thresholds": {
+        "expected_mode": "paper",
+        "expected_network": "testnet"
+      },
+      "evidence": [
+        {
+          "source": "description",
+          "execution": "hyperliquid testnet paper simulation",
+          "market": "BTC perpetual",
+          "network": "Testnet"
+        },
+        {
+          "source": "journal:trade:OPEN",
+          "mode": "paper"
+        },
+        {
+          "source": "journal:trade:CLOSE",
+          "mode": "paper"
+        },
+        {
+          "source": "intent:intent",
+          "mode": "paper"
+        },
+        {
+          "source": "bot_settings",
+          "mode": "paper"
+        }
+      ],
+      "reason": null
+    },
+    {
+      "id": "C15",
+      "name": "Trade risk budget",
+      "applicable": true,
+      "state": "fail",
+      "coverage": {
+        "evaluated": 1,
+        "required": 1,
+        "complete": true
+      },
+      "thresholds": {
+        "rule": "loss <= approved_trade_budget"
+      },
+      "evidence": [
+        {
+          "trade_id": "trade",
+          "budget": "5",
+          "loss": "5.0975",
+          "net_pnl": "-5.0975",
+          "funding": "0",
+          "fees": "0.0975",
+          "causes": [
+            "stop_or_gap"
+          ]
+        }
+      ],
+      "reason": null
+    }
+  ],
+  "conformance": {
+    "status": "fail",
+    "strategy": {
+      "total": 120,
+      "evaluated": 120,
+      "matching": 119,
+      "divergent": 1,
+      "unavailable": 0,
+      "omitted": 0,
+      "coverage": "complete",
+      "details": [
+        {
+          "record_id": "test-bot:testnet:paper:BTC:121",
+          "seq": 121,
+          "signal_id": "trade",
+          "trade_id": "trade",
+          "candle_id": "BTC|5m|1799999700000",
+          "reason": "decision",
+          "recorded": {
+            "actions": [
+              {
+                "kind": "enter",
+                "direction": "long",
+                "signal_id": "BTC:1799999700000:LONG",
+                "stop": {
+                  "kind": "distance",
+                  "value": 3.4224489795918354
+                },
+                "target_policy": {
+                  "kind": "risk_multiple",
+                  "value": 1.5
+                },
+                "execution": {
+                  "kind": "protected_ioc"
+                },
+                "reason": "signal"
+              }
+            ],
+            "diagnostics": {
+              "regime": null,
+              "module": null,
+              "reason_codes": [
+                "signal",
+                "unexpected_override"
+              ],
+              "indicators": {
+                "atr": 2.8520408163265296,
+                "previous_signal_ema": 110.84999999999998,
+                "signal_ema": 111.13095238095237,
+                "trend_fast_ema": 118.94999999999999,
+                "trend_slow_ema": 117.44999999999997
+              }
+            },
+            "readiness": {
+              "status": "ready"
+            }
+          },
+          "replayed": {
+            "actions": [
+              {
+                "kind": "enter",
+                "direction": "long",
+                "signal_id": "BTC:1799999700000:LONG",
+                "stop": {
+                  "kind": "distance",
+                  "value": 3.4224489795918354
+                },
+                "target_policy": {
+                  "kind": "risk_multiple",
+                  "value": 1.5
+                },
+                "execution": {
+                  "kind": "protected_ioc"
+                },
+                "reason": "signal"
+              }
+            ],
+            "diagnostics": {
+              "regime": null,
+              "module": null,
+              "reason_codes": [
+                "signal"
+              ],
+              "indicators": {
+                "atr": 2.8520408163265296,
+                "previous_signal_ema": 110.84999999999998,
+                "signal_ema": 111.13095238095237,
+                "trend_fast_ema": 118.94999999999999,
+                "trend_slow_ema": 117.44999999999997
+              }
+            },
+            "readiness": {
+              "status": "ready"
+            }
+          }
+        }
+      ]
+    },
+    "risk": {
+      "total": 0,
+      "evaluated": 0,
+      "matching": 0,
+      "divergent": 0,
+      "unavailable": 0,
+      "omitted": 0,
+      "coverage": "none",
+      "details": []
+    }
+  },
+  "trades": [
+    {
+      "trade_id": "trade",
+      "market": "BTC",
+      "direction": "LONG",
+      "opened_at": 1800000000120,
+      "closed_at": 1800000600000,
+      "entry": {
+        "event_id": "trade:OPEN",
+        "price": "100",
+        "quantity": "1",
+        "stop": "95",
+        "target": "110",
+        "fee": "0.05",
+        "quote_bid": "99.99",
+        "quote_ask": "100",
+        "quote_timestamp": 1800000000110,
+        "slippage_price": "0",
+        "slippage_bps": "0",
+        "slippage_within_assumption": true,
+        "signal_candle_time": 1799999400120
+      },
+      "planned": {
+        "intent_id": "intent",
+        "signal_id": "trade",
+        "price": "100",
+        "quantity": "1",
+        "stop": "95",
+        "target": "110",
+        "approved_trade_budget": "5",
+        "state": "PROTECTED",
+        "filled_price": "100",
+        "filled_quantity": "1",
+        "filled_fee": "0.05"
+      },
+      "approved_trade_budget": "5",
+      "exits": [
+        {
+          "event_id": "trade:CLOSE",
+          "timestamp": 1800000600000,
+          "type": "CLOSE",
+          "price": "95",
+          "quantity": "1",
+          "fee": "0.0475",
+          "realized_pnl": "-5.0975",
+          "funding": null,
+          "reason": "STOP",
+          "exit_price_source": "trade_ohlc",
+          "has_trigger_candle": true,
+          "funding_unavailable": false,
+          "candle_unavailable": false
+        }
+      ],
+      "exit_checks": [
+        {
+          "event_id": "trade:CLOSE",
+          "reason": "STOP",
+          "exit_price_source": "trade_ohlc",
+          "path_consistent": true,
+          "path_evidence": "candle 1800000300000 low=94 high=101 stop=95",
+          "issues": [],
+          "contradictions": []
+        }
+      ],
+      "exit_reason": "STOP",
+      "closed": true,
+      "funding": "0",
+      "fees": "0.0975",
+      "gross_realized": "-5",
+      "net_pnl": "-5.0975",
+      "initial_risk": "5",
+      "r": "-1.0195",
+      "result": {
+        "status": "closed",
+        "exit_reason": "STOP",
+        "net_pnl": "-5.0975",
+        "r": "-1.0195",
+        "budget": "5",
+        "loss": "5.0975"
+      },
+      "opening_protection": null,
+      "timeline_available": true,
+      "timeline": [
+        {
+          "record_id": "test-bot:testnet:paper:BTC:121",
+          "seq": 121,
+          "kind": "strategy_evaluated",
+          "observed_at_ms": 1800000000000,
+          "recorded_at_ms": 1800000000000,
+          "signal_id": "trade",
+          "intent_id": null,
+          "client_order_id": null,
+          "detail": {
+            "candle_id": "BTC|5m|1799999700000",
+            "evaluation": "operational"
+          },
+          "elapsed_ms": null
+        },
+        {
+          "record_id": "test-bot:testnet:paper:BTC:122",
+          "seq": 122,
+          "kind": "readiness_changed",
+          "observed_at_ms": 1800000000050,
+          "recorded_at_ms": 1800000000050,
+          "signal_id": null,
+          "intent_id": null,
+          "client_order_id": null,
+          "detail": {
+            "kind": "readiness_changed",
+            "ready": false,
+            "entries_paused": true
+          },
+          "elapsed_ms": 50
+        },
+        {
+          "record_id": "test-bot:testnet:paper:BTC:123",
+          "seq": 123,
+          "kind": "order_submitted",
+          "observed_at_ms": 1800000000100,
+          "recorded_at_ms": 1800000000100,
+          "signal_id": "trade",
+          "intent_id": "intent",
+          "client_order_id": "client",
+          "detail": {
+            "kind": "order_submitted",
+            "client_order_id": "client",
+            "side": "buy",
+            "quantity": "1",
+            "limit_price": "101",
+            "reduce_only": false,
+            "submitted_at_ms": 1800000000100
+          },
+          "elapsed_ms": 50
+        },
+        {
+          "record_id": "test-bot:testnet:paper:BTC:124",
+          "seq": 124,
+          "kind": "order_outcome",
+          "observed_at_ms": 1800000000110,
+          "recorded_at_ms": 1800000000110,
+          "signal_id": "trade",
+          "intent_id": "intent",
+          "client_order_id": "client",
+          "detail": {
+            "kind": "order_outcome",
+            "client_order_id": "client",
+            "outcome": "ambiguous",
+            "settled_at_ms": 1800000000120
+          },
+          "elapsed_ms": 10
+        },
+        {
+          "record_id": "test-bot:testnet:paper:BTC:125",
+          "seq": 125,
+          "kind": "order_outcome",
+          "observed_at_ms": 1800000000120,
+          "recorded_at_ms": 1800000000120,
+          "signal_id": "trade",
+          "intent_id": "intent",
+          "client_order_id": "client",
+          "detail": {
+            "kind": "order_outcome",
+            "client_order_id": "client",
+            "outcome": "filled",
+            "filled_quantity": "1",
+            "settled_at_ms": 1800000000120
+          },
+          "elapsed_ms": 10
+        },
+        {
+          "record_id": "test-bot:testnet:paper:BTC:126",
+          "seq": 126,
+          "kind": "protection_changed",
+          "observed_at_ms": 1800000000150,
+          "recorded_at_ms": 1800000000150,
+          "signal_id": "trade",
+          "intent_id": "intent",
+          "client_order_id": "client",
+          "detail": {
+            "kind": "protection_changed",
+            "trade_id": "trade",
+            "generation": 0,
+            "stop_trigger": "95",
+            "target_trigger": "110",
+            "covered_quantity": "1",
+            "venue_verified": true,
+            "observed_at_ms": 1800000000150
+          },
+          "elapsed_ms": 30
+        }
+      ]
+    }
+  ],
+  "missed": [],
+  "operations": {
+    "status": "partial",
+    "errors": [],
+    "incidents_by_class": {},
+    "ambiguous_orders": [
+      {
+        "record_id": "test-bot:testnet:paper:BTC:124",
+        "intent_id": "intent",
+        "client_order_id": "client",
+        "trade_id": "trade"
+      }
+    ],
+    "unresolved_intents": [],
+    "reconnects": null,
+    "http_fallbacks": null,
+    "connection_incidents": [],
+    "absolute_clock_skew_ms": {
+      "samples": 0,
+      "p50": null,
+      "p95": null,
+      "max": null
+    },
+    "latencies": {
+      "unit": "ms",
+      "method": "nearest_rank",
+      "clock": "recorded_at_ms",
+      "signal_to_submit": {
+        "samples": 1,
+        "p50": 100,
+        "p95": 100,
+        "max": 100
+      },
+      "submit_to_fill": {
+        "samples": 1,
+        "p50": 20,
+        "p95": 20,
+        "max": 20
+      },
+      "fill_to_protection": {
+        "samples": 1,
+        "p50": 30,
+        "p95": 30,
+        "max": 30
+      }
+    },
+    "unprotected_intervals": [
+      {
+        "trade_id": "trade",
+        "from": 1800000000120,
+        "to": 1800000000150,
+        "duration_ms": 30,
+        "verified": true,
+        "record_id": "test-bot:testnet:paper:BTC:125"
+      }
+    ],
+    "quote_age_ms": {
+      "samples": 0,
+      "p50": null,
+      "p95": null,
+      "max": null
+    },
+    "future_quote_skew_ms": {
+      "samples": 0,
+      "p50": null,
+      "p95": null,
+      "max": null
+    },
+    "candle_gaps": [],
+    "reason": "Incomplete log, connection, clock, quote or candle observations"
+  },
+  "config": {
+    "active": {
+      "market": "BTC",
+      "network": "testnet",
+      "mode": "paper",
+      "fee_bps": "5",
+      "slippage_bps": "2",
+      "exit_slippage_bps": "2",
+      "max_daily_loss": "0.01",
+      "max_daily_trades": 6,
+      "paper_capital_usd": "1000",
+      "description_execution": "Hyperliquid testnet paper simulation",
+      "description": {
+        "market": "BTC perpetual",
+        "venue": "Hyperliquid",
+        "network": "Testnet",
+        "execution": "Hyperliquid testnet paper simulation",
+        "summary": "Simulates protected IOC orders in paper mode.",
+        "details": "No orders are sent to the exchange and no API agent signs orders."
+      }
+    },
+    "changes": [],
+    "binary_version": "test",
+    "policy_version": "perpetual-bot-risk/v1"
+  },
+  "history": {
+    "available": false,
+    "reason": "no history directory supplied"
+  }
+}

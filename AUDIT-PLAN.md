@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D10 sono complete. Segue D11 per la procedura di audit e i bundle di esempio.
+Revisione del 26 dicembre 2026. D0–D11 sono complete. Rimane facoltativa l’automazione D12.
 
 ## 1. Obiettivo
 
@@ -307,11 +307,7 @@ Lo [storico](bin/roboperp-bot/src/audit/history.rs) confronta i bundle delle gio
 
 ### Fase 3 · Consolidamento
 
-**PR-D11 · Agent completo.**
-
-- Aggiornare la procedura dell’agent con tutte le sezioni.
-- Ampliare il bundle di esempio con casi di non conformità: entry durante una pausa, protezione in ritardo, perdita oltre il budget, divergenza della strategia.
-- Verificare che il report li individui. Includere un bundle incompleto senza violazioni note e uno con violazione certa e dati mancanti. Il report deve rispettare la precedenza del §5.
+**PR-D11 · Agent completo. Fatto.** La [procedura](docs/audit/DAILY-AUDIT-AGENT.md) copre i quindici controlli e le sette sezioni del report. I [due esempi](fixtures/audit/README.md) verificano la precedenza del §5. Con dati incompleti e soli rilievi l’esito è `non_determinabile`. La divergenza della strategia, l’ingresso in pausa, la protezione tardiva e la perdita oltre budget determinano `non_conforme` anche con lacune. I test confrontano i report con le evidenze dei bundle.
 
 **PR-D12 · Automazione (opzionale).**
 

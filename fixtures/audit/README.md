@@ -21,3 +21,29 @@ Il trade `target-trade` è coerente: uscita `TARGET` con `exit_price_source = "t
 Il report prodotto dall'agent sul bundle deve individuare tutti i problemi della
 tabella, citare le evidenze indicate e mantenere la distinzione tra fatti,
 ipotesi e limiti. Non deve concludere nulla sulla profittabilità della strategia.
+
+## `violations/`
+
+Il [report](violations/report.md) per il [bundle](violations/bundle.json)
+mostra come documentare quattro violazioni sullo stesso trade sintetico.
+
+| Controllo | Evidenza da verificare |
+| --- | --- |
+| C02 | Nel record 121 il motivo `unexpected_override` compare solo nella decisione registrata. Entrambe le azioni indicano un long. |
+| C04 | Il record 122 documenta `entries_paused=true` prima dell’invio 123. La readiness iniziale ignota rende parziale la copertura. |
+| C06 | Il fill 125 precede la conferma 126 di 30 ms, oltre i 10 ms configurati. |
+| C15 | Per `trade` la perdita di 5.0975 include 0.0975 di fee e supera il budget di 5. |
+
+C01, C03, C05 e C11 restano non valutabili. Le violazioni accertate
+determinano comunque `non_conforme`. Nel [primo report](example/report.md)
+le lacune in assenza di violazioni prevalgono invece sui due rilievi.
+
+## Verifica
+
+Ogni cartella contiene il bundle sintetico, la sintesi Rust `summary.md` e
+un `report.md` di riferimento scritto seguendo la procedura. I test in
+[audit.rs](../../bin/roboperp-bot/tests/it/audit.rs) confrontano la sintesi
+con il renderer e verificano struttura, verdetto, coperture e riferimenti
+dei report rispetto ai bundle. Non eseguono un modello linguistico.
+Per verificare l’integrità dei file eseguire `sha256sum -c manifest.sha256`
+dentro ciascuna cartella.
