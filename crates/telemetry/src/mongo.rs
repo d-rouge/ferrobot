@@ -130,6 +130,7 @@ pub struct AccountRiskLock {
 /// JSON-normalized copies; the audit command never writes through this API.
 #[derive(Debug, Clone, Default)]
 pub struct AuditDocuments {
+    pub venue_history: Vec<domain::model::VenueHistory>,
     pub audit_log: Vec<audit::AuditRecord>,
     pub audit_late: Vec<audit::AuditRecord>,
     pub audit_gaps: Vec<serde_json::Value>,
@@ -202,6 +203,36 @@ pub struct MongoStore {
 }
 
 impl MongoStore {
+    pub async fn latest_venue_boundary(
+        &self,
+        scope: &str,
+    ) -> Result<Option<domain::model::VenueBoundary>, StoreError> {
+        let row = self
+            .majority_collection::<domain::model::VenueHistory>("audit_venue_history")
+            .find_one(
+                doc! {"_id":{"$gte":format!("{scope}:"),"$lt":format!("{scope};")},"scope":scope},
+            )
+            .sort(doc! {"_id":-1})
+            .await?;
+        Ok(row.map(|h| h.end))
+    }
+
+    pub async fn save_venue_history(
+        &self,
+        history: &domain::model::VenueHistory,
+    ) -> Result<(), StoreError> {
+        let mut row =
+            mongodb::bson::to_document(history).map_err(|_| error("invalid venue history"))?;
+        row.insert(
+            "_id",
+            format!("{}:{:020}", history.scope, history.end.at_ms),
+        );
+        self.majority_collection::<Document>("audit_venue_history")
+            .insert_one(row)
+            .await?;
+        Ok(())
+    }
+
     pub async fn connect(uri: &str) -> Result<Self, StoreError> {
         let client = Client::with_uri_str(uri).await?;
         let database = client
@@ -1290,7 +1321,13 @@ impl MongoStore {
                 .await?;
             audit_gaps.extend(collect_audit_documents(rows).await?);
         }
+        use futures::TryStreamExt;
+        // Later batches can carry late funding for the requested period.
+        let venue_history = self.majority_collection::<domain::model::VenueHistory>("audit_venue_history")
+            .find(doc! {"_id":{"$gte":prefix,"$lt":next}, "end.at_ms":{"$gte":from_ms,"$lte":to_ms.saturating_add(86_400_000)}})
+            .read_concern(mongodb::options::ReadConcern::majority()).await?.try_collect().await?;
         Ok(AuditDocuments {
+            venue_history,
             audit_log: self.audit_window(bot, from_ms, to_ms, false).await?,
             audit_late: self.audit_window(bot, from_ms, to_ms, true).await?,
             audit_gaps,

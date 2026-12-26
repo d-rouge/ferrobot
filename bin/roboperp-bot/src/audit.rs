@@ -1178,7 +1178,45 @@ pub fn build_input(
             },
         );
     }
+    // The journal must be attributable to exactly one execution account.
+    let mut journals = scopes
+        .iter()
+        .filter_map(|(id, data)| Some((id, data.risk.as_ref()?)));
+    let mut venue_history = Vec::new();
+    let mut funding_complete_through = None;
+    if let Some((id, risk)) = journals.next() {
+        if journals.next().is_none()
+            && risk.scope.as_ref().is_some_and(|binding| {
+                binding.mode == domain::trace::Mode::Exchange
+                    && binding.bot_name == bot
+                    && *id
+                        == format!(
+                            "{bot}:{}:{}:exchange:{}",
+                            binding.network, binding.market, binding.account
+                        )
+            })
+        {
+            let key = crate::recorder::venue_scope(bot, id);
+            venue_history = documents
+                .venue_history
+                .iter()
+                .filter(|h| h.scope == key && h.received_ms <= generated_at_ms)
+                .cloned()
+                .collect();
+            funding_complete_through = i64::try_from(risk.funding_complete_through.0).ok();
+        }
+    }
+    sources.insert(
+        "venue_history".into(),
+        SourceRecord {
+            read: !venue_history.is_empty(),
+            count: venue_history.len(),
+            detail: None,
+        },
+    );
     Ok(AuditInput {
+        venue_history,
+        funding_complete_through,
         audit_log,
         audit_late,
         protection_window_ms: None,

@@ -630,8 +630,31 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             "hyperliquid websocket connected: {}",
             adapter.details().websocket_connected
         );
-        let result =
-            serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller, fees).await;
+        // Independent, cancellable read path. Never wait for history on a
+        // protection, reduction or shutdown path.
+        let history_scope = roboperp_bot::recorder::venue_scope(scope.bot, &scope.scope_id());
+        let capture = async {
+            let mut interval = tokio::time::interval(Duration::from_secs(900));
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let sample = async {
+                    let previous = mongo.latest_venue_boundary(&history_scope).await.map_err(|_| ())?;
+                    let history = adapter.venue_history(history_scope.clone(), previous.clone()).await.map_err(|_| ())?;
+                    if previous.as_ref() != Some(&history.end) {
+                        mongo.save_venue_history(&history).await.map_err(|_| ())?;
+                    }
+                    Ok::<_, ()>(())
+                };
+                if !matches!(tokio::time::timeout(Duration::from_secs(60), sample).await, Ok(Ok(()))) {
+                    eprintln!("exchange audit history unavailable");
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller, fees) => result,
+            _ = capture => Err("exchange history worker stopped".into()),
+        };
         server.shutdown();
         controller.shutdown_audit().await;
         result

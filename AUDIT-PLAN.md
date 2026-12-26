@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D8 sono complete. Seguono D8a per la riconciliazione exchange e D9 per la rivalutazione delle decisioni.
+Revisione del 26 dicembre 2026. D0–D8a sono complete. Segue D9 per la rivalutazione delle decisioni.
 
 ## 1. Obiettivo
 
@@ -291,7 +291,10 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Il watchdog exchange registra incrementi di reconnect, fallback HTTP, allarmi e stime dello scarto orario. Le [soglie facoltative](README.md#daily-audit-thresholds) consentono di valutare C06 e C11. I dati assenti restano espliciti.
 - I [test](bin/roboperp-bot/tests/it/audit.rs) coprono confini UTC, lacune nel log e nelle candele, perdita del lease, conferma ambigua, invio duplicato, tempi di protezione, quote e propagazione della configurazione.
 
-**PR-D8a · Riconciliazione exchange C09.** Acquisire le evidenze del §4.2 e confrontarle con il journal allo stesso cutoff. Test con `mock-exchange` su trade a cavallo della mezzanotte, riduzione parziale, fill duplicato e funding tardivo. Due giornate adiacenti devono riconciliare il totale del periodo. Verificare `fail` per una fee discordante a copertura completa e `not_evaluable` per una pagina mancante.
+**PR-D8a · Riconciliazione exchange C09. Fatto.** Il runtime exchange salva snapshot e movimenti in `audit_venue_history` ogni 15 minuti. Una finestra mobile di 24 ore recupera i funding tardivi. Il [controllo](bin/roboperp-bot/src/audit/bundle/reconciliation.rs) ricostruisce le posizioni ai due confini e confronta fill, fee e funding con il journal allo stesso cutoff. In paper è escluso.
+
+- Il [test con mock-exchange](bin/roboperp-bot/tests/it/audit.rs) verifica due giorni adiacenti, riduzione parziale a mezzanotte, duplicati e funding tardivo. Una fee discordante produce `fail` con copertura completa. Una pagina mancante produce `not_evaluable`.
+- Il [test MongoDB](crates/telemetry/tests/it/main.rs) verifica immutabilità e rilettura dello snapshot e dei movimenti dopo la riconnessione.
 
 **PR-D9 · Rivalutazione.** C01–C03: la strategia viene rieseguita dallo stato verificato con gli input originali e il rischio con gli input salvati, e ogni divergenza viene riportata. Test:
 

@@ -19,7 +19,8 @@ use domain::model::{
     AccountSnapshot, AccountState, BookLevel as DomainBookLevel, Candle, ClientOrderFill,
     ClientOrderId, Direction, Fill, FillTotals, FundingCharge, InstrumentInfo, MarketQuote,
     OpenOrderSnapshot, OrderId, OrderSide, Position, ProtectionOrderIds, ProtectionRequest,
-    ProtectiveFill, Symbol, Timeframe, Timestamp, FUNDING_SETTLEMENT_OFFSET_MS,
+    ProtectiveFill, ReconciliationFill, Symbol, Timeframe, Timestamp, VenueBoundary, VenueHistory,
+    FUNDING_SETTLEMENT_OFFSET_MS,
 };
 use domain::trace::{AccountSource, ExitPriceSource, PriceSource};
 use domain::Decimal;
@@ -1021,24 +1022,123 @@ impl HyperliquidAdapter {
     }
 
     async fn fills_since(&self, start_time: u64) -> Result<Vec<VenueFill>, ExchangeError> {
+        Ok(self.fill_pages(start_time, now_ms()).await?.0)
+    }
+
+    /// Collect public account data independently of the trading journal.
+    pub async fn venue_history(
+        &self,
+        scope: String,
+        previous: Option<VenueBoundary>,
+    ) -> Result<VenueHistory, ExchangeError> {
+        if self.spot.is_some() {
+            return Err(invalid("perpetual history required"));
+        }
+        let account = self.connection.account();
+        let state = self
+            .connection
+            .clearinghouse_state(account)
+            .await
+            .map_err(TransportError::into_exchange_error)?;
+        let end = VenueBoundary {
+            at_ms: i64::try_from(state.time).map_err(|_| invalid("invalid venue timestamp"))?,
+            size: position_size_from(&state, &self.market).unwrap_or(Decimal::ZERO),
+        };
+        // Restart with a fresh anchor after a prolonged outage. The gap
+        // remains explicit instead of trusting potentially truncated history.
+        let start = previous
+            .filter(|p| end.at_ms.saturating_sub(p.at_ms) <= 86_400_000)
+            .unwrap_or_else(|| end.clone());
+        if start.at_ms < 0 || start.at_ms > end.at_ms {
+            return Err(invalid("invalid history interval"));
+        }
+        let mut history = VenueHistory {
+            scope,
+            start,
+            end,
+            received_ms: 0,
+            fill_pages: 0,
+            fills: Vec::new(),
+            funding_from_ms: 0,
+            funding_pages: 0,
+            funding: Vec::new(),
+        };
+        if history.start != history.end {
+            let from = u64::try_from(history.start.at_ms)
+                .map_err(|_| invalid("invalid history start"))?
+                .saturating_add(1);
+            let (fills, pages) = self.fill_pages(from, state.time).await?;
+            for fill in fills {
+                aggregate_fees(&[&fill], None)?;
+                if fill.time < from
+                    || fill.time > state.time
+                    || fill.sz <= Decimal::ZERO
+                    || fill.px <= Decimal::ZERO
+                {
+                    return Err(invalid("invalid history fill"));
+                }
+                history.fills.push(ReconciliationFill {
+                    tid: fill.tid,
+                    oid: fill.oid,
+                    at_ms: i64::try_from(fill.time).map_err(|_| invalid("invalid fill time"))?,
+                    signed_size: if fill.side == Side::Bid {
+                        fill.sz
+                    } else {
+                        -fill.sz
+                    },
+                    price: fill.px,
+                    fee: fill.fee,
+                });
+            }
+            history.fill_pages = pages;
+            let since = state.time.saturating_sub(86_400_000);
+            history.funding_from_ms =
+                i64::try_from(since).map_err(|_| invalid("invalid funding start"))?;
+            let updates = self
+                .connection
+                .user_funding(account, since, state.time)
+                .await
+                .map_err(TransportError::into_exchange_error)?;
+            // A saturated response cannot certify coverage.
+            if updates.len() < 500 {
+                history.funding_pages = 1;
+                history.funding = updates
+                    .into_iter()
+                    .filter(|u| u.delta.coin == self.market)
+                    .map(|u| FundingCharge {
+                        charge_time: Timestamp(u.time),
+                        amount: -u.delta.usdc,
+                    })
+                    .collect();
+            }
+        }
+        history.received_ms =
+            i64::try_from(now_ms()).map_err(|_| invalid("invalid receipt time"))?;
+        Ok(history)
+    }
+
+    async fn fill_pages(
+        &self,
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<(Vec<VenueFill>, u32), ExchangeError> {
         // `userFillsByTime` caps a single response at 2000 rows. Page by the
         // last timestamp and deduplicate by (tid, oid) so a full page does not
         // become "no fills" or duplicate rows at the boundary.
         const MAX_FILL_ROWS: usize = 2000;
-        const MAX_PAGES: usize = 50;
-        let end_time = now_ms();
+        const MAX_PAGES: u32 = 50;
         let mut cursor = start_time;
         let mut seen = std::collections::HashSet::new();
         let mut fills = Vec::new();
 
-        for _ in 0..MAX_PAGES {
+        for page in 1..=MAX_PAGES {
             let batch = self
                 .connection
                 .user_fills_by_time(self.connection.account(), cursor, end_time)
                 .await
                 .map_err(TransportError::into_exchange_error)?;
             if batch.is_empty() {
-                return Ok(fills);
+                return Ok((fills, page));
             }
             let batch_len = batch.len();
             let last_time = batch.iter().map(|fill| fill.time).max().unwrap_or(cursor);
@@ -1048,7 +1148,7 @@ impl HyperliquidAdapter {
                 }
             }
             if batch_len < MAX_FILL_ROWS {
-                return Ok(fills);
+                return Ok((fills, page));
             }
             if last_time <= cursor {
                 return Err(ExchangeError::Protocol {

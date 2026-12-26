@@ -1,4 +1,5 @@
 //! Deterministic daily accounting and operational audit.
+mod reconciliation;
 mod tracking;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +148,8 @@ pub struct AuditConfig {
 
 #[derive(Clone, Debug)]
 pub struct AuditInput {
+    pub venue_history: Vec<domain::model::VenueHistory>,
+    pub funding_complete_through: Option<i64>,
     pub audit_log: Vec<::audit::AuditRecord>,
     pub audit_late: Vec<::audit::AuditRecord>,
     pub protection_window_ms: Option<i64>,
@@ -1399,11 +1402,7 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
                 Some("exchange-only check; excluded in paper mode".to_string()),
             )
         } else {
-            not_evaluable_check(
-                "C09",
-                "End-of-day venue reconciliation",
-                "exchange evidence collection is PR-D8a",
-            )
+            reconciliation::check(input)?
         },
         c10,
         c14,

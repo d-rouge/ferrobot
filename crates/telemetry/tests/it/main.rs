@@ -194,7 +194,48 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     let mut boundary = make(4, second.epoch);
     boundary.envelope.recorded_at_ms = 200;
     audit.append(&second, &boundary).await.unwrap();
-    let docs = store.load_audit_documents(&bot, 100, 200).await.unwrap();
+    use domain::model::{
+        FundingCharge, ReconciliationFill, Timestamp, VenueBoundary, VenueHistory,
+    };
+    use domain::Decimal;
+    let history = VenueHistory {
+        scope: format!("{bot}:opaque"),
+        start: VenueBoundary {
+            at_ms: 99,
+            size: Decimal::ZERO,
+        },
+        end: VenueBoundary {
+            at_ms: 200,
+            size: Decimal::ONE,
+        },
+        received_ms: 201,
+        fill_pages: 1,
+        funding_pages: 1,
+        funding_from_ms: 0,
+        fills: vec![ReconciliationFill {
+            tid: 1,
+            oid: 2,
+            at_ms: 100,
+            signed_size: Decimal::ONE,
+            fee: Decimal::new(1, 3),
+            price: Decimal::from(100),
+        }],
+        funding: vec![FundingCharge {
+            charge_time: Timestamp(150),
+            amount: Decimal::new(-1, 4),
+        }],
+    };
+    store.save_venue_history(&history).await.unwrap();
+    assert!(store.save_venue_history(&history).await.is_err());
+    let reader = MongoStore::connect(&uri).await.unwrap();
+    assert_eq!(
+        reader.latest_venue_boundary(&history.scope).await.unwrap(),
+        Some(history.end.clone())
+    );
+    let docs = reader.load_audit_documents(&bot, 100, 200).await.unwrap();
+    let saved = docs.venue_history.first().unwrap();
+    assert_eq!(saved.fills, history.fills);
+    assert_eq!(saved.funding, history.funding);
     assert_eq!(docs.audit_log.last(), Some(&boundary));
     assert_eq!(docs.audit_late, vec![pending]);
     let next = store.load_audit_documents(&bot, 200, 300).await.unwrap();

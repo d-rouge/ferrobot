@@ -2779,8 +2779,28 @@ async fn duplicate_fill_pages_are_rejected_as_truncated() {
         test_config(),
     )
     .expect("adapter");
+    let anchor = adapter.venue_history("opaque".into(), None).await.unwrap();
+    let previous = domain::model::VenueBoundary {
+        at_ms: anchor.end.at_ms - 1000,
+        size: Decimal::new(-1, 2),
+    };
+    server.set_fills(json!([user_fill(), user_fill()]));
+    let interval = adapter
+        .venue_history("opaque".into(), Some(previous.clone()))
+        .await
+        .unwrap();
+    assert_eq!(interval.fills.len(), 1);
+    let fill = interval.fills.first().unwrap();
+    assert_eq!(fill.at_ms, interval.end.at_ms);
+    assert_eq!(previous.size + fill.signed_size, interval.end.size);
+    assert_eq!(fill.fee, Decimal::new(1, 3));
+    assert!(interval.fill_pages > 0 && interval.funding_pages > 0);
     let rows: Vec<Value> = (0..2000).map(|_| user_fill()).collect();
     server.set_fills(json!(rows));
+    assert!(adapter
+        .venue_history("opaque".into(), Some(previous))
+        .await
+        .is_err());
     let error = adapter
         .find_order_fills(
             ClientOrderId::new("0x0123456789abcdef0123456789abcdef"),

@@ -120,6 +120,8 @@ fn sources() -> BTreeMap<String, SourceRecord> {
 
 fn input_with_events(events: Vec<AuditEvent>, intents: Vec<AuditIntent>) -> AuditInput {
     AuditInput {
+        venue_history: vec![],
+        funding_complete_through: None,
         bot: "test-bot".into(),
         network: "testnet".into(),
         mode: "paper".into(),
@@ -850,4 +852,227 @@ fn audit_day_cli_dispatches_and_validates_thresholds_before_connecting() {
         let err = String::from_utf8_lossy(&result.stderr);
         assert!(err.contains(expected), "{err}");
     }
+}
+
+#[tokio::test]
+async fn exchange_reconciliation_spans_midnight_and_requires_complete_history() {
+    use domain::model::{
+        ClientOrderId, FundingCharge, ProtectiveFill, ReconciliationFill, Symbol, Timestamp,
+        VenueBoundary, VenueHistory,
+    };
+    use exchange_port::ExecutionClient;
+    use mock_exchange::MockExchange;
+    let venue = MockExchange::default();
+    let symbol = Symbol::from("BTC");
+    let client = ClientOrderId("stop".into());
+    let midnight = chrono::DateTime::from_timestamp_millis(FROM)
+        .unwrap()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let day = TO - FROM;
+    let start = midnight - day;
+    let end = midnight + day;
+    let mut open = event(
+        "trade",
+        "OPEN",
+        midnight - 20_000,
+        "100",
+        "0.1",
+        "1000",
+        "entry",
+        None,
+    );
+    open.quantity = Decimal::TWO;
+    let mut partial = event(
+        "trade",
+        "REDUCE",
+        midnight,
+        "101",
+        "0.05",
+        "1001",
+        "stop",
+        Some("1"),
+    );
+    partial.event_id = "scope:protection:7".into();
+    let close = event(
+        "trade",
+        "CLOSE",
+        midnight + 20_000,
+        "102",
+        "0.05",
+        "1003",
+        "target",
+        Some("2"),
+    );
+    let mut fills = vec![ReconciliationFill {
+        tid: 1,
+        oid: 1,
+        at_ms: open.timestamp,
+        signed_size: open.quantity,
+        price: open.price,
+        fee: open.fee,
+    }];
+    for (tid, e) in [(7, &partial), (8, &close)] {
+        venue.add_protective_fill(
+            "BTC",
+            ProtectiveFill {
+                tid,
+                client_order_id: client.clone(),
+                order_id: tid,
+                price: e.price,
+                size: e.quantity,
+                fee: e.fee,
+                closed_pnl: Decimal::ONE,
+                time: Timestamp(e.timestamp as u64),
+                price_source: domain::trace::ExitPriceSource::VenueFill,
+                trigger_candle: None,
+            },
+        );
+    }
+    for f in venue
+        .protective_fills(&symbol, Timestamp(start as u64), &[client])
+        .await
+        .unwrap()
+    {
+        let fill = ReconciliationFill {
+            tid: f.tid,
+            oid: f.order_id,
+            at_ms: f.time.0 as i64,
+            signed_size: -f.size,
+            price: f.price,
+            fee: f.fee,
+        };
+        fills.extend([fill.clone(), fill]);
+    }
+    let mut input = input_with_events(vec![open, partial, close], vec![]);
+    input.mode = "exchange".into();
+    input.mode_sources.clear();
+    for e in &mut input.events {
+        e.mode = input.mode.clone();
+    }
+    input.window_from = start;
+    input.window_to = end;
+    input.generated_at_ms = end + 100;
+    let mut previous = VenueBoundary {
+        at_ms: start - 1,
+        size: Decimal::ZERO,
+    };
+    for (at_ms, size) in [
+        (midnight - 10_000, Decimal::TWO),
+        (midnight + 10_000, Decimal::ONE),
+        (midnight + 30_000, Decimal::ZERO),
+        (end, Decimal::ZERO),
+    ] {
+        let boundary = VenueBoundary { at_ms, size };
+        let batch = fills
+            .iter()
+            .filter(|f| f.at_ms > previous.at_ms && f.at_ms <= at_ms)
+            .cloned()
+            .collect();
+        input.venue_history.push(VenueHistory {
+            scope: "bot:opaque".into(),
+            start: previous,
+            end: boundary.clone(),
+            received_ms: at_ms + 1,
+            fill_pages: 1,
+            fills: batch,
+            funding_pages: 1,
+            funding_from_ms: at_ms - day,
+            funding: vec![],
+        });
+        previous = boundary;
+    }
+    let c09 = |i: &AuditInput| check(&build_bundle(i).unwrap(), "C09").clone();
+    input.funding_complete_through = Some(midnight - 1);
+    assert_eq!(c09(&input)["state"], "not_evaluable");
+    venue.add_funding(
+        "BTC",
+        FundingCharge {
+            charge_time: Timestamp(midnight as u64),
+            amount: dec("-0.2"),
+        },
+    );
+    // The following poll first sees the settlement from midnight.
+    let late = input
+        .venue_history
+        .iter_mut()
+        .find(|h| h.end.at_ms == midnight + 30_000)
+        .unwrap();
+    late.funding = venue
+        .funding_charges(&symbol, Timestamp(midnight as u64), Timestamp(end as u64))
+        .await
+        .unwrap();
+    input.funding.push(roboperp_bot::audit::AuditFunding {
+        trade_id: "trade".into(),
+        settled_at: midnight,
+        amount: dec("-0.2"),
+    });
+    input.funding_complete_through = Some(end);
+    let whole = c09(&input);
+    assert_eq!(whole["state"], "pass", "{whole}");
+    let mut left = input.clone();
+    left.window_to = midnight;
+    let mut right = input.clone();
+    right.window_from = midnight;
+    let (a, b) = (c09(&left), c09(&right));
+    assert_eq!(a["state"], "pass");
+    assert_eq!(b["state"], "pass");
+    assert_eq!(
+        a["evidence"][0]["venue"]["closing"],
+        b["evidence"][0]["venue"]["opening"]
+    );
+    for key in ["executions", "funding"] {
+        let rows = |v: &Value| v["evidence"][0]["venue"][key].as_array().unwrap().clone();
+        assert_eq!([rows(&a), rows(&b)].concat(), rows(&whole));
+    }
+    let mut missing = input.clone();
+    missing.venue_history.remove(1);
+    assert_eq!(c09(&missing)["state"], "not_evaluable");
+    input.events.first_mut().unwrap().fee += Decimal::ONE;
+    assert_eq!(c09(&input)["state"], "fail");
+    input.venue_history.first_mut().unwrap().fill_pages = 0;
+    assert_eq!(c09(&input)["state"], "not_evaluable");
+}
+
+#[test]
+fn exchange_history_must_match_checkpoint_account_and_as_of_time() {
+    use domain::model::{VenueBoundary, VenueHistory};
+    use roboperp_bot::recorder::venue_scope;
+    let id = "bot:testnet:BTC:exchange:alpha";
+    let mut docs = AuditDocuments {
+        execution_leases: vec![json!({"_id":id,"checkpoint":{"risk":{
+            "scope":{"bot_name":"bot","network":"testnet","market":"BTC","mode":"exchange","account":"alpha"},
+            "day":null,"approved_budgets":{},"events":[],"funding":[],"funding_complete_through":TO,
+            "capital_epochs":[],"net_transfers":"0","seed_capital":"1000"
+        }}})],
+        venue_history: vec![VenueHistory {
+            scope: venue_scope("bot", "bot:testnet:BTC:exchange:beta"),
+            start: VenueBoundary {
+                at_ms: FROM - 1,
+                size: Decimal::ZERO,
+            },
+            end: VenueBoundary {
+                at_ms: TO,
+                size: Decimal::ZERO,
+            },
+            received_ms: TO + 1,
+            fill_pages: 1,
+            funding_pages: 1,
+            funding_from_ms: FROM,
+            funding: vec![],
+            fills: vec![],
+        }],
+        ..Default::default()
+    };
+    let state = |docs: &AuditDocuments, at| {
+        let input = build_input(docs, "bot", None, None, "day", FROM, TO, at).unwrap();
+        check(&build_bundle(&input).unwrap(), "C09")["state"].clone()
+    };
+    assert_eq!(state(&docs, TO + 1), "not_evaluable");
+    docs.venue_history.first_mut().unwrap().scope = venue_scope("bot", id);
+    assert_eq!(state(&docs, TO), "not_evaluable");
+    assert_eq!(state(&docs, TO + 1), "pass");
 }

@@ -352,7 +352,7 @@ pub const FUNDING_SETTLEMENT_OFFSET_MS: u64 = 5_000;
 
 /// An hourly funding charge. `amount` is signed: positive means the position
 /// paid, negative means it received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FundingCharge {
     /// Actual exchange charge time near the hourly boundary.
     pub charge_time: Timestamp,
@@ -486,4 +486,36 @@ pub struct Candle {
     pub volume: Decimal,
     pub source: PriceSource,
     pub observed_at: Timestamp,
+}
+
+/// Venue time is inclusive: size includes executions through this millisecond.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VenueBoundary {
+    pub at_ms: i64,
+    pub size: Decimal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReconciliationFill {
+    pub tid: u64,
+    pub oid: u64,
+    pub at_ms: i64,
+    pub signed_size: Decimal,
+    pub price: Decimal,
+    pub fee: Decimal,
+}
+
+/// An atomic pair of snapshots and the intervening history. Funding queries
+/// overlap earlier batches so delayed settlements retain their original time.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct VenueHistory {
+    pub scope: String,
+    pub start: VenueBoundary,
+    pub end: VenueBoundary,
+    pub received_ms: i64,
+    pub fill_pages: u32,
+    pub fills: Vec<ReconciliationFill>,
+    pub funding_from_ms: i64,
+    pub funding_pages: u32,
+    pub funding: Vec<FundingCharge>,
 }

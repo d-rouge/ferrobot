@@ -38,6 +38,11 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Keep account identifiers out of the venue evidence collection.
+pub fn venue_scope(bot: &str, execution_scope: &str) -> String {
+    format!("{bot}:{}", hash(execution_scope.as_bytes()))
+}
+
 pub fn scope(bot: &str, network: &str, market: &str, account: &str, mode: Mode) -> AuditScope {
     AuditScope {
         bot: bot.into(),
