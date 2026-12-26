@@ -599,7 +599,7 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 ## 13. Implementation Roadmap
 
 **Status (2026-12-15).**
-- **Phases 1–5 are complete.** The remaining items are listed in §11.1.2, and the `bot_events` publication is planned in [AUDIT-PLAN](AUDIT-PLAN.md) PR-D7.
+- **Phases 1–5 are complete.** The remaining items are listed in §11.1.2, and [PR-D7](AUDIT-PLAN.md) projects operational audit records into `bot_events`.
 - **Phase 6 is open.** There is no container image or compose file yet. The testnet shadow and controlled paper windows are recorded in [RISK-QUALIFICATION.md](RISK-QUALIFICATION.md). Mainnet cutover still needs the real-transfer check and operator sign-off.
 - The strategy foundations through P1-6 and the lab MVP through P2-9 are implemented. EMA/ATR runs on the common step runtime in paper, exchange and replay. The Phase 3 Regime Router retrospective is recorded and execution extensions are deferred. [Strategy roadmap](STRATEGY-PROPOSAL.md#phase-2--lab-mvp-compiled-strategies-only) · [Overall status and next steps](README.md#status-and-next-steps)
 

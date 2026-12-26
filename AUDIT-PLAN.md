@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 24 dicembre 2026. D0–D6 sono complete. Esecuzione (D7), bundle completo e agent completo restano da implementare.
+Revisione del 26 dicembre 2026. D0–D7 sono complete. Restano da implementare il bundle completo e le verifiche automatiche della giornata.
 
 ## 1. Obiettivo
 
@@ -44,9 +44,9 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | La verifica automatica dell’intera giornata è prevista in D9. |
 | Input delle revisioni di rischio (entry ed exit) | Sì, [input ed esiti](bin/roboperp-bot/src/recorder/decisions.rs) | Lo storico inizia con l’attivazione del recorder. |
 | Candele dell’intera giornata | [Archivio](crates/telemetry/src/mongo/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
-| Errori, ambiguità, reconnect, stato di readiness nel tempo | No | `bot_events` è previsto ma il runtime non lo scrive. [Store](crates/telemetry/src/mongo.rs#L1055) |
-| Comandi dell’operatore e cambi di configurazione | Solo l’ultimo stato in `bots` | Nessuno storico di chi ha cambiato cosa e quando. [Router](bin/roboperp-bot/src/controller_http.rs#L199) |
-| Tempi di reazione (segnale → invio → fill → protezione) | No | I timestamp intermedi non sono conservati. |
+| Errori, ambiguità, reconnect, stato di readiness nel tempo | [Eventi operativi](bin/roboperp-bot/src/recorder/operations.rs) e proiezione in `bot_events` | Le statistiche di connessione dell’adapter restano separate. |
+| Comandi dell’operatore e cambi di configurazione | Sì, con recorder attivo | Le motivazioni libere vengono oscurate. |
+| Tempi di reazione (segnale → invio → fill → protezione) | Timestamp e correlazioni nel log | D8 calcola le latenze nel bundle. |
 
 **Conseguenza.** Con i dati attuali un agent può ricostruire *cosa* è successo sui trade eseguiti. Non può dire *perché* il bot non ha operato, né verificare che le decisioni rispettassero la logica.
 
@@ -277,10 +277,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Lo [store](crates/telemetry/src/mongo/audit_store.rs) salva `CandleObserved` e la candela P2-1 in `audit_candles` nella stessa transazione. Una nuova osservazione con gli stessi valori mantiene l’ora della prima osservazione nell’archivio.
 - I [test di replay](bin/roboperp-bot/tests/it/recorder.rs) riproducono il blocco `daily_loss_limit`, l’uscita, le valutazioni EMA/ATR e la decisione del guard di portafoglio. I [test MongoDB](crates/telemetry/tests/it/main.rs) verificano anche il rollback su valori discordanti.
 
-**PR-D7 · Esecuzione e operatività.** `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`, con proiezione verso `bot_events` per chiudere la lacuna di [§6.2](ARCHITECTURE.md#62-operational-logs-bot_events). Test con `mock-exchange`:
+**PR-D7 · Esecuzione e operatività. Fatto.** Il [recorder](bin/roboperp-bot/src/recorder/operations.rs) registra `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`.
 
-- un ack perso produce un esito ambiguo seguito dalla riconciliazione, senza un secondo invio;
-- la timeline del trade risulta completa.
+- Gli IOC di apertura e riduzione sono correlati per trade e ordine. L’exchange registra le transizioni degli intenti dopo il salvataggio del checkpoint. Gli errori conservano operazione, forma, classe e causa tipizzata senza il testo libero della venue.
+- La [proiezione MongoDB](crates/telemetry/src/mongo/audit_store.rs) scrive `bot_events` nella stessa transazione del log. Il [test su replica set](crates/telemetry/tests/it/main.rs) verifica il rifiuto di un lease scaduto e l’idempotenza dopo un nuovo tentativo.
+- Il [test con mock-exchange](bin/roboperp-bot/tests/it/recorder.rs) perde la conferma di un ordine eseguito. Verifica un unico invio di apertura, esito ambiguo, fill riconciliato, protezione verificata, chiusura reduce-only e ritorno allo stato flat.
 
 ### Fase 2 · Bundle completo e conformità
 

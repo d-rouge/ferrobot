@@ -125,6 +125,17 @@ pub struct FundingCharge {
     pub amount: f64,
 }
 
+pub(crate) fn ioc_limit(direction: Direction, quote: &MarketQuote, slippage_rate: f64) -> f64 {
+    let long = direction == Direction::Long;
+    let reference = if long { quote.ask } else { quote.bid };
+    reference
+        * if long {
+            1.0 + slippage_rate
+        } else {
+            1.0 - slippage_rate
+        }
+}
+
 /// Simulate a protected IOC entry: walk the book inside the band, size-weighted.
 pub fn execute_ioc(
     direction: Direction,
@@ -136,13 +147,7 @@ pub fn execute_ioc(
     client_order_id: String,
 ) -> Result<Fill, FillError> {
     let long = direction == Direction::Long;
-    let reference = if long { quote.ask } else { quote.bid };
-    let limit = reference
-        * if long {
-            1.0 + slippage_rate
-        } else {
-            1.0 - slippage_rate
-        };
+    let limit = ioc_limit(direction, quote, slippage_rate);
     let levels: Option<&[BookLevel]> = if long {
         quote.ask_levels.as_deref()
     } else {

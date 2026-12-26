@@ -67,6 +67,14 @@ impl QualificationVenue for RejectProtection<'_> {
         QualificationVenue::net_transfers_between(self.0, start_ms, end_ms).await
     }
 
+    fn audit_limit_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Option<Decimal> {
+        self.0.audit_limit_price(symbol, direction, quote)
+    }
     async fn entry_limit_price(
         &self,
         symbol: &Symbol,

@@ -152,6 +152,45 @@ async fn audit_is_immutable_and_fenced_across_restart() {
         AuditRecord::from_json_line(saved.get_str("record").unwrap()).unwrap(),
         record
     );
+    let mut operational = make(3, second.epoch).correlate(
+        Some("signal"),
+        Some("intent"),
+        Some("trade"),
+        Some("client"),
+    );
+    operational.event = AuditEvent::OrderOutcome(audit::OrderOutcomeRecord {
+        client_order_id: "client".into(),
+        outcome: audit::OrderOutcomeKind::Filled,
+        exchange_order_id: Some(u64::MAX),
+        filled_quantity: Some(domain::Decimal::ONE),
+        filled_price: Some(domain::Decimal::from(100)),
+        fee: Some(domain::Decimal::ZERO),
+        error_class: None,
+        settled_at_ms: 90,
+    });
+    let logs = db.collection::<Document>("bot_events");
+    let filter = doc! {"botName":&bot,"event":"order_outcome"};
+    assert!(audit.append(&first, &operational).await.is_err());
+    assert_eq!(logs.count_documents(filter.clone()).await.unwrap(), 0);
+    for _ in 0..2 {
+        audit.append(&second, &operational).await.unwrap();
+    }
+    assert_eq!(logs.count_documents(filter.clone()).await.unwrap(), 1);
+    let logged = logs.find_one(filter).await.unwrap().unwrap();
+    assert_eq!(
+        logged.get_datetime("timestamp").unwrap().timestamp_millis(),
+        90
+    );
+    let payload = logged.get_document("payload").unwrap();
+    assert_eq!(
+        payload.get_str("record_id").unwrap(),
+        operational.envelope.record_id
+    );
+    assert_eq!(payload.get_str("trade_id").unwrap(), "trade");
+    assert_eq!(
+        payload.get_str("exchange_order_id").unwrap(),
+        u64::MAX.to_string()
+    );
 }
 
 #[tokio::test]

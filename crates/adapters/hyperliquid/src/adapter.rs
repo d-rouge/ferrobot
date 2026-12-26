@@ -282,6 +282,20 @@ impl HyperliquidAdapter {
         }))
     }
 
+    /// Observe the IOC limit without fetching metadata on the reduce-only path.
+    pub fn cached_ioc_limit_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Option<Decimal> {
+        self.validate_symbol(symbol).ok()?;
+        self.spec
+            .get()?
+            .ioc_limit_price(direction, quote, self.slippage_bps)
+            .ok()
+    }
+
     /// Compute the venue-precision limit used by IOC submission.
     pub async fn ioc_limit_price(
         &self,

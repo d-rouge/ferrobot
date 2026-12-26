@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D6** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D7** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations and cached candles in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -80,12 +80,13 @@ The last committed sequence per scope is the durable cursor. The current
 owner can recover older unconfirmed records into `audit_late` without
 advancing that cursor. The [recorder](bin/roboperp-bot/src/recorder.rs)
 tracks startup, controller commands, accepted configuration changes, closed
-candles, strategy decisions, risk reviews and uncertain intervals. The daily bundle includes gaps that overlap the window.
+candles, strategy decisions, risk reviews, execution and operational changes.
+The daily bundle includes gaps that overlap the window.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D7 to record order outcomes, protection
-   changes and operational transitions. D8a covers exchange
+1. **Audit tracking.** Implement D8 to build per-trade timelines,
+   latency and readiness reports in the daily bundle. D8a covers exchange
    reconciliation. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
@@ -493,6 +494,20 @@ Risk records include entry and exit reviews and, in exchange mode, portfolio
 guard decisions. MongoDB commits closed candles to `audit_candles` in the
 same transaction as the observation. Paper candles without measured volume
 use the strategy's zero fallback in a separate `paper_no_volume` stream.
+
+The [operational recorder](bin/roboperp-bot/src/recorder/operations.rs)
+links IOC submissions and outcomes by client order ID and trade. A lost
+acknowledgement can produce an ambiguous outcome followed by a confirmed
+fill for the same order. Count submissions separately from outcomes.
+Protection changes include the generation, trigger prices, quantity and
+verification flag. The recorder tracks committed intent transitions,
+exchange reconciliation, entry readiness and classified venue failures.
+It stores typed cause codes to keep raw venue responses out of the log.
+
+MongoDB projects these seven event types into `bot_events` in the same
+transaction as the audit record. Use `payload.record_id` for the audit
+link and `payload.trade_id` for trade-specific events. Replaying a committed
+record after a lost database response leaves a single projection.
 
 The worker accepts up to 2,048 pending messages. It bounds MongoDB operations
 at two seconds and writes unconfirmed records to a per-scope NDJSON spool

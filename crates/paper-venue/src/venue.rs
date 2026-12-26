@@ -535,6 +535,21 @@ impl PaperVenue {
         self.config.fee_bps / 10_000.0
     }
 
+    /// The same simulated book limit used by both entry and risk IOC fills.
+    pub fn ioc_limit(
+        &self,
+        market: &str,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Option<Decimal> {
+        Decimal::try_from(fill::ioc_limit(
+            direction,
+            &self.to_fill_quote(quote, market),
+            self.slippage_rate(),
+        ))
+        .ok()
+    }
+
     fn slippage_rate(&self) -> f64 {
         self.config.slippage_bps / 10_000.0
     }

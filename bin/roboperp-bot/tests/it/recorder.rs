@@ -73,7 +73,13 @@ async fn offline_commands_are_ordered_and_redacted_before_spooling() {
     assert_eq!(response.get("pauseReason"), Some(&json!(UNAVAILABLE)));
     router.shutdown_audit().await;
     let rows = read(&dir);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 6);
+    assert!(
+        matches!(&rows[2].event,AuditEvent::ReadinessChanged(r) if !r.ready && r.entries_paused)
+    );
+    assert!(
+        matches!(&rows[5].event,AuditEvent::ReadinessChanged(r) if !r.ready && r.reason.as_deref()==Some(UNAVAILABLE))
+    );
     assert!(rows
         .windows(2)
         .all(|pair| pair[0].envelope.seq + 1 == pair[1].envelope.seq));
@@ -84,10 +90,10 @@ async fn offline_commands_are_ordered_and_redacted_before_spooling() {
         matches!(&rows[1].event,AuditEvent::OperatorCommand(c) if c.command=="/stop" && c.reason.as_deref()==Some("maintenance") && c.actor.is_none())
     );
     assert!(
-        matches!(&rows[2].event,AuditEvent::ConfigChanged(c) if c.changes.len()==1 && c.changes[0].field=="/risk/leverage" && c.previous_hash.as_ref()!=Some(&c.config_hash))
+        matches!(&rows[3].event,AuditEvent::ConfigChanged(c) if c.changes.len()==1 && c.changes[0].field=="/risk/leverage" && c.previous_hash.as_ref()!=Some(&c.config_hash))
     );
     assert!(
-        matches!(&rows[3].event,AuditEvent::OperatorCommand(c) if c.reason.as_deref()==Some("redacted"))
+        matches!(&rows[4].event,AuditEvent::OperatorCommand(c) if c.reason.as_deref()==Some("redacted"))
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -167,15 +173,17 @@ async fn protections_settle_during_mongo_and_spool_outage() {
         let expected = [
             "startup",
             "operator_command",
+            "readiness_changed",
             "candle_observed",
             "candle_observed",
+            "order_outcome",
         ];
         assert_eq!(
             rows.iter().map(|r| r.event.kind()).collect::<Vec<_>>(),
             expected.iter().take(capacity).copied().collect::<Vec<_>>()
         );
         if capacity > 1 {
-            let AuditEvent::CandleObserved(c) = &rows[3].event else {
+            let AuditEvent::CandleObserved(c) = &rows[4].event else {
                 panic!("missing protective candle")
             };
             assert_eq!(c.close_time.0, stop as u64);
@@ -343,8 +351,9 @@ fn hostile_paper_mongo_startup_spools_without_driver_panics() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
         let records = read(&dir);
         assert!(matches!(&records[0].event, AuditEvent::Startup(_)));
+        assert!(matches!(&records[1].event, AuditEvent::ReadinessChanged(r) if !r.ready));
         assert!(
-            matches!(&records[1].event,AuditEvent::OperatorCommand(c) if c.reason.as_deref()==Some("maintenance"))
+            matches!(&records[2].event,AuditEvent::OperatorCommand(c) if c.reason.as_deref()==Some("maintenance"))
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -689,5 +698,138 @@ async fn off_grid_observation_does_not_poison_the_retry_queue() {
     assert_eq!(c.open_time.0, 900_000);
     assert_eq!(c.close_time, c.observed_at);
     assert_eq!(rows[1].envelope.seq, rows[0].envelope.seq + 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn lost_ack_is_reconciled_without_resubmitting_the_entry() {
+    use super::qualification_mocks::{MockPersistence, MockVenue, SharedLog, TestClock};
+    use ::audit::OrderOutcomeKind;
+    use roboperp_bot::qualification::{
+        cleanup_run, maintain_exchange, run_exchange_entry, ExchangeEntry, QualificationScope,
+        RunTracker,
+    };
+    let (dir, mut key) = fixture("lost");
+    key.mode = Mode::Exchange;
+    let rec = Recorder::spawn(
+        key.clone(),
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let scope = QualificationScope {
+        audit: Some(rec.clone()),
+        bot: &key.bot,
+        account: "private-account",
+        network: "testnet",
+        market: "BTC",
+        owner: "test",
+        epoch: 1,
+    };
+    let log = Arc::new(SharedLog::default());
+    let mut venue = MockVenue::new(log.clone());
+    venue.execution = Some(mock_exchange::MockExchange::new(
+        Decimal::from(1000),
+        Decimal::ZERO,
+    ));
+    venue.state.lock().unwrap().ambiguous_entry = true;
+    let db = MockPersistence {
+        log,
+        checkpoint: Mutex::new(None),
+        daily_start_equity: Mutex::new(None),
+    };
+    let clock = TestClock::fixed(NOW);
+    let mut tracker = RunTracker::default();
+    let mut signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+    signal.stop_loss = StopLoss::Distance(10.);
+    let mut config = risk_config();
+    config.leverage = 1.;
+    let entry = ExchangeEntry {
+        signal: &signal,
+        config: &config,
+        capital: Decimal::from(1000),
+        portfolio_limits: risk_engine::AccountRiskLimits {
+            max_notional_usd: 1000.,
+            max_margin_utilization: 1.,
+            max_open_positions: 1,
+            max_daily_loss_pct: 0.05,
+        },
+        entries_paused: false,
+        operator_paused: None,
+    };
+    let error = run_exchange_entry(&venue, &db, &clock, &scope, &mut tracker, &entry)
+        .await
+        .unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    for _ in 0..2 {
+        maintain_exchange(&venue, &db, &clock, &scope, &config, entry.capital, true)
+            .await
+            .unwrap();
+    }
+    cleanup_run(&venue, &db, &clock, &scope, &mut tracker)
+        .await
+        .unwrap();
+    rec.shutdown().await;
+    let rows = read(&dir);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private-"));
+    let client = tracker.attempted_entry_cloid.unwrap();
+    let mut states = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut submissions = 0;
+    for row in &rows {
+        if row.envelope.client_order_id.as_ref() != Some(&client) {
+            continue;
+        }
+        assert_eq!(row.envelope.trade_id.as_ref(), Some(&signal.id));
+        assert!(row.envelope.intent_id.is_some());
+        match &row.event {
+            AuditEvent::IntentTransition(t) => {
+                assert_eq!(t.from.as_ref(), states.last());
+                states.push(t.to.clone());
+            }
+            AuditEvent::OrderSubmitted(_) => submissions += 1,
+            AuditEvent::OrderOutcome(o) => outcomes.push(o.outcome),
+            _ => {}
+        }
+    }
+    assert_eq!(submissions, 1);
+    assert_eq!(
+        venue
+            .state
+            .lock()
+            .unwrap()
+            .mutations
+            .iter()
+            .filter(|m| m.contains("reduce_only=false"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes,
+        [OrderOutcomeKind::Ambiguous, OrderOutcomeKind::Filled]
+    );
+    assert_eq!(
+        states,
+        [
+            "prepared",
+            "dispatching",
+            "submission_unknown",
+            "entry_filled",
+            "protection_pending",
+            "protected",
+            "closed"
+        ]
+    );
+    assert!(rows.iter().any(|r|matches!(&r.event,AuditEvent::ErrorClassified(e) if e.shape==domain::trace::ErrorShape::Ambiguous && !e.cause_chain.is_empty())));
+    assert!(rows
+        .iter()
+        .any(|r| matches!(&r.event,AuditEvent::ProtectionChanged(p) if p.venue_verified)));
+    assert!(rows
+        .iter()
+        .any(|r| matches!(&r.event,AuditEvent::OrderSubmitted(o) if o.reduce_only)));
+    assert!(rows.iter().any(|r|matches!(&r.event,AuditEvent::ReconStateChanged(s) if s.state==domain::trace::ReconState::VerifiedFlat)));
     fs::remove_dir_all(dir).unwrap();
 }

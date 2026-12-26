@@ -2618,12 +2618,14 @@ mod qualification_mocks {
     }
 
     pub struct MockVenue {
+        pub execution: Option<mock_exchange::MockExchange>,
         pub state: Arc<Mutex<MockVenueState>>,
     }
 
     impl MockVenue {
         pub fn new(log: Arc<SharedLog>) -> Self {
             Self {
+                execution: None,
                 state: Arc::new(Mutex::new(MockVenueState {
                     position: Decimal::ZERO,
                     orders: Vec::new(),
@@ -2757,6 +2759,19 @@ mod qualification_mocks {
             Ok(state.net_transfers)
         }
 
+        fn audit_limit_price(
+            &self,
+            symbol: &Symbol,
+            direction: Direction,
+            quote: &MarketQuote,
+        ) -> Option<Decimal> {
+            let _ = symbol;
+            Some(if direction == Direction::Long {
+                quote.ask
+            } else {
+                quote.bid
+            })
+        }
         async fn entry_limit_price(
             &self,
             _: &Symbol,
@@ -2813,6 +2828,34 @@ mod qualification_mocks {
             reduce_only: bool,
             client_order_id: ClientOrderId,
         ) -> Result<domain::model::Fill, ExchangeError> {
+            if let Some(exchange) = &self.execution {
+                let fill = exchange
+                    .execute_ioc(
+                        _symbol,
+                        direction,
+                        quote,
+                        quantity,
+                        reduce_only,
+                        client_order_id.clone(),
+                    )
+                    .await?;
+                let mut state = self.state.lock().unwrap();
+                state.mutations.push(format!(
+                    "ioc:{}:reduce_only={reduce_only}",
+                    client_order_id.0
+                ));
+                if direction == Direction::Long {
+                    state.position += fill.quantity;
+                } else {
+                    state.position -= fill.quantity;
+                }
+                if !reduce_only && state.ambiguous_entry {
+                    return Err(ExchangeError::Ambiguous {
+                        message: "private-lost-reply".into(),
+                    });
+                }
+                return Ok(fill);
+            }
             let mut state = self.state.lock().unwrap();
             state.mutations.push(format!(
                 "ioc:{}:reduce_only={reduce_only}:qty={quantity}",
@@ -2886,6 +2929,15 @@ mod qualification_mocks {
             client_order_id: ClientOrderId,
             _start_time: Timestamp,
         ) -> Result<Option<domain::model::ClientOrderFill>, ExchangeError> {
+            if let Some(exchange) = &self.execution {
+                let mut fill = exchange
+                    .find_order_fills(client_order_id, _start_time)
+                    .await?;
+                if let Some(fill) = &mut fill {
+                    fill.last_filled_at = Some(self.state.lock().unwrap().quote_time);
+                }
+                return Ok(fill);
+            }
             let state = self.state.lock().unwrap();
             let fill = state.fills.get(&client_order_id.0);
             Ok(fill

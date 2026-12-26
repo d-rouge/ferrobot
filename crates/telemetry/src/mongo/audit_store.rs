@@ -257,6 +257,14 @@ impl AuditStore {
             self.insert_candle(&env.scope, &candle, &mut session, true)
                 .await?;
         }
+        if let Some(event) = operational_log(record)? {
+            self.0
+                .database
+                .collection::<Document>(super::BOT_EVENTS)
+                .insert_one(event)
+                .session(&mut session)
+                .await?;
+        }
         target.insert_one(row).session(&mut session).await?;
         session.commit_transaction().await?;
         Ok(outcome)
@@ -320,4 +328,52 @@ impl AuditStore {
 
         Ok(())
     }
+}
+
+// Project only operational events. The log insert and its projection share
+// the fence, transaction and retry check, including old-epoch recovery.
+fn operational_log(record: &AuditRecord) -> Result<Option<Document>, StoreError> {
+    let level = match &record.event {
+        AuditEvent::ErrorClassified(_) => "error",
+        AuditEvent::OrderOutcome(outcome) if outcome.error_class.is_some() => "warn",
+        AuditEvent::ReadinessChanged(state) if !state.ready => "warn",
+        AuditEvent::ProtectionChanged(state) if !state.venue_verified => "warn",
+        AuditEvent::OrderSubmitted(_)
+        | AuditEvent::OrderOutcome(_)
+        | AuditEvent::ProtectionChanged(_)
+        | AuditEvent::IntentTransition(_)
+        | AuditEvent::ReconStateChanged(_)
+        | AuditEvent::ReadinessChanged(_) => "info",
+        _ => return Ok(None),
+    };
+    let env = &record.envelope;
+    let mut payload =
+        serde_json::to_value(&record.event).map_err(|_| error("invalid operational event"))?;
+    // BSON integers are signed. Venue identifiers must round-trip losslessly.
+    if let Some(id) = payload.get_mut("exchange_order_id") {
+        if let Some(value) = id.as_u64() {
+            *id = serde_json::Value::String(value.to_string());
+        }
+    }
+    let mut payload =
+        bson::to_document(&payload).map_err(|_| error("invalid operational payload"))?;
+    payload.insert("record_id", &env.record_id);
+    payload.insert("market", &env.scope.market);
+    for (field, id) in [
+        ("signal_id", &env.signal_id),
+        ("intent_id", &env.intent_id),
+        ("trade_id", &env.trade_id),
+        ("client_order_id", &env.client_order_id),
+    ] {
+        if let Some(id) = id {
+            payload.insert(field, id);
+        }
+    }
+    Ok(Some(doc! {
+        "botName": &env.scope.bot,
+        "network": &env.scope.network,
+        "mode": match env.scope.mode {Mode::Paper=>"paper",Mode::Exchange=>"exchange"},
+        "timestamp": bson::DateTime::from_millis(env.observed_at_ms),
+        "level":level, "event":record.event.kind(), "payload":payload,
+    }))
 }

@@ -29,6 +29,7 @@ use risk_engine::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::recorder::Order;
 use crate::risk_runtime::{FundingForecast, OpenRiskObservations, PersistedRiskState, RiskRuntime};
 pub use crate::strategy_runtime::StrategyExecutionSettings;
 use crate::strategy_runtime::{
@@ -761,6 +762,11 @@ impl PaperRuntime {
         self.venue
             .open_orders(&self.symbol)
             .await
+            .inspect_err(|error| {
+                if let Some(rec) = &self.audit {
+                    rec.failure("open_orders", error)
+                }
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -1705,6 +1711,18 @@ impl PaperRuntime {
         let fill_relative = signal.fill_relative_protection().map_err(|error| error.0)?;
         drop(state);
         let client_order_id = ClientOrderId::new(format!("paper-entry:{trade_id}"));
+        let order = Order {
+            trade: &trade_id,
+            intent: None,
+            client: &client_order_id.0,
+        };
+        if let Some(rec) = &self.audit {
+            if let Some(price) = self.venue.ioc_limit(&self.config.market, direction, quote) {
+                order.submitted(rec, observed_at_ms, direction, quantity, price, false);
+            } else {
+                rec.loss();
+            }
+        }
         let fill = self
             .venue
             .execute_ioc(
@@ -1713,9 +1731,14 @@ impl PaperRuntime {
                 quote,
                 quantity,
                 false,
-                client_order_id,
+                client_order_id.clone(),
             )
             .await
+            .inspect_err(|err| {
+                if let Some(rec) = &self.audit {
+                    order.failed(rec, observed_at_ms, err);
+                }
+            })
             .map_err(|error| error.to_string())?;
         let fee = fill
             .fee
@@ -1725,6 +1748,17 @@ impl PaperRuntime {
         } else {
             fee
         };
+        if let Some(rec) = &self.audit {
+            order.filled(
+                rec,
+                observed_at_ms,
+                quantity,
+                fill.order_id,
+                fill.quantity,
+                fill.price,
+                fee,
+            );
+        }
         let (stop, target) = fill_relative.prices(
             fill.price,
             protection.stop.price,
@@ -1766,6 +1800,11 @@ impl PaperRuntime {
                 &trade_id,
             )
             .await
+            .inspect_err(|error| {
+                if let Some(rec) = &self.audit {
+                    rec.failure("place_protection_orders", error)
+                }
+            })
             .map_err(|error| error.to_string())?;
         let event = JournalEvent {
             bot_name: self.config.bot_name.clone(),
@@ -1817,6 +1856,9 @@ impl PaperRuntime {
             }),
         };
         let mut state = self.lock();
+        if let (Some(rec), Some(position)) = (&self.audit, &event.position) {
+            rec.protection(position, stop, target, true, observed_at_ms);
+        }
         state.inner.protection_ids.insert(
             trade_id.clone(),
             (
@@ -2138,6 +2180,11 @@ impl PaperRuntime {
             .venue
             .protective_fills(&self.symbol, start, &ids)
             .await
+            .inspect_err(|error| {
+                if let Some(rec) = &self.audit {
+                    rec.failure("protective_fills", error)
+                }
+            })
             .map_err(|error| error.to_string())?;
         let Some(mut fill) = fills.into_iter().next() else {
             return Ok(None);
@@ -2199,6 +2246,22 @@ impl PaperRuntime {
             },
             previous_journal_balance,
         )?;
+        if let Some(rec) = &self.audit {
+            Order {
+                trade: &position.trade_id,
+                intent: None,
+                client: &fill.client_order_id.0,
+            }
+            .filled(
+                rec,
+                filled_at,
+                position.quantity,
+                fill.order_id,
+                fill.size,
+                fill.price,
+                fill.fee,
+            );
+        }
         let residual = event.position.clone();
         state.runtime.append_event(event).map_err(|error| error.0)?;
         let residual_quantity = residual
@@ -2349,6 +2412,11 @@ impl PaperRuntime {
             self.venue
                 .open_orders(&self.symbol)
                 .await
+                .inspect_err(|error| {
+                    if let Some(rec) = &self.audit {
+                        rec.failure("open_orders", error)
+                    }
+                })
                 .map_err(|error| error.to_string())?
         };
         let stop_order = orders.iter().find(|order| {
@@ -2378,6 +2446,15 @@ impl PaperRuntime {
         let stop_trigger = stop_order
             .and_then(|order| order.trigger_price)
             .unwrap_or(position.stop);
+        if let Some(rec) = &self.audit {
+            rec.protection(
+                position,
+                stop_trigger,
+                position.target,
+                stop_verified,
+                observed_at_ms,
+            );
+        }
         if stop_verified {
             let mut state = self.lock();
             state.inner.last_protection_verified_at_ms = observed_at_ms;
@@ -2442,15 +2519,51 @@ impl PaperRuntime {
                     let mut state = self.lock();
                     state.inner.pending_action = true;
                 }
+                let id = request.id();
+                let order = Order {
+                    trade: &position.trade_id,
+                    intent: None,
+                    client: &id,
+                };
+                if let Some(rec) = &self.audit {
+                    let direction = match position.direction {
+                        Direction::Long => Direction::Short,
+                        Direction::Short => Direction::Long,
+                    };
+                    if let Some(price) = self.venue.ioc_limit(&self.config.market, direction, quote)
+                    {
+                        order.submitted(
+                            rec,
+                            observed_at_ms,
+                            direction,
+                            request.quantity,
+                            price,
+                            true,
+                        );
+                    } else {
+                        rec.loss();
+                    }
+                }
                 let outcome = match self.venue.execute_risk_exit(&request, quote).await {
                     Ok(outcome) => outcome,
                     Err(error) => {
+                        if let Some(rec) = &self.audit {
+                            order.failed(rec, observed_at_ms, &error);
+                        }
                         self.lock().inner.pending_action = false;
                         return Err(error.to_string());
                     }
                 };
                 match outcome {
                     PaperRiskExitOutcome::ProtectionPending => {
+                        if let Some(rec) = &self.audit {
+                            order.outcome(
+                                rec,
+                                observed_at_ms,
+                                ::audit::OrderOutcomeKind::Unfilled,
+                                None,
+                            );
+                        }
                         let stored = self
                             .reconcile_protective_locked(
                                 event_id,
@@ -2537,6 +2650,22 @@ impl PaperRuntime {
             },
             previous_journal_balance,
         )?;
+        if let Some(rec) = &self.audit {
+            Order {
+                trade: &position.trade_id,
+                intent: None,
+                client: &request.id(),
+            }
+            .filled(
+                rec,
+                observed_at_ms,
+                request.quantity,
+                fill.order_id,
+                fill.quantity,
+                fill.price,
+                fee,
+            );
+        }
         let residual = event.position.clone();
         state.runtime.append_event(event).map_err(|error| error.0)?;
         let residual_quantity = residual
@@ -2643,6 +2772,11 @@ impl PaperRuntime {
             .venue
             .open_orders(&self.symbol)
             .await
+            .inspect_err(|error| {
+                if let Some(rec) = &self.audit {
+                    rec.failure("open_orders", error)
+                }
+            })
             .map_err(|error| error.to_string())?;
         let tolerance = residual
             .size_decimals
@@ -2661,6 +2795,15 @@ impl PaperRuntime {
                         .is_some_and(|covered| covered >= residual.quantity)
             })
         });
+        if let Some(rec) = &self.audit {
+            rec.protection(
+                residual,
+                residual.stop,
+                residual.target,
+                stop_verified,
+                observed_at_ms,
+            );
+        }
         if stop_verified {
             self.lock().inner.last_protection_verified_at_ms = observed_at_ms;
         }

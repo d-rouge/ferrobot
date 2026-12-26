@@ -24,9 +24,9 @@ impl LiveState {
         scope: &QualificationScope<'_>,
         now_ms: i64,
     ) -> Result<(), String> {
-        self.revision = persistence
-            .save_checkpoint(
-                scope,
+        self.revision = scope
+            .save(
+                persistence,
                 self.revision,
                 &self.safety,
                 self.runtime.persisted_state(),
@@ -50,6 +50,15 @@ impl LiveState {
         self.safety
             .record_heartbeat(now_ms)
             .map_err(|error| error.to_string())?;
+        if let Some(rec) = &scope.audit {
+            let trade = self
+                .runtime
+                .persisted_state()
+                .events
+                .last()
+                .map(|event| event.trade_id.as_str());
+            rec.reconciliation(&snapshot, trade, now_ms);
+        }
         self.safety
             .record_reconciliation(now_ms, snapshot)
             .map_err(|error| error.to_string())
@@ -234,6 +243,17 @@ pub(super) fn record_exchange_open(
         trigger_candle: None,
         position: Some(position.clone()),
     };
+    if let Some(rec) = &scope.audit {
+        Order::entry(intent).filled(
+            rec,
+            now_ms,
+            intent.quantity,
+            order_id,
+            fill.quantity,
+            fill.price,
+            fill.fee,
+        );
+    }
     intent
         .record_authoritative_fill(order_id, fill.quantity, fill.price, fill.fee, now_ms)
         .map_err(|error| error.to_string())?;
@@ -260,10 +280,12 @@ pub(super) async fn place_and_verify_protection(
     let exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     let mut orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let mut snapshot = protection.check(exposure, position, &orders);
     if exposure != signed_quantity(position) {
@@ -293,6 +315,15 @@ pub(super) async fn place_and_verify_protection(
             .get_mut(&intent_id)
             .ok_or("prepared entry intent missing")?
             .mark_protection_pending(now);
+        if let Some(rec) = &scope.audit {
+            rec.protection(
+                position,
+                protection.stop_trigger,
+                protection.target_trigger,
+                false,
+                now,
+            );
+        }
         state.observe(now, scope, snapshot)?;
         state.save(persistence, scope, now).await?;
         persistence
@@ -322,19 +353,31 @@ pub(super) async fn place_and_verify_protection(
                     .ok_or("position precision unavailable")?,
                 &position.trade_id,
             )
-            .await;
+            .await
+            .inspect_err(|error| scope.failure("place_protection", error));
         orders = venue
             .open_orders(&symbol)
             .await
+            .inspect_err(|error| scope.failure("open_orders", error))
             .map_err(|error| error.to_string())?;
         let exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
         snapshot = protection.check(exposure, position, &orders);
     }
     let now = clock.now_ms();
     let protected = snapshot.status == ExposureStatus::Protected;
+    if let Some(rec) = &scope.audit {
+        rec.protection(
+            position,
+            protection.stop_trigger,
+            protection.target_trigger,
+            protected,
+            now,
+        );
+    }
     if protected {
         state
             .safety
@@ -349,6 +392,29 @@ pub(super) async fn place_and_verify_protection(
         return Err("exchange stop or target coverage remains unverified".into());
     }
     Ok(())
+}
+
+pub(super) fn record_cancellations(
+    scope: &QualificationScope<'_>,
+    state: &RuntimeState,
+    ids: &[ClientOrderId],
+    now: i64,
+) {
+    let Some(rec) = &scope.audit else { return };
+    for id in ids {
+        if let Some(entry) = state
+            .intents
+            .values()
+            .find(|e| protection_order_roles(e).contains_key(&id.0))
+        {
+            Order {
+                trade: &entry.trade_id,
+                intent: Some(&entry.intent_id),
+                client: &id.0,
+            }
+            .outcome(rec, now, ::audit::OrderOutcomeKind::Cancelled, None);
+        }
+    }
 }
 
 pub(super) fn protection_order_roles(
@@ -396,6 +462,7 @@ async fn reconcile_protection_generation(
     let exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     if exposure != signed_quantity(position) {
         return Err("cannot replace protection while signed exposure is changing".into());
@@ -403,6 +470,7 @@ async fn reconcile_protection_generation(
     let mut orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let mut protection = ProtectionEvidence::load(venue, &symbol, state, position).await?;
     if generation > entry.protection_generation {
@@ -462,17 +530,30 @@ async fn reconcile_protection_generation(
                         .ok_or("position precision unavailable")?,
                     &position.trade_id,
                 )
-                .await;
+                .await
+                .inspect_err(|error| scope.failure("place_protection", error));
             orders = venue
                 .open_orders(&symbol)
                 .await
+                .inspect_err(|error| scope.failure("open_orders", error))
                 .map_err(|error| error.to_string())?;
         }
         let exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
         let verified = protection.check(exposure, position, &orders);
+        if let Some(rec) = &scope.audit {
+            rec.protection(
+                position,
+                protection.stop_trigger,
+                protection.target_trigger,
+                exposure == signed_quantity(position)
+                    && verified.status == ExposureStatus::Protected,
+                clock.now_ms(),
+            );
+        }
         if exposure != signed_quantity(position) || verified.status != ExposureStatus::Protected {
             return Err("replacement protection remains unverified".into());
         }
@@ -517,6 +598,7 @@ async fn reconcile_protection_generation(
         let exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
         if exposure != signed_quantity(position)
             || protection.check(exposure, position, &orders).status != ExposureStatus::Protected
@@ -526,14 +608,19 @@ async fn reconcile_protection_generation(
         persistence
             .authorize_exchange_mutation(scope, clock.now_ms())
             .await?;
-        let cancellation = venue.cancel_by_client_order_ids(&symbol, &cancel).await;
+        let cancellation = venue
+            .cancel_by_client_order_ids(&symbol, &cancel)
+            .await
+            .inspect_err(|error| scope.failure("cancel_by_client_order_ids", error));
         let after = venue
             .open_orders(&symbol)
             .await
+            .inspect_err(|error| scope.failure("open_orders", error))
             .map_err(|error| error.to_string())?;
         let exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
         let snapshot = protection.check(exposure, position, &after);
         if exposure != signed_quantity(position)
@@ -548,6 +635,9 @@ async fn reconcile_protection_generation(
             ));
         }
         let now = clock.now_ms();
+        if cancellation.is_ok() {
+            record_cancellations(scope, &state.safety, &cancel, now);
+        }
         state.observe(now, scope, snapshot)?;
         state.save(persistence, scope, now).await?;
     }
@@ -644,15 +734,18 @@ pub(super) async fn review_exchange_open(
     let (quote, quoted_at) = venue
         .risk_book_quote(&symbol)
         .await
+        .inspect_err(|error| scope.failure("risk_book_quote", error))
         .map_err(|error| error.to_string())?;
     let quoted_at_ms = observation_time(quoted_at, clock, max_clock_skew_ms)?;
     let exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     let orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let verified_at = clock.now_ms();
     let snapshot = protection.check(exposure, position, &orders);
@@ -700,6 +793,7 @@ pub(super) async fn review_exchange_open(
         None => venue
             .funding_forecast(&symbol, &quote, quoted_at_ms, verified_at)
             .await
+            .inspect_err(|error| scope.failure("funding_forecast", error))
             .map_err(|error| error.to_string())?,
     };
     sync_funding_through(venue, &mut state.runtime, &symbol, verified_at).await?;
@@ -763,13 +857,27 @@ pub(super) async fn review_exchange_open(
     let remaining_exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     let remaining_orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let snapshot = match state.position() {
-        Some(residual) => protection.check(remaining_exposure, &residual, &remaining_orders),
+        Some(residual) => {
+            let check = protection.check(remaining_exposure, &residual, &remaining_orders);
+            if let Some(rec) = &scope.audit {
+                rec.protection(
+                    &residual,
+                    protection.stop_trigger,
+                    protection.target_trigger,
+                    check.status == ExposureStatus::Protected,
+                    clock.now_ms(),
+                );
+            }
+            check
+        }
         None => classify_current(remaining_exposure, None, &remaining_orders),
     };
     let now = clock.now_ms();
@@ -812,6 +920,7 @@ async fn dispatch_exchange_reduction(
     let exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     if exposure != signed_quantity(position) {
         return Err("signed exposure changed before reduce-only execution".into());
@@ -876,6 +985,20 @@ async fn dispatch_exchange_reduction(
         .await?;
     tracker.attempted_risk_cloids.push(cloid.clone());
     let id = ClientOrderId::new(&cloid);
+    if let Some(rec) = &scope.audit {
+        let direction = closing_direction(position.direction);
+        match venue.audit_limit_price(&symbol, direction, quote) {
+            Some(price) => Order::risk(&intent).submitted(
+                rec,
+                clock.now_ms(),
+                direction,
+                quantity,
+                price,
+                true,
+            ),
+            None => rec.loss(),
+        }
+    }
     let ack = venue
         .execute_ioc(
             &symbol,
@@ -886,7 +1009,10 @@ async fn dispatch_exchange_reduction(
             id.clone(),
         )
         .await;
-    if ack.is_err() {
+    if let Err(error) = &ack {
+        if let Some(rec) = &scope.audit {
+            Order::risk(&intent).failed(rec, clock.now_ms(), error);
+        }
         let now = clock.now_ms();
         state
             .safety
@@ -901,6 +1027,19 @@ async fn dispatch_exchange_reduction(
         ack.as_ref().ok(),
     )
     .await
+    .inspect_err(|error| {
+        if let Some(rec) = &scope.audit {
+            if ack.is_ok() {
+                Order::risk(&intent).outcome(
+                    rec,
+                    clock.now_ms(),
+                    ::audit::OrderOutcomeKind::Ambiguous,
+                    Some(error),
+                );
+            }
+            rec.failure("resolve_risk_fill", error);
+        }
+    })
     .map_err(|error| format!("risk fill reconciliation failed: {error}"))?;
     let now = clock.now_ms();
     apply_risk_fill(
@@ -981,6 +1120,17 @@ fn apply_risk_fill(
         },
     )?;
     let closed = event.position.is_none();
+    if let Some(rec) = &scope.audit {
+        Order::risk(intent).filled(
+            rec,
+            now_ms,
+            intent.quantity,
+            order_id,
+            fill.quantity,
+            fill.price,
+            fill.fee,
+        );
+    }
     state
         .safety
         .record_risk_fill(
@@ -1074,6 +1224,9 @@ pub async fn maintain_exchange(
             verified_mark: None,
         },
     };
+    if let Some(rec) = &scope.audit {
+        rec.intents(&state.safety, None);
+    }
     state.runtime.set_audit(scope.audit.clone());
     state
         .safety
@@ -1083,10 +1236,12 @@ pub async fn maintain_exchange(
     let mut exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     let mut orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     if let Some(position) = state.position() {
         reconcile_exchange_exits(
@@ -1098,10 +1253,12 @@ pub async fn maintain_exchange(
         exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
         orders = venue
             .open_orders(&symbol)
             .await
+            .inspect_err(|error| scope.failure("open_orders", error))
             .map_err(|error| error.to_string())?;
     }
     if let Some(position) = state.position() {
@@ -1141,10 +1298,12 @@ pub async fn maintain_exchange(
             exposure = venue
                 .position_size(&symbol)
                 .await
+                .inspect_err(|error| scope.failure("position_size", error))
                 .map_err(|error| error.to_string())?;
             orders = venue
                 .open_orders(&symbol)
                 .await
+                .inspect_err(|error| scope.failure("open_orders", error))
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -1169,23 +1328,40 @@ pub async fn maintain_exchange(
             venue
                 .cancel_by_client_order_ids(&symbol, &cancel)
                 .await
+                .inspect_err(|error| scope.failure("cancel_by_client_order_ids", error))
                 .map_err(|error| error.to_string())?;
             orders = venue
                 .open_orders(&symbol)
                 .await
+                .inspect_err(|error| scope.failure("open_orders", error))
                 .map_err(|error| error.to_string())?;
             exposure = venue
                 .position_size(&symbol)
                 .await
+                .inspect_err(|error| scope.failure("position_size", error))
                 .map_err(|error| error.to_string())?;
+            if !orders.iter().any(|o| cancel.contains(&o.client_order_id)) {
+                record_cancellations(scope, &state.safety, &cancel, clock.now_ms());
+            }
         }
     }
 
     let now = clock.now_ms();
     let snapshot = match &position {
-        Some(position) => ProtectionEvidence::load(venue, &symbol, &state, position)
-            .await?
-            .check(exposure, position, &orders),
+        Some(position) => {
+            let evidence = ProtectionEvidence::load(venue, &symbol, &state, position).await?;
+            let value = evidence.check(exposure, position, &orders);
+            if let Some(rec) = &scope.audit {
+                rec.protection(
+                    position,
+                    evidence.stop_trigger,
+                    evidence.target_trigger,
+                    value.status == ExposureStatus::Protected,
+                    now,
+                );
+            }
+            value
+        }
         None => classify_current(exposure, None, &orders),
     };
     state.observe(now, scope, snapshot.clone())?;
@@ -1367,6 +1543,7 @@ pub(super) async fn emergency_close(
     let (quote, as_of) = venue
         .top_of_book_quote(&symbol, 500.0)
         .await
+        .inspect_err(|error| scope.failure("top_of_book_quote", error))
         .map_err(|error| error.to_string())?;
     let quoted_at_ms =
         observation_time(as_of, clock, state.runtime.risk_config().max_clock_skew_ms)?;
@@ -1486,6 +1663,7 @@ pub(super) async fn recover_exchange_entry(
         venue
             .find_order_fills(id.clone(), at)
             .await
+            .inspect_err(|error| scope.failure("find_order_fills", error))
             .map_err(|error| error.to_string())?
     };
     let now = clock.now_ms();
@@ -1496,8 +1674,14 @@ pub(super) async fn recover_exchange_entry(
         || venue
             .definitively_unfilled(symbol, &id)
             .await
+            .inspect_err(|error| scope.failure("definitively_unfilled", error))
             .map_err(|error| error.to_string())?
     {
+        if !undispatched {
+            if let Some(rec) = &scope.audit {
+                Order::entry(&entry).outcome(rec, now, ::audit::OrderOutcomeKind::Unfilled, None);
+            }
+        }
         let mut entry = entry;
         entry.state = safety::IntentState::Closed;
         entry.updated_at_ms = now;
@@ -1580,15 +1764,25 @@ pub(super) async fn reconcile_exchange_exits(
         match venue
             .find_order_fills(id.clone(), at)
             .await
+            .inspect_err(|error| scope.failure("find_order_fills", error))
             .map_err(|error| error.to_string())?
         {
             Some(fill) => confirmed.push(ConfirmedReduction::Risk { intent, fill }),
             None if venue
                 .definitively_unfilled(symbol, &id)
                 .await
+                .inspect_err(|error| scope.failure("definitively_unfilled", error))
                 .map_err(|error| error.to_string())? =>
             {
                 let now = clock.now_ms();
+                if let Some(rec) = &scope.audit {
+                    Order::risk(&intent).outcome(
+                        rec,
+                        now,
+                        ::audit::OrderOutcomeKind::Unfilled,
+                        None,
+                    );
+                }
                 state
                     .safety
                     .reconcile_risk_no_fill(&intent.intent_id, now)
@@ -1616,6 +1810,7 @@ pub(super) async fn reconcile_exchange_exits(
         let fills = venue
             .protective_fills(symbol, position.opened_at, &known_ids)
             .await
+            .inspect_err(|error| scope.failure("protective_fills", error))
             .map_err(|error| error.to_string())?;
         for fill in fills {
             let event_id = format!("{}:protection:{}", scope.scope_id(), fill.tid);
@@ -1681,6 +1876,22 @@ pub(super) async fn reconcile_exchange_exits(
                         .map_err(|_| "invalid trade signal timestamp")?,
                 };
                 let event_id = format!("{}:protection:{}", scope.scope_id(), fill.tid);
+                if let Some(rec) = &scope.audit {
+                    Order {
+                        trade: &trade_id,
+                        intent: None,
+                        client: &fill.client_order_id.0,
+                    }
+                    .filled(
+                        rec,
+                        now,
+                        position.quantity,
+                        fill.order_id,
+                        fill.size,
+                        fill.price,
+                        fill.fee,
+                    );
+                }
                 let event = build_risk_journal_event(
                     prior_balance,
                     &position,

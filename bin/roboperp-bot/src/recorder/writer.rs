@@ -180,7 +180,12 @@ impl Writer {
             item.event,
         )
         .with_record_id(id)
-        .correlate(item.signal.as_deref(), None, item.trade.as_deref(), None))
+        .correlate(
+            item.signal.as_deref(),
+            item.intent.as_deref(),
+            item.trade.as_deref(),
+            item.client.as_deref(),
+        ))
     }
 
     async fn persist(&mut self, row: &AuditRecord) -> Result<(), ()> {
@@ -397,6 +402,8 @@ impl Observation {
             observed: at,
             signal: None,
             trade: None,
+            intent: None,
+            client: None,
             event,
         }
     }

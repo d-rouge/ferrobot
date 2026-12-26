@@ -30,6 +30,7 @@ use crate::account_guard::{
     release_reservation, reservation_id, reserve_using_snapshot, AccountGuardRequest,
     AccountGuardScope,
 };
+use crate::recorder::Order;
 use crate::risk_runtime::{FundingForecast, OpenRiskObservations, PersistedRiskState, RiskRuntime};
 
 mod execution;
@@ -111,6 +112,12 @@ pub trait QualificationVenue: Send + Sync {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Decimal, ExchangeError>;
+    fn audit_limit_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Option<Decimal>;
     async fn entry_limit_price(
         &self,
         symbol: &Symbol,
@@ -262,6 +269,14 @@ impl QualificationVenue for HyperliquidAdapter {
         HyperliquidAdapter::net_transfers_between(self, start_ms, end_ms).await
     }
 
+    fn audit_limit_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Option<Decimal> {
+        self.cached_ioc_limit_price(symbol, direction, quote)
+    }
     async fn entry_limit_price(
         &self,
         symbol: &Symbol,
@@ -677,6 +692,28 @@ pub struct QualificationScope<'a> {
 }
 
 impl QualificationScope<'_> {
+    fn failure(&self, op: &'static str, error: &ExchangeError) {
+        if let Some(rec) = &self.audit {
+            rec.failure(op, error);
+        }
+    }
+    async fn save(
+        &self,
+        persistence: &dyn QualificationPersistence,
+        revision: u64,
+        state: &RuntimeState,
+        risk: &PersistedRiskState,
+        at: i64,
+    ) -> Result<u64, String> {
+        let revision = persistence
+            .save_checkpoint(self, revision, state, risk, at)
+            .await?;
+        if let Some(rec) = &self.audit {
+            rec.intents(state, Some(at));
+        }
+        Ok(revision)
+    }
+
     pub fn scope_id(&self) -> String {
         format!(
             "{}:{}:{}:exchange:{}",
@@ -1059,10 +1096,12 @@ async fn run_entry_cycle(
     let preflight_position = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| format!("preflight position lookup failed: {error}"))?;
     let preflight_orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| format!("preflight order lookup failed: {error}"))?;
     if preflight_position != Decimal::ZERO || !preflight_orders.is_empty() {
         return Err(
@@ -1092,17 +1131,20 @@ async fn run_entry_cycle(
     let quote_observation = venue
         .top_of_book_quote(&symbol, quote_band)
         .await
+        .inspect_err(|error| scope.failure("top_of_book_quote", error))
         .map_err(|error| format!("quote lookup failed: {error}"))?;
     let quote = quote_observation.0;
     let quote_ts = observation_time(quote_observation.1, clock, max_clock_skew_ms)?;
     let instrument = venue
         .get_instrument_info(&symbol)
         .await
+        .inspect_err(|error| scope.failure("get_instrument_info", error))
         .map_err(|error| format!("instrument lookup failed: {error}"))?;
     let size_decimals = instrument.size_decimals;
     let account_state = venue
         .get_account_state()
         .await
+        .inspect_err(|error| scope.failure("get_account_state", error))
         .map_err(|error| format!("account state lookup failed: {error}"))?;
     let (mut config, seed_capital, signal, portfolio_limits, entries_paused) = match scenario {
         EntryScenario::Qualification(parameters) => {
@@ -1271,6 +1313,7 @@ async fn run_entry_cycle(
         None => venue
             .funding_forecast(&symbol, &quote, quote_ts, quote_ts)
             .await
+            .inspect_err(|error| scope.failure("funding_forecast", error))
             .map_err(|error| format!("funding forecast lookup failed: {error}"))?,
     };
     let assessment = runtime
@@ -1308,6 +1351,7 @@ async fn run_entry_cycle(
     let limit_price = venue
         .entry_limit_price(&symbol, direction, &quote)
         .await
+        .inspect_err(|error| scope.failure("entry_limit_price", error))
         .map_err(|error| error.to_string())?;
     let notional = quantity
         .checked_mul(limit_price.max(quote.ask))
@@ -1350,6 +1394,9 @@ async fn run_entry_cycle(
         fencing_epoch: scope.epoch,
         expires_at_ms: quote_ts.saturating_add(LEASE_TTL_MS),
     });
+    if let Some(rec) = &scope.audit {
+        rec.intents(&safety_state, None);
+    }
     let mut intent = EntryIntent::prepare(
         scope.bot,
         scope.network,
@@ -1395,13 +1442,14 @@ async fn run_entry_cycle(
     let prepared_size_decimals = venue
         .prepare_market(&symbol, leverage)
         .await
+        .inspect_err(|error| scope.failure("prepare_market", error))
         .map_err(|error| format!("prepare market failed: {error}"))?;
     if prepared_size_decimals != size_decimals {
         return Err("venue size precision changed before entry".into());
     }
-    revision = persistence
-        .save_checkpoint(
-            scope,
+    revision = scope
+        .save(
+            persistence,
             revision,
             &safety_state,
             runtime.persisted_state(),
@@ -1412,11 +1460,13 @@ async fn run_entry_cycle(
     let flat = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?
         .is_zero()
         && venue
             .open_orders(&symbol)
             .await
+            .inspect_err(|error| scope.failure("open_orders", error))
             .map_err(|error| error.to_string())?
             .is_empty();
     if !flat
@@ -1428,9 +1478,9 @@ async fn run_entry_cycle(
         safety_state
             .update_intent(intent)
             .map_err(|error| error.to_string())?;
-        persistence
-            .save_checkpoint(
-                scope,
+        scope
+            .save(
+                persistence,
                 revision,
                 &safety_state,
                 runtime.persisted_state(),
@@ -1444,9 +1494,9 @@ async fn run_entry_cycle(
     safety_state
         .update_intent(intent.clone())
         .map_err(|error| error.to_string())?;
-    revision = persistence
-        .save_checkpoint(
-            scope,
+    revision = scope
+        .save(
+            persistence,
             revision,
             &safety_state,
             runtime.persisted_state(),
@@ -1457,6 +1507,16 @@ async fn run_entry_cycle(
         .authorize_exchange_mutation(scope, clock.now_ms())
         .await?;
     tracker.attempted_entry_cloid = Some(entry_cloid.0.clone());
+    if let Some(rec) = &scope.audit {
+        Order::entry(&intent).submitted(
+            rec,
+            clock.now_ms(),
+            direction,
+            quantity,
+            limit_price,
+            false,
+        );
+    }
     let entry_fill = match venue
         .execute_ioc(
             &symbol,
@@ -1470,11 +1530,14 @@ async fn run_entry_cycle(
     {
         Ok(fill) => fill,
         Err(error) => {
+            if let Some(rec) = &scope.audit {
+                Order::entry(&intent).failed(rec, clock.now_ms(), &error);
+            }
             intent.mark_submission_unknown(clock.now_ms());
             let _ = safety_state.update_intent(intent);
-            persistence
-                .save_checkpoint(
-                    scope,
+            scope
+                .save(
+                    persistence,
                     revision,
                     &safety_state,
                     runtime.persisted_state(),
@@ -1491,6 +1554,17 @@ async fn run_entry_cycle(
         Some(&entry_fill),
     )
     .await
+    .inspect_err(|error| {
+        if let Some(rec) = &scope.audit {
+            Order::entry(&intent).outcome(
+                rec,
+                clock.now_ms(),
+                ::audit::OrderOutcomeKind::Ambiguous,
+                Some(error),
+            );
+            rec.failure("resolve_entry_fill", error);
+        }
+    })
     .map_err(|error| format!("entry fill reconciliation failed: {error}"))?;
     let mut state = LiveState {
         runtime,
@@ -1564,10 +1638,12 @@ async fn run_entry_cycle(
     let remaining_orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| format!("final order lookup failed: {error}"))?;
     let remaining_size = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| format!("final position lookup failed: {error}"))?;
     let residual_stop_covered = if remaining_size == Decimal::ZERO {
         true
@@ -1671,6 +1747,9 @@ pub async fn cleanup_run(
         .load_checkpoint(scope, now)
         .await?
         .ok_or("cleanup requires durable safety/lease state")?;
+    if let Some(rec) = &scope.audit {
+        rec.intents(&checkpoint.safety, None);
+    }
     let seed = checkpoint.risk.seed_capital;
     let config = RiskConfig {
         market: scope.market.to_string(),
@@ -1724,6 +1803,7 @@ pub async fn cleanup_run(
     let mut exposure = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| format!("cleanup position lookup failed: {error}"))?;
     if let Some(position) = state.position() {
         if entry.trade_id != position.trade_id
@@ -1757,6 +1837,7 @@ pub async fn cleanup_run(
         exposure = venue
             .position_size(&symbol)
             .await
+            .inspect_err(|error| scope.failure("position_size", error))
             .map_err(|error| error.to_string())?;
     }
     if !exposure.is_zero() || state.position().is_some() || state.safety.has_unresolved_action() {
@@ -1766,6 +1847,7 @@ pub async fn cleanup_run(
     let orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let mut owned: BTreeSet<_> = tracker.owned_cloids().into_iter().collect();
     owned.extend(protection_order_roles(&entry).into_keys());
@@ -1782,16 +1864,19 @@ pub async fn cleanup_run(
         venue
             .cancel_by_client_order_ids(&symbol, &cancel)
             .await
+            .inspect_err(|error| scope.failure("cancel_by_client_order_ids", error))
             .map_err(|error| format!("cleanup cancel run orders failed: {error}"))?;
         cancelled = cancel.into_iter().map(|id| id.0).collect();
     }
     let positions = venue
         .position_size(&symbol)
         .await
+        .inspect_err(|error| scope.failure("position_size", error))
         .map_err(|error| error.to_string())?;
     let orders = venue
         .open_orders(&symbol)
         .await
+        .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     let remaining_owned = orders
         .iter()
@@ -1803,6 +1888,8 @@ pub async fn cleanup_run(
         );
     }
     let now = clock.now_ms();
+    let ids: Vec<_> = cancelled.iter().map(ClientOrderId::new).collect();
+    execution::record_cancellations(scope, &state.safety, &ids, now);
     let snapshot = classify_current(positions, None, &orders);
     state.observe(now, scope, snapshot)?;
     state.save(persistence, scope, now).await?;

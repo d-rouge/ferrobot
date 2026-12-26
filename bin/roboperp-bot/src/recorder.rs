@@ -1,6 +1,8 @@
 //! Non-blocking admission gate and controller audit producer. Persistence
 //! runs on its own thread, including all filesystem syncs and Mongo waits.
 mod decisions;
+mod operations;
+pub(crate) use operations::Order;
 mod writer;
 pub(crate) use decisions::Observed;
 
@@ -48,6 +50,7 @@ pub fn scope(bot: &str, network: &str, market: &str, account: &str, mode: Mode) 
 
 #[derive(Default)]
 struct Status {
+    operations: std::sync::Mutex<operations::Changes>,
     force_anchor: AtomicBool,
     chain: std::sync::Mutex<Option<(String, chrono::NaiveDate, String)>>,
     ready_until: AtomicI64,
@@ -65,6 +68,8 @@ struct Observation {
     observed: i64,
     signal: Option<String>,
     trade: Option<String>,
+    intent: Option<String>,
+    client: Option<String>,
     event: AuditEvent,
 }
 
@@ -171,7 +176,21 @@ impl Recorder {
         signal: Option<&str>,
         trade: Option<&str>,
     ) {
+        self.linked(event, observed, signal, trade, None, None);
+    }
+
+    fn linked(
+        &self,
+        event: AuditEvent,
+        observed: i64,
+        signal: Option<&str>,
+        trade: Option<&str>,
+        intent: Option<&str>,
+        client: Option<&str>,
+    ) {
         let item = Observation {
+            intent: intent.map(str::to_owned),
+            client: client.map(str::to_owned),
             recorded: self.clock.now_ms(),
             observed,
             signal: signal.map(str::to_owned),

@@ -95,7 +95,37 @@ impl ControllerRouter {
     }
 
     pub fn update_effective_state(&self, state: Value) {
-        self.lock().effective_state = state;
+        let mut current = self.lock();
+        current.effective_state = state;
+        if let Some(rec) = &self.audit {
+            self.record_readiness(&current, rec.now_ms());
+        }
+    }
+
+    fn record_readiness(&self, state: &RouterState, now: i64) {
+        if let Some(rec) = &self.audit {
+            let (allowed, reason) = self.entry_admission(state, now);
+            let reason = if state.stopped_by_operator {
+                Some("controller_stop")
+            } else if allowed {
+                None
+            } else {
+                reason
+                    .as_deref()
+                    .or_else(|| {
+                        state
+                            .effective_state
+                            .pointer("/health/reason")
+                            .and_then(Value::as_str)
+                    })
+                    .or(Some("entries_blocked"))
+            };
+            rec.readiness(
+                allowed && !state.stopped_by_operator,
+                state.stopped_by_operator,
+                reason,
+            );
+        }
     }
 
     pub fn update_portfolio(&self, portfolio: Value) {
@@ -240,6 +270,7 @@ impl ControllerRouter {
                     );
                 }
                 let (entries_allowed, pause_reason) = self.entry_admission(&state, now_ms);
+                self.record_readiness(&state, now_ms);
                 (
                     200,
                     json!({"started": true, "entriesAllowed": entries_allowed, "pauseReason": pause_reason}),
@@ -257,6 +288,7 @@ impl ControllerRouter {
                         body.and_then(|v| v.get("reason")).and_then(Value::as_str),
                     );
                 }
+                self.record_readiness(&state, now_ms);
                 (
                     200,
                     json!({"stopped": true, "entriesAllowed": false, "pauseReason": "controller_stop"}),
