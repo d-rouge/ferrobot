@@ -1,6 +1,7 @@
 //! `roboperp-bot audit day`: read-only daily audit bundle builder (PR-D0).
 
 mod bundle;
+mod history;
 
 pub use bundle::{
     build_bundle, render_summary, AuditAllocation, AuditCandle, AuditConfig, AuditEvent,
@@ -1054,6 +1055,20 @@ pub fn build_input(
     let candles: Vec<AuditCandle> = documents
         .market_candles
         .iter()
+        // The shared cache can contain both networks for the same market.
+        // Check the qualified instrument before normalization drops its prefix.
+        .filter(|value| {
+            let id = value_str(value, "instrumentId").or_else(|| value_str(value, "instrument_id"));
+            match id.and_then(|id| id.split(':').nth(1)) {
+                Some(net)
+                    if net.eq_ignore_ascii_case("testnet")
+                        || net.eq_ignore_ascii_case("mainnet") =>
+                {
+                    net.eq_ignore_ascii_case(&network)
+                }
+                _ => true,
+            }
+        })
         .map(audit_candle_from_cache)
         .collect::<Result<Vec<_>, _>>()?;
     let mut events: Vec<AuditEvent> = events_by_id.into_values().collect();
@@ -1337,14 +1352,22 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     input.max_reconnects = max_reconnects;
     input.max_http_fallbacks = max_http_fallbacks;
     input.protection_window_ms = protection_window_ms;
-    let bundle = build_bundle(&input)?;
-    let summary = render_summary(&bundle)?;
+    let mut bundle = build_bundle(&input)?;
     let out_dir = flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from("reports")
             .join("audit")
             .join(&bot)
             .join(&day_label)
     });
+    let root = out_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let comparison = history::compare(&bundle, root);
+    if let Some(history) = bundle.get_mut("history") {
+        *history = comparison;
+    }
+    let summary = render_summary(&bundle)?;
     write_output(&out_dir, &bundle, &summary)?;
     println!(
         "{}",

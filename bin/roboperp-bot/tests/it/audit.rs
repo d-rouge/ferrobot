@@ -370,7 +370,7 @@ fn mode_conflict_fails_c14() {
 
 #[test]
 fn legacy_documents_are_normalized_into_the_audit_input() {
-    let documents = AuditDocuments {
+    let mut documents = AuditDocuments {
         bot: Some(json!({
             "_id": "legacy-bot",
             "network": "testnet",
@@ -450,6 +450,10 @@ fn legacy_documents_are_normalized_into_the_audit_input() {
         })],
         ..AuditDocuments::default()
     };
+    let mut other = documents.market_candles.first().unwrap().clone();
+    other["instrumentId"] = json!("hyperliquid:mainnet:perpetual:BTC");
+    other["close"] = json!(99);
+    documents.market_candles.push(other);
     let input = build_input(
         &documents,
         "legacy-bot",
@@ -467,6 +471,7 @@ fn legacy_documents_are_normalized_into_the_audit_input() {
     assert_eq!(input.intents.len(), 1);
     assert_eq!(input.allocations.len(), 1);
     assert_eq!(input.candles.len(), 1);
+    assert_eq!(input.candles[0].close, dec("100.5"));
     assert_eq!(input.config.fee_bps, Some(dec("5")));
     assert_eq!(input.config.max_daily_trades, Some(4));
     let bundle = build_bundle(&input).unwrap();
@@ -545,6 +550,110 @@ mod tracking {
             e,
         )
     }
+    fn blocked(at: i64, short: bool) -> ::audit::AuditRecord {
+        let (mut signal, mut quote) = crate::entry_observations(at);
+        signal.stop_loss = risk_engine::StopLoss::Distance(5.0);
+        signal.take_profit = Some(risk_engine::TakeProfit::RiskMultiple(2.0));
+        if short {
+            signal.direction = risk_engine::Direction::Short;
+            quote.bid = 100.;
+            quote.ask = 101.;
+        }
+        let review = ::audit::EntryReviewedRecord {
+            input: json!({"review":{"now_ms":at,"signal":signal,"quote":quote}}),
+            assessment: json!({"decision":{"decision":"blocked","reason":"daily_loss_limit"}}),
+            policy_version: "test".into(),
+        };
+        record(1, at, E::EntryReviewed(review)).correlate(Some(&signal.id), None, None, None)
+    }
+
+    #[test]
+    fn blocked_estimates_use_first_full_candle_and_stop_first_without_affecting_verdict() {
+        let mut i = input_with_events(vec![], vec![]);
+        i.audit_log = vec![blocked(FROM + 10, false)];
+        let before = build_bundle(&i).unwrap();
+        assert_eq!(
+            before["missed"][0]["estimate"]["result"]["state"],
+            "not_evaluable"
+        );
+        i.candles = vec![
+            candle(FROM + 300_000, "120", "99", "100"),
+            candle(FROM + 900_000, "115", "99", "100"),
+            candle(FROM + 600_000, "110", "95", "100"),
+        ];
+        let b = build_bundle(&i).unwrap();
+        let m = &b["missed"][0];
+        assert_eq!(m["kind"], "estimate");
+        assert_eq!(m["reason"], "daily_loss_limit");
+        assert_eq!(m["estimate"]["result"]["outcome"], "stop");
+        assert_eq!(m["estimate"]["result"]["both_touched"], true);
+        assert_eq!(m["estimate"]["result"]["candle_open_ms"], FROM + 300_000);
+        assert_eq!(b["verdict"], before["verdict"]);
+        assert_eq!(b["overview"]["day_pnl"], before["overview"]["day_pnl"]);
+        assert!(render_summary(&b).unwrap().contains("Estimate for"));
+        i.candles.pop();
+        assert_eq!(
+            build_bundle(&i).unwrap()["missed"][0]["estimate"]["result"]["reason"],
+            "candle_gap"
+        );
+    }
+
+    #[test]
+    fn portfolio_block_uses_correlated_plan_and_rejects_missing_inputs() {
+        let mut i = input_with_events(vec![], vec![]);
+        let mut entry = blocked(FROM, true);
+        let id = entry.envelope.signal_id.clone();
+        let E::EntryReviewed(review) = &mut entry.event else {
+            panic!()
+        };
+        review.assessment =
+            json!({"decision":{"decision":"allowed","plan":{"price":99,"stop":104,"target":89}}});
+        let portfolio = E::PortfolioReviewed(::audit::PortfolioReviewedRecord {
+            snapshot: Value::Null,
+            reservations: Value::Null,
+            limits: json!({}),
+            decision: json!({"decision":"blocked","reason":"account_limit"}),
+        });
+        i.audit_log = vec![
+            entry,
+            record(2, FROM, portfolio.clone()).correlate(id.as_deref(), None, None, None),
+            record(3, FROM, portfolio).correlate(Some("different"), None, None, None),
+        ];
+        i.candles = vec![
+            candle(FROM + 300_000, "102", "89", "99"),
+            candle(FROM + 600_000, "108", "98", "100"),
+        ];
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(b["missed"].as_array().unwrap().len(), 2);
+        let m = &b["missed"][0];
+        assert_eq!(m["stage"], "portfolio");
+        assert_eq!(m["estimate"]["result"]["outcome"], "target");
+        assert_eq!(m["estimate"]["result"]["gross_r"], "2");
+        assert_eq!(
+            b["missed"][1]["estimate"]["result"]["state"],
+            "not_evaluable"
+        );
+    }
+
+    #[test]
+    fn short_estimate_respects_cutoff_and_does_not_infer_a_fill() {
+        let mut i = input_with_events(vec![], vec![]);
+        i.audit_log = vec![blocked(FROM, true)];
+        i.candles = vec![
+            candle(FROM + 300_000, "101", "99", "100"),
+            candle(FROM + 600_000, "101", "90", "100"),
+        ];
+        i.window_to = FROM + 300_000;
+        assert_eq!(
+            build_bundle(&i).unwrap()["missed"][0]["estimate"]["result"]["outcome"],
+            "no_touch"
+        );
+        i.window_to = FROM + 600_000;
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(b["missed"][0]["estimate"]["result"]["outcome"], "target");
+        assert_eq!(b["overview"]["trades"]["opened"], 0);
+    }
+
     fn ready(value: bool) -> E {
         E::ReadinessChanged(::audit::ReadinessChangedRecord {
             ready: value,

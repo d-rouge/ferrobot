@@ -61,7 +61,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D9** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D10** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations, candles and audit records in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -103,9 +103,27 @@ current journal funding watermark. Run the report after the first sample
 covering the cutoff. Gaps over 24 hours require a fresh anchor. Missing
 coverage yields `not_evaluable`. Paper runs exclude C09.
 
+For each blocked entry or portfolio review, `missed` contains a labeled
+estimate. The [estimator](bin/roboperp-bot/src/audit/bundle/missed.rs)
+uses the approved plan when present, otherwise the recorded ask for longs
+or bid for shorts. It follows the shortest observed candle interval, starting
+with the first whole candle after the decision. It prefers audit observations
+and falls back to cached candles. The first touch wins, with stop priority
+when both levels occur in one candle. Missing or conflicting data can make
+the estimate unavailable. Gross R excludes fees, funding and exit slippage.
+Estimates never change realized results or the compliance verdict.
+
+The [history reader](bin/roboperp-bot/src/audit/history.rs) looks for
+`YYYY-MM-DD/bundle.json` in sibling directories under the parent of the
+output directory, including when using `--out`. It compares prior full UTC
+days for the same bot, network, mode and market. Metrics include daily P&L,
+mean entry slippage in basis points for trades opened that day, blocks by
+reason and incidents by class. Numeric differences are current minus prior
+and are omitted for partial windows. Missing metrics remain unknown.
+
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D10 for blocked signal estimates and historical comparisons. Incomplete evidence limits the daily verdict.
+1. **Audit tracking.** Update the agent procedure and example bundles in D11. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss

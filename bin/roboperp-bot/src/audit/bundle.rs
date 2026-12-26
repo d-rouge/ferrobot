@@ -1,4 +1,5 @@
 //! Deterministic daily accounting and operational audit.
+mod missed;
 mod reconciliation;
 mod replay;
 mod tracking;
@@ -1509,12 +1510,12 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
         "checks": checks,
         "conformance": conformance,
         "trades": dossiers,
-        "missed": [],
+        "missed": missed::analyze(input),
         "operations": tracking.operations,
         "config": config,
         "history": {
             "available": false,
-            "reason": "historical bundle comparison requires PR-D10",
+            "reason": "no history directory supplied",
         },
     }))
 }
@@ -1695,10 +1696,58 @@ pub fn render_summary(bundle: &Value) -> Result<String, String> {
         }
     }
     let _ = writeln!(out);
-    let _ = writeln!(out, "## Limits");
+    let _ = writeln!(out, "## Blocked signals (estimates)");
+    if let Some(missed) = bundle.get("missed").and_then(Value::as_array) {
+        for row in missed {
+            let _ = writeln!(
+                out,
+                "- Estimate for {} ({}) — {} · gross R {}",
+                text(row.get("signal_id")),
+                text(row.get("reason")),
+                text(
+                    row.pointer("/estimate/result/outcome")
+                        .or_else(|| row.pointer("/estimate/result/reason"))
+                ),
+                text(row.pointer("/estimate/result/gross_r"))
+            );
+        }
+    }
     let _ = writeln!(
         out,
-        "Only C08, C10, C14 and C15 are evaluated in PR-D0. Strategy/risk re-evaluation, tracking completeness, readiness history, venue reconciliation and missed-signal estimates are not yet available."
+        "Estimates use complete candles after the block. Stop takes precedence on a tie. Gross R excludes fees, funding and exit slippage. Estimates do not affect P&L or the verdict."
     );
+    let _ = writeln!(out, "\n## Daily history");
+    if let Some(history) = bundle.get("history") {
+        if let Some(current) = history.get("current") {
+            let _=writeln!(out,"| UTC day | P&L | Mean entry slippage (bps) | Blocks by reason | Incidents by class | Complete log |");
+            let _ = writeln!(out, "| --- | ---: | ---: | --- | --- | --- |");
+            let mut line = |label: &str, row: &Value| {
+                let _ = writeln!(
+                    out,
+                    "| {label} | {} | {} | {} | {} | {} |",
+                    text(row.get("day_pnl")),
+                    text(row.get("mean_entry_slippage_bps")),
+                    text(row.get("blocked_by_reason")),
+                    text(row.get("incidents_by_class")),
+                    text(row.get("log_complete"))
+                );
+            };
+            line(&day, current);
+            if let Some(days) = history.get("days").and_then(Value::as_array) {
+                for prior in days {
+                    if let Some(metrics) = prior.get("metrics") {
+                        line(&text(prior.get("day")), metrics);
+                    }
+                }
+            }
+        }
+        if history.get("available") == Some(&Value::Bool(false)) {
+            let _ = writeln!(
+                out,
+                "No comparable history ({})",
+                text(history.get("reason"))
+            );
+        }
+    }
     Ok(out)
 }

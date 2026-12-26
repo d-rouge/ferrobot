@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D9 sono complete. Segue D10 per i segnali bloccati e lo storico.
+Revisione del 26 dicembre 2026. D0–D10 sono complete. Segue D11 per la procedura di audit e i bundle di esempio.
 
 ## 1. Obiettivo
 
@@ -48,7 +48,7 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | Comandi dell’operatore e cambi di configurazione | Sì, con recorder attivo | Le motivazioni libere vengono oscurate. |
 | Tempi di reazione (segnale → invio → fill → protezione) | Timestamp e correlazioni nel log | D8 calcola le latenze nel bundle. |
 
-**Copertura.** Il bundle distingue decisioni riprodotte, divergenze e input mancanti. La stima del risultato ipotetico dei segnali bloccati resta in D10.
+**Copertura.** Il bundle distingue decisioni riprodotte, divergenze e input mancanti. Le stime dei segnali bloccati sono separate dai risultati effettivi.
 
 ## 4. Architettura
 
@@ -301,7 +301,9 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Il [lettore MongoDB](crates/telemetry/src/mongo/audit_store.rs) recupera lo stato precedente anche per una finestra infragiornaliera. Warmup e recupero contribuiscono al replay senza duplicare le valutazioni operative.
 - I [test](bin/roboperp-bot/tests/it/recorder.rs) coprono rotazione dei tre checkpoint, input mancanti, parametri alterati, decisioni discordanti e revisioni omesse. Il recorder mantiene la modalità completa. Il lettore riconosce i riepiloghi `hold_summary` e segnala copertura parziale.
 
-**PR-D10 · Segnali mancati e storico.** Stima dell’esito dei segnali bloccati e confronto con i bundle precedenti. Le stime sono sempre etichettate come tali.
+**PR-D10 · Segnali mancati e storico. Fatto.** Il [simulatore](bin/roboperp-bot/src/audit/bundle/missed.rs) collega i blocchi di rischio e portafoglio al segnale e al piano o al quote registrato. Usa candele intere successive alla decisione e dà precedenza allo stop a parità di candela. Il risultato in R lordo è etichettato come stima ed escluso dal verdetto. Una lacuna prima del primo tocco rende la stima non valutabile.
+
+Lo [storico](bin/roboperp-bot/src/audit/history.rs) confronta i bundle delle giornate UTC precedenti per bot, rete, modalità e mercato. Riporta P&L, slippage medio delle sole aperture del giorno, blocchi per motivo e incidenti per classe. Le differenze numeriche richiedono finestre giornaliere complete.
 
 ### Fase 3 · Consolidamento
 
