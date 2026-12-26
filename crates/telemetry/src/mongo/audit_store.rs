@@ -377,3 +377,75 @@ fn operational_log(record: &AuditRecord) -> Result<Option<Document>, StoreError>
         "level":level, "event":record.event.kind(), "payload":payload,
     }))
 }
+
+fn validated_record(row: Document) -> Result<AuditRecord, StoreError> {
+    let bad = || error("invalid or inconsistent audit log row");
+    let r = AuditRecord::from_json_line(row.get_str("record").map_err(|_| bad())?)
+        .map_err(|_| bad())?;
+    let env = &r.envelope;
+    if row.get_str("_id").ok() != Some(env.record_id.as_str())
+        || row.get_i64("recordedAt").ok() != Some(env.recorded_at_ms)
+        || row.get_i64("seq").ok() != i64::try_from(env.seq).ok()
+        || row.get_document("scope").ok() != Some(&scope_key(&env.scope)?)
+    {
+        return Err(bad());
+    }
+    Ok(r)
+}
+
+impl MongoStore {
+    /// Read via majority cursors only. Do not initialize indexes or acquire a
+    /// recorder lease in the reporting process. Boundary rows are witnesses,
+    /// not activity in the requested window.
+    pub(super) async fn audit_window(
+        &self,
+        bot: &str,
+        from: i64,
+        to: i64,
+        late: bool,
+    ) -> Result<Vec<AuditRecord>, StoreError> {
+        use futures::TryStreamExt;
+        let collection = self.majority_collection::<Document>(if late { LATE } else { LOG });
+        let mut result = Vec::new();
+        let scopes = collection
+            .distinct("scope", doc! {"scope.bot":bot,"recordedAt":{"$lt":to}})
+            .await?;
+        for scope in scopes {
+            if !late {
+                let prior = collection
+                    .find_one(doc! {"scope":&scope,"recordedAt":{"$lt":from}})
+                    .sort(doc! {"seq":-1})
+                    .await?;
+                if let Some(row) = prior {
+                    let previous = validated_record(row)?;
+                    // Keep the state needed across midnight without loading
+                    // historical strategy inputs, candles or book reviews.
+                    let mut history=collection.find(doc!{"scope":&scope,"seq":{"$lt":i64::try_from(previous.envelope.seq).map_err(|_|error("invalid audit sequence"))?},
+                        "record":{"$regex":r#""event":\{"kind":"(startup|config_changed|operator_command|readiness_changed|intent_transition|order_submitted|order_outcome|protection_changed|audit_gap)""#}
+                    }).sort(doc!{"seq":1}).await?;
+                    while let Some(row) = history.try_next().await? {
+                        result.push(validated_record(row)?);
+                    }
+                    result.push(previous);
+                }
+            }
+            let mut rows = collection
+                .find(doc! {"scope":&scope,"recordedAt":{"$gte":from,"$lt":to}})
+                .sort(doc! {"seq":1})
+                .await?;
+            while let Some(row) = rows.try_next().await? {
+                result.push(validated_record(row)?);
+            }
+            if !late {
+                if let Some(row) = collection
+                    .find_one(doc! {"scope":&scope,"recordedAt":{"$gte":to}})
+                    .sort(doc! {"seq":1})
+                    .await?
+                {
+                    result.push(validated_record(row)?);
+                }
+            }
+        }
+        Ok(result)
+    }
+}

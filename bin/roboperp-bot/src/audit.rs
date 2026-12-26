@@ -22,7 +22,7 @@ use telemetry::{AuditDocuments, MongoStore};
 
 use crate::risk_runtime::PersistedRiskState;
 
-const USAGE: &str = "usage: roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network <mainnet|testnet>] [--mode <paper|exchange>] [--out <dir>] [--from <ms|date> --to <ms|date>]";
+const USAGE: &str = "usage: roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network <mainnet|testnet>] [--mode <paper|exchange>] [--out <dir>] [--protection-window-ms <ms>] [--max-reconnects <count>] [--max-http-fallbacks <count>] [--from <ms|date> --to <ms|date>]";
 
 fn fail(message: impl Into<String>) -> String {
     message.into()
@@ -717,6 +717,14 @@ fn infer_scope(
     let mut networks = BTreeSet::new();
     let mut modes = BTreeSet::new();
     let mut markets = BTreeSet::new();
+    for record in documents.audit_log.iter().chain(&documents.audit_late) {
+        let scope = &record.envelope.scope;
+        if scope.bot == bot {
+            networks.insert(scope.network.clone());
+            modes.insert(format!("{:?}", scope.mode).to_lowercase());
+            markets.insert(scope.market.clone());
+        }
+    }
     for row in &documents.audit_gaps {
         if let Some(scope) = row.get("scope") {
             if let Some(network) = scope.get("network").and_then(Value::as_str) {
@@ -1138,7 +1146,44 @@ pub fn build_input(
         })
         .filter_map(|row| row.get("gap").cloned())
         .collect();
+    let select = |records: &[::audit::AuditRecord]| {
+        records
+            .iter()
+            .filter(|r| {
+                let scope = &r.envelope.scope;
+                scope.bot == bot
+                    && action_matches(
+                        &scope.network,
+                        &network,
+                        &format!("{:?}", scope.mode),
+                        &mode,
+                    )
+                    && market.as_ref().is_none_or(|m| m == &scope.market)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let audit_log = select(&documents.audit_log);
+    let audit_late = select(&documents.audit_late);
+    for (name, records) in [("audit_log", &audit_log), ("audit_late", &audit_late)] {
+        sources.insert(
+            name.into(),
+            SourceRecord {
+                read: true,
+                count: records
+                    .iter()
+                    .filter(|r| (from_ms..to_ms).contains(&r.envelope.recorded_at_ms))
+                    .count(),
+                detail: None,
+            },
+        );
+    }
     Ok(AuditInput {
+        audit_log,
+        audit_late,
+        protection_window_ms: None,
+        max_reconnects: None,
+        max_http_fallbacks: None,
         bot: bot.to_string(),
         network,
         mode,
@@ -1198,6 +1243,9 @@ async fn run_async(args: &[String]) -> Result<(), String> {
                 if to_ms <= from_ms {
                     return Err(fail("--to must be after --from"));
                 }
+                if let Some(label) = day.as_deref() {
+                    parse_day(label)?;
+                }
                 let label = day
                     .clone()
                     .or_else(|| date_label(from_ms).ok())
@@ -1206,6 +1254,27 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             }
             _ => return Err(fail(USAGE)),
         };
+    let limit = |name: &str| -> Result<Option<u64>, String> {
+        if !args.iter().any(|arg| arg == name) {
+            return Ok(None);
+        }
+        flag(args, name)
+            .and_then(|v| v.parse().ok())
+            .map(Some)
+            .ok_or_else(|| fail(format!("invalid {name}")))
+    };
+    let max_reconnects = limit("--max-reconnects")?;
+    let max_http_fallbacks = limit("--max-http-fallbacks")?;
+    let protection_window_ms = if let Some(ms) = limit("--protection-window-ms")? {
+        Some(
+            i64::try_from(ms)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| fail("invalid protection window"))?,
+        )
+    } else {
+        None
+    };
     let uri = env::var("MONGODB_URI").map_err(|_| fail("MONGODB_URI is required"))?;
     let store = MongoStore::connect(&uri)
         .await
@@ -1217,7 +1286,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     let generated_at_ms = chrono::Utc::now().timestamp_millis();
     let network = flag(args, "--network");
     let mode = flag(args, "--mode");
-    let input = build_input(
+    let mut input = build_input(
         &documents,
         &bot,
         network.as_deref(),
@@ -1227,6 +1296,9 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         to_ms,
         generated_at_ms,
     )?;
+    input.max_reconnects = max_reconnects;
+    input.max_http_fallbacks = max_http_fallbacks;
+    input.protection_window_ms = protection_window_ms;
     let bundle = build_bundle(&input)?;
     let summary = render_summary(&bundle)?;
     let out_dir = flag(args, "--out").map(PathBuf::from).unwrap_or_else(|| {
@@ -1270,7 +1342,9 @@ fn write_output(dir: &Path, bundle: &Value, summary: &str) -> Result<(), String>
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if args.get(1).map(String::as_str) != Some("day") {
+    if args.get(1).map(String::as_str) != Some("audit")
+        || args.get(2).map(String::as_str) != Some("day")
+    {
         return Err(fail(USAGE));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()

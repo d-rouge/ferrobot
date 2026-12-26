@@ -191,6 +191,16 @@ async fn audit_is_immutable_and_fenced_across_restart() {
         payload.get_str("exchange_order_id").unwrap(),
         u64::MAX.to_string()
     );
+    let mut boundary = make(4, second.epoch);
+    boundary.envelope.recorded_at_ms = 200;
+    audit.append(&second, &boundary).await.unwrap();
+    let docs = store.load_audit_documents(&bot, 100, 200).await.unwrap();
+    assert_eq!(docs.audit_log.last(), Some(&boundary));
+    assert_eq!(docs.audit_late, vec![pending]);
+    let next = store.load_audit_documents(&bot, 200, 300).await.unwrap();
+    assert!(next.audit_late.is_empty());
+    assert_eq!(next.audit_log.first(), Some(&record));
+    assert!(next.audit_log.contains(&operational));
 }
 
 #[tokio::test]

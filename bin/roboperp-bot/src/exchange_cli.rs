@@ -334,6 +334,7 @@ async fn serve_exchange(
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
     watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_book_review = Instant::now();
+    let mut connection_sample = None;
     let mut last_evaluated = None;
     let mut strategy_cache = EmaAtrCache::default();
     strategy_cache.set_audit(scope.audit.clone());
@@ -353,6 +354,9 @@ async fn serve_exchange(
                 return Ok(());
             }
             _ = watchdog.tick() => {
+                if let Some(rec)=&scope.audit {
+                    rec.connection_sample(adapter,&mut connection_sample);
+                }
                 if entry.rx.is_closed() {
                     entry = CandleFeed::subscribe(adapter, &symbol, &settings.strategy.entry_timeframe).await?;
                 }

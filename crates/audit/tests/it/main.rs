@@ -158,6 +158,13 @@ fn strategy_record() -> StrategyEvaluatedRecord {
 fn all_events() -> Vec<AuditEvent> {
     vec![
         startup("0.1.0"),
+        AuditEvent::ConnectionObserved {
+            reconnects: 1,
+            http_fallbacks: 2,
+            skew_ms: Some(-12),
+            max_clock_skew_ms: 1000,
+            skew_alarms: 0,
+        },
         AuditEvent::CandleObserved(domain::trace::CandleSnapshot {
             market: domain::trace::MarketId("BTC".into()),
             timeframe: Timeframe("5m".into()),

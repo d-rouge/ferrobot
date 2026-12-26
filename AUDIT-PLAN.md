@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D7 sono complete. Restano da implementare il bundle completo e le verifiche automatiche della giornata.
+Revisione del 26 dicembre 2026. D0–D8 sono complete. Seguono D8a per la riconciliazione exchange e D9 per la rivalutazione delle decisioni.
 
 ## 1. Obiettivo
 
@@ -39,12 +39,12 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | Dato necessario all’analisi | Disponibile oggi | Lacuna |
 | --- | --- | --- |
 | Trade eseguiti, prezzi, fee, funding, motivo di uscita | Sì, journal `execution_events`. [Modello](crates/journal/src/lib.rs#L89) | Provenienza delle uscite incompleta sui record storici ([PB-02, PB-05](PAPERBOT-AUDIT-FOLLOWUP.md)). |
-| Intento, budget approvato, osservazione del quote | Sì, `execution_intents`. [EntryIntent](crates/safety/src/runtime.rs#L48) | Lo stato viene sovrascritto: la sequenza e la durata delle transizioni si perdono. |
+| Intento, budget approvato, osservazione del quote | Sì, `execution_intents`. [EntryIntent](crates/safety/src/runtime.rs#L48) | Le transizioni sono disponibili nel log da D7. |
 | **Perché un segnale è stato bloccato** | Con recorder attivo | Il [guard di portafoglio](bin/roboperp-bot/src/account_guard.rs) interviene solo in modalità exchange. |
 | **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | La verifica automatica dell’intera giornata è prevista in D9. |
 | Input delle revisioni di rischio (entry ed exit) | Sì, [input ed esiti](bin/roboperp-bot/src/recorder/decisions.rs) | Lo storico inizia con l’attivazione del recorder. |
 | Candele dell’intera giornata | [Archivio](crates/telemetry/src/mongo/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
-| Errori, ambiguità, reconnect, stato di readiness nel tempo | [Eventi operativi](bin/roboperp-bot/src/recorder/operations.rs) e proiezione in `bot_events` | Le statistiche di connessione dell’adapter restano separate. |
+| Errori, ambiguità, reconnect, stato di readiness nel tempo | [Eventi operativi](bin/roboperp-bot/src/recorder/operations.rs) e proiezione in `bot_events` | Da D8 il watchdog exchange registra anche i contatori di trasporto e lo scarto dell’orologio. |
 | Comandi dell’operatore e cambi di configurazione | Sì, con recorder attivo | Le motivazioni libere vengono oscurate. |
 | Tempi di reazione (segnale → invio → fill → protezione) | Timestamp e correlazioni nel log | D8 calcola le latenze nel bundle. |
 
@@ -285,7 +285,11 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 ### Fase 2 · Bundle completo e conformità
 
-**PR-D8 · Timeline e operatività nel bundle.** Timeline per trade, latenze, readiness nel tempo, incidenti, C04–C07, C11–C13.
+**PR-D8 · Timeline e operatività nel bundle. Fatto.** Il [bundle](bin/roboperp-bot/src/audit/bundle/tracking.rs) collega per trade segnale, revisioni, intenti, invii, esiti e protezioni. Calcola latenze p50/p95, intervalli di readiness, incidenti e controlli C04–C07 e C11–C13.
+
+- Il [lettore MongoDB](crates/telemetry/src/mongo/audit_store.rs) usa il log confermato e le evidenze ai due confini. Verifica gli identificativi e separa i record tardivi dai progressivi confermati. Gli intervalli incerti limitano il verdetto.
+- Il watchdog exchange registra incrementi di reconnect, fallback HTTP, allarmi e stime dello scarto orario. Le [soglie facoltative](README.md#daily-audit-thresholds) consentono di valutare C06 e C11. I dati assenti restano espliciti.
+- I [test](bin/roboperp-bot/tests/it/audit.rs) coprono confini UTC, lacune nel log e nelle candele, perdita del lease, conferma ambigua, invio duplicato, tempi di protezione, quote e propagazione della configurazione.
 
 **PR-D8a · Riconciliazione exchange C09.** Acquisire le evidenze del §4.2 e confrontarle con il journal allo stesso cutoff. Test con `mock-exchange` su trade a cavallo della mezzanotte, riduzione parziale, fill duplicato e funding tardivo. Due giornate adiacenti devono riconciliare il totale del periodo. Verificare `fail` per una fee discordante a copertura completa e `not_evaluable` per una pagina mancante.
 

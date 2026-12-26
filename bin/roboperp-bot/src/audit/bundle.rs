@@ -1,8 +1,5 @@
-//! Deterministic daily-audit bundle builder (PR-D0).
-//!
-//! PR-D0 consumes the existing journal, intents, risk/safety state, capital
-//! allocations and cached candles. It evaluates C08, C10, C14 and C15 and marks
-//! the remaining checks `not_evaluable` until the audit tracking layers exist.
+//! Deterministic daily accounting and operational audit.
+mod tracking;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -150,6 +147,11 @@ pub struct AuditConfig {
 
 #[derive(Clone, Debug)]
 pub struct AuditInput {
+    pub audit_log: Vec<::audit::AuditRecord>,
+    pub audit_late: Vec<::audit::AuditRecord>,
+    pub protection_window_ms: Option<i64>,
+    pub max_reconnects: Option<u64>,
+    pub max_http_fallbacks: Option<u64>,
     pub bot: String,
     pub network: String,
     pub mode: String,
@@ -675,7 +677,6 @@ fn trade_dossier(
             "loss": opt_dec(loss),
         }),
     );
-    trade.insert("timeline_available".into(), json!(false));
     Ok(Some(TradeResult {
         value: Value::Object(trade),
         closed,
@@ -1367,7 +1368,8 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
         },
     );
 
-    let checks = vec![
+    let mut tracking = tracking::analyze(input, &mut dossiers)?;
+    let mut checks = vec![
         not_evaluable_check(
             "C01",
             "Evaluation coverage",
@@ -1382,26 +1384,6 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
             "C03",
             "Risk conformance",
             "requires saved review inputs (PR-D6/D9)",
-        ),
-        not_evaluable_check(
-            "C04",
-            "Entry admission",
-            "requires readiness and pause history (PR-D5/D7/D8)",
-        ),
-        not_evaluable_check(
-            "C05",
-            "Daily and account limits",
-            "requires audit tracking and historical readiness (PR-D5..D8)",
-        ),
-        not_evaluable_check(
-            "C06",
-            "Protection lifecycle",
-            "requires order and protection tracking (PR-D7/D8)",
-        ),
-        not_evaluable_check(
-            "C07",
-            "Ambiguous outcomes",
-            "requires intent transitions and order outcomes (PR-D7/D8)",
         ),
         c08,
         if effective_mode == "paper" {
@@ -1424,24 +1406,16 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
             )
         },
         c10,
-        not_evaluable_check(
-            "C11",
-            "Market data quality",
-            "requires connectivity, quote age and fallback history (PR-D7/D8)",
-        ),
-        not_evaluable_check(
-            "C12",
-            "Audit tracking completeness",
-            "requires audit_log sequence tracking (PR-D2/D3/D5/D8)",
-        ),
-        not_evaluable_check(
-            "C13",
-            "Configuration changes",
-            "requires durable command and config history (PR-D5/D8)",
-        ),
         c14,
         c15,
     ];
+    checks.append(&mut tracking.checks);
+    checks.sort_by_key(|v| {
+        v.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    });
     let verdict_value = verdict(&checks);
 
     let mut sources_json = serde_json::Map::new();
@@ -1465,24 +1439,21 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
                     .is_none_or(|value| value.eq_ignore_ascii_case("unknown"))
         })
         .count();
-    let gaps_json: Vec<Value> = input.audit_gaps.clone();
+
     let completeness = json!({
         "sources": Value::Object(sources_json),
         "journal_events_total": events.len(),
         "journal_events_in_window": window_events.len(),
         "journal_duplicate_ids": duplicate_ids.into_iter().collect::<Vec<_>>(),
-        "seq_range": Value::Null,
-        "audit_log": {
-            "available": false,
-            "reason": "decision audit tracking is not implemented yet (PR-D2..D7)",
-            "gap_count": gaps_json.len(),
-        },
-        "gaps": gaps_json,
+        "seq_range":tracking.seq_range,
+        "audit_log": tracking.log,
+        "gaps": tracking.log.get("gaps"),
+        "candle_gaps":tracking.operations.get("candle_gaps"),
         "missing_exit_provenance": missing_exit_sources,
         "missing_candles": missing_path_candles,
         "risk_state_present": input.risk_state_present,
         "safety_state_present": input.safety_state_present,
-        "tracking_started": false,
+        "tracking_started": !input.audit_log.is_empty(),
     });
 
     let overview = json!({
@@ -1504,22 +1475,12 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
             "mean_r": opt_dec(mean_r),
             "total": trade_results.len(),
         },
-        "signals": {
-            "generated": Value::Null,
-            "executed": entries,
-            "blocked": Value::Null,
-            "blocked_by_reason": Value::Null,
-            "note": "strategy and risk block reasons require PR-D6",
-        },
+        "signals": {"generated":tracking.signals.get("generated"),"executed":entries,"blocked":tracking.signals.get("blocked"),"blocked_by_reason":tracking.signals.get("blocked_by_reason"),"complete":tracking.signals.get("complete")},
         "daily_loss_limit": opt_dec(daily_limit),
         "daily_loss_used": opt_dec(daily_used),
         "daily_loss_fraction_used": opt_dec(daily_fraction),
         "max_daily_trades": input.config.max_daily_trades,
-        "readiness": {
-            "available": false,
-            "reason": "readiness history requires PR-D5/D7",
-            "last_snapshot": input.readiness_snapshot,
-        },
+        "readiness": tracking.readiness,
         "exit_events": exit_events.len(),
     });
 
@@ -1537,10 +1498,10 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
             "description_execution": input.config.description_execution,
             "description": input.config.description,
         },
-        "changes": Value::Null,
+        "changes": tracking.changes,
         "binary_version": input.config.binary_version,
         "policy_version": input.config.policy_version,
-        "changes_reason": "configuration change history requires PR-D5/D8",
+
     });
 
     let conformance = json!({
@@ -1570,15 +1531,7 @@ pub fn build_bundle(input: &AuditInput) -> Result<Value, String> {
         "conformance": conformance,
         "trades": dossiers,
         "missed": [],
-        "operations": {
-            "status": "not_evaluable",
-            "reason": "operational events and latency tracking require PR-D7/D8",
-            "errors": [],
-            "ambiguous_orders": [],
-            "reconnects": [],
-            "http_fallbacks": [],
-            "latencies": Value::Null,
-        },
+        "operations": tracking.operations,
         "config": config,
         "history": {
             "available": false,
@@ -1690,6 +1643,23 @@ pub fn render_summary(bundle: &Value) -> Result<String, String> {
             text(trades.get("losses")),
             text(trades.get("mean_r")),
         );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Operations");
+    for (name, path) in [
+        ("Ready time (ms)", "/overview/readiness/ready_ms"),
+        ("Blocked time (ms)", "/overview/readiness/not_ready_ms"),
+        ("Unknown time (ms)", "/overview/readiness/unknown_ms"),
+        (
+            "Submission to fill p95 (ms)",
+            "/operations/latencies/submit_to_fill/p95",
+        ),
+        (
+            "Fill to verification p95 (ms)",
+            "/operations/latencies/fill_to_protection/p95",
+        ),
+    ] {
+        let _ = writeln!(out, "- {name}  {}", text(bundle.pointer(path)));
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Checks");

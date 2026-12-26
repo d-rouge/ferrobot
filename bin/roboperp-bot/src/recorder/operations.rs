@@ -165,6 +165,40 @@ fn classified(operation: &str, e: &ExchangeError) -> AuditEvent {
 }
 
 impl Recorder {
+    /// Record deltas on changes and one baseline per minute. Never copy
+    /// arbitrary transport errors or credential-bearing connection details.
+    pub fn connection_sample(
+        &self,
+        adapter: &hyperliquid::HyperliquidAdapter,
+        previous: &mut Option<(i64, u64, u64, u64)>,
+    ) {
+        let now = self.now_ms();
+        let health = adapter.connection().health();
+        let alarms = adapter.clock_skew_alarm_count();
+        let (last, reconnects, fallbacks, old_alarms) = previous.unwrap_or_default();
+        let current = (now, health.reconnects, health.http_fallbacks, alarms);
+        if previous.is_some()
+            && now.saturating_sub(last) < 60_000
+            && (health.reconnects, health.http_fallbacks, alarms)
+                == (reconnects, fallbacks, old_alarms)
+        {
+            return;
+        }
+        self.observe(
+            AuditEvent::ConnectionObserved {
+                reconnects: health.reconnects.saturating_sub(reconnects),
+                http_fallbacks: health.http_fallbacks.saturating_sub(fallbacks),
+                skew_ms: adapter.clock_skew_ms(),
+                max_clock_skew_ms: adapter.max_clock_skew_ms(),
+                skew_alarms: alarms.saturating_sub(old_alarms),
+            },
+            now,
+            None,
+            None,
+        );
+        *previous = Some(current);
+    }
+
     pub(crate) fn now_ms(&self) -> i64 {
         self.clock.now_ms()
     }

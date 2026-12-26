@@ -61,13 +61,13 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D7** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D8** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
-journal, intents, risk/safety state, allocations and cached candles in
+journal, intents, risk/safety state, allocations, candles and audit records in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
-under `reports/audit/<bot>/<day>/`. It evaluates overview, trade dossiers,
-C08, C10, C14, C15 and completeness; the remaining checks stay
-`not_evaluable` until tracking exists. A missing `exit_price_source` produces
+under `reports/audit/<bot>/<day>/`. It builds trade timelines, reports
+operational incidents and evaluates C04–C08 and C10–C15 where the recorded
+evidence permits. See [daily audit thresholds](#daily-audit-thresholds). A missing `exit_price_source` produces
 `warn` in C08, and a verified failure determines `non_conforme`. The
 [audit agent procedure](docs/audit/DAILY-AUDIT-AGENT.md) and the
 [example bundle with planted problems](fixtures/audit/README.md) are committed.
@@ -85,9 +85,8 @@ The daily bundle includes gaps that overlap the window.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Audit tracking.** Implement D8 to build per-trade timelines,
-   latency and readiness reports in the daily bundle. D8a covers exchange
-   reconciliation. Incomplete evidence limits the daily verdict.
+1. **Audit tracking.** Implement D8a to reconcile exchange evidence with
+   the journal at the same cutoff. D9 covers strategy and risk replay. Incomplete evidence limits the daily verdict.
    [Audit dependencies](AUDIT-PLAN.md#dipendenze)
 2. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss
@@ -476,6 +475,30 @@ The [shared risk contract](RISK-POLICY.md) defines per-bot sizing, the UTC loss 
 Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Supply `MONGODB_URI` for a replica set, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
 
 The [pre-mainnet qualification record](RISK-QUALIFICATION.md) records the testnet evidence; the [checks](#checks) cover the automated tests.
+
+## Daily audit thresholds
+
+Use the approved limits for the audit window with `roboperp-bot audit day`.
+Each flag is optional. Missing thresholds or observations leave the affected
+check `not_evaluable` unless the evidence already demonstrates a violation.
+
+| Flag | Check | Unit |
+| --- | --- | --- |
+| `--protection-window-ms` | C06, fill to verified protection | Positive milliseconds |
+| `--max-reconnects` | C11, adapter reconnects | Count per window |
+| `--max-http-fallbacks` | C11, HTTP fallbacks | Count per window |
+
+The [operational report](bin/roboperp-bot/src/audit/bundle/tracking.rs)
+orders records by sequence. It uses recorder time for membership in
+`[from, to)` and nearest-rank p50 and p95 latencies. Trade timelines retain
+both recording and observation times. The recorded time of a reconciled fill
+includes any delay in discovering it. A record at the end boundary only
+serves as evidence of log continuity. Late records remain separate.
+
+In exchange mode, the watchdog records changes in connection counters and
+clock alarm counts, with a sample at least once a minute while running.
+Counts are attributed to the sample time. Older logs and offline paper runs
+can lack these samples. A null count means that evidence is unavailable.
 
 ## Audit recorder
 

@@ -388,6 +388,14 @@ pub struct AuditGapRecord {
 pub enum AuditEvent {
     Startup(StartupRecord),
     CandleObserved(domain::trace::CandleSnapshot),
+    /// Counts since the preceding sample in this adapter session.
+    ConnectionObserved {
+        reconnects: u64,
+        http_fallbacks: u64,
+        skew_ms: Option<i64>,
+        max_clock_skew_ms: i64,
+        skew_alarms: u64,
+    },
     StrategyEvaluated(Box<StrategyEvaluatedRecord>),
     EntryReviewed(EntryReviewedRecord),
     PortfolioReviewed(PortfolioReviewedRecord),
@@ -409,6 +417,7 @@ impl AuditEvent {
         match self {
             Self::Startup(_) => "startup",
             Self::CandleObserved(_) => "candle_observed",
+            Self::ConnectionObserved { .. } => "connection_observed",
             Self::StrategyEvaluated(_) => "strategy_evaluated",
             Self::EntryReviewed(_) => "entry_reviewed",
             Self::PortfolioReviewed(_) => "portfolio_reviewed",
@@ -432,6 +441,14 @@ impl AuditEvent {
                 valid_bounded(&record.binary_version, MAX_SHORT_BYTES, "binary_version")?;
                 valid_bounded(&record.config_hash, MAX_ID_BYTES, "config_hash")?;
                 valid_optional(&record.policy_version, MAX_ID_BYTES, "policy_version")
+            }
+            Self::ConnectionObserved {
+                max_clock_skew_ms, ..
+            } => {
+                if *max_clock_skew_ms < 0 {
+                    return Err(invalid("negative skew limit"));
+                }
+                Ok(())
             }
             Self::CandleObserved(c) => {
                 valid_bounded(&c.market.0, MAX_SHORT_BYTES, "market")?;

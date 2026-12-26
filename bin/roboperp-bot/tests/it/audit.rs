@@ -159,6 +159,11 @@ fn input_with_events(events: Vec<AuditEvent>, intents: Vec<AuditIntent>) -> Audi
         seed_capital: Some(dec("1000")),
         mode_sources: vec![("bot_settings".into(), "paper".into())],
         sources: sources(),
+        audit_log: vec![],
+        audit_late: vec![],
+        protection_window_ms: None,
+        max_reconnects: None,
+        max_http_fallbacks: None,
         audit_gaps: Vec::new(),
         risk_state_present: true,
         safety_state_present: true,
@@ -517,4 +522,332 @@ fn example_fixture_contains_the_planted_findings() {
         .unwrap()
         .iter()
         .any(|check| check["id"] == "C01" && check["state"] == "not_evaluable"));
+}
+
+mod tracking {
+    use super::*;
+    use ::audit::{AuditEvent as E, AuditRecord, AuditScope, OrderOutcomeKind as Outcome};
+    fn record(seq: u64, time: i64, e: E) -> AuditRecord {
+        AuditRecord::new(
+            AuditScope {
+                bot: "test-bot".into(),
+                account_ref: "opaque".into(),
+                network: "testnet".into(),
+                mode: domain::trace::Mode::Paper,
+                market: "BTC".into(),
+            },
+            seq,
+            time,
+            time,
+            1,
+            e,
+        )
+    }
+    fn ready(value: bool) -> E {
+        E::ReadinessChanged(::audit::ReadinessChangedRecord {
+            ready: value,
+            entries_paused: !value,
+            reason: None,
+        })
+    }
+    fn tracked() -> AuditInput {
+        let mut i = input_with_events(
+            vec![event(
+                "trade",
+                "OPEN",
+                FROM + 120,
+                "100",
+                "0.05",
+                "999.95",
+                "SIGNAL",
+                None,
+            )],
+            vec![intent("trade", "5")],
+        );
+        i.protection_window_ms = Some(50);
+        let outcome = |kind| {
+            E::OrderOutcome(::audit::OrderOutcomeRecord {
+                client_order_id: "client".into(),
+                outcome: kind,
+                exchange_order_id: None,
+                filled_quantity: (kind == Outcome::Filled).then_some(Decimal::ONE),
+                filled_price: None,
+                fee: None,
+                error_class: None,
+                settled_at_ms: FROM + 120,
+            })
+        };
+        i.audit_log = vec![
+            record(
+                1,
+                FROM - 200,
+                E::Startup(::audit::StartupRecord {
+                    binary_version: "test".into(),
+                    config_hash: "a".into(),
+                    policy_version: None,
+                }),
+            ),
+            record(2, FROM - 100, ready(true)),
+            record(
+                3,
+                FROM + 100,
+                E::OrderSubmitted(::audit::OrderSubmittedRecord {
+                    client_order_id: "client".into(),
+                    side: "buy".into(),
+                    quantity: Decimal::ONE,
+                    limit_price: dec("101"),
+                    reduce_only: false,
+                    submitted_at_ms: FROM + 100,
+                }),
+            ),
+            record(4, FROM + 110, outcome(Outcome::Ambiguous)),
+            record(5, FROM + 120, outcome(Outcome::Filled)),
+            record(
+                6,
+                FROM + 150,
+                E::ProtectionChanged(::audit::ProtectionChangedRecord {
+                    trade_id: "trade".into(),
+                    generation: 0,
+                    stop_trigger: dec("95"),
+                    target_trigger: Some(dec("110")),
+                    covered_quantity: Decimal::ONE,
+                    venue_verified: true,
+                    observed_at_ms: FROM + 150,
+                }),
+            ),
+            record(7, FROM + 200, ready(false)),
+            record(8, TO, ready(true)),
+        ];
+        for r in i
+            .audit_log
+            .iter_mut()
+            .filter(|r| (3..=6).contains(&r.envelope.seq))
+        {
+            *r = r
+                .clone()
+                .correlate(Some("trade"), Some("intent"), Some("trade"), Some("client"));
+        }
+        i
+    }
+    #[test]
+    fn boundary_state_and_correlated_durations_exclude_the_next_day() {
+        let mut i = tracked();
+        i.audit_log.reverse();
+        let b = build_bundle(&i).unwrap();
+        for code in ["C04", "C06", "C07", "C12", "C13"] {
+            assert_eq!(check(&b, code)["state"], "pass", "{code}");
+        }
+        assert_eq!(b["overview"]["readiness"]["ready_ms"], 200);
+        assert_eq!(b["overview"]["readiness"]["not_ready_ms"], TO - FROM - 200);
+        assert_eq!(b["trades"][0]["timeline"].as_array().unwrap().len(), 4);
+        assert_eq!(b["operations"]["latencies"]["submit_to_fill"]["p95"], 20);
+        assert_eq!(
+            b["operations"]["latencies"]["fill_to_protection"]["p50"],
+            30
+        );
+        assert_eq!(
+            b["operations"]["ambiguous_orders"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(b["completeness"]["seq_range"]["last"], 7);
+        i.protection_window_ms = None;
+        assert_eq!(
+            check(&build_bundle(&i).unwrap(), "C06")["state"],
+            "not_evaluable"
+        );
+    }
+
+    #[test]
+    fn failures_are_preserved_even_if_other_checks_lack_data() {
+        let mut i = tracked();
+        i.audit_log[1].event = ready(false);
+        i.audit_log[4].event = i.audit_log[2].event.clone();
+        i.audit_log[6].event = E::ConfigChanged(::audit::ConfigChangedRecord {
+            config_hash: "b".into(),
+            previous_hash: Some("other".into()),
+            changes: vec![],
+        });
+        let b = build_bundle(&i).unwrap();
+        for code in ["C04", "C07", "C13"] {
+            assert_eq!(check(&b, code)["state"], "fail", "{code}");
+        }
+        assert_eq!(b["verdict"]["status"], "non_conforme");
+        let mut i = tracked();
+        i.protection_window_ms = Some(10);
+        assert_eq!(check(&build_bundle(&i).unwrap(), "C06")["state"], "fail");
+        let late = i.audit_log.remove(3);
+        i.audit_late.push(late);
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(check(&b, "C12")["state"], "fail");
+        assert_eq!(
+            b["completeness"]["audit_log"]["late_record_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn stale_quotes_and_blocked_submissions_have_record_evidence() {
+        let mut i = tracked();
+        i.audit_log.insert(2,record(3,FROM+90,E::EntryReviewed(::audit::EntryReviewedRecord{
+            input:json!({"config":{"max_clock_skew_ms":5},"review":{"now_ms":FROM+90,"quote":{"timestamp":FROM}},"max_data_age_ms":20}),
+            assessment:json!({"decision":{"decision":"blocked","reason":"daily_loss_limit"}}),policy_version:"v1".into()
+        })).correlate(Some("trade"),None,None,None));
+        for r in i.audit_log.iter_mut().skip(3) {
+            r.envelope.seq += 1;
+            r.envelope.record_id = format!("record-{}", r.envelope.seq);
+        }
+        let b = build_bundle(&i).unwrap();
+        for code in ["C05", "C11"] {
+            assert_eq!(check(&b, code)["state"], "fail");
+            assert!(check(&b, code)["evidence"][0]["record_id"].is_string());
+        }
+        assert_eq!(
+            b["overview"]["signals"]["blocked_by_reason"]["daily_loss_limit"],
+            1
+        );
+    }
+    #[test]
+    fn coverage_does_not_extend_readiness_across_a_gap_or_lease_loss() {
+        let mut i = tracked();
+        i.audit_gaps
+            .push(json!({"from_ms":FROM+40,"to_ms":FROM+140,"reason":"offline"}));
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(b["overview"]["readiness"]["ready_ms"], 40);
+        assert_eq!(b["overview"]["readiness"]["unknown_ms"], 160);
+        assert_eq!(check(&b, "C12")["state"], "not_evaluable");
+        assert_eq!(check(&b, "C04")["state"], "not_evaluable");
+        i.audit_gaps.clear();
+        i.audit_log[3].envelope.fencing_epoch = 2;
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(check(&b, "C12")["state"], "fail");
+        assert!(!b["completeness"]["audit_log"]["lease_changes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn changed_risk_setting_must_reach_the_next_decision() {
+        let mut i = tracked();
+        i.audit_log[2].event = E::ConfigChanged(::audit::ConfigChangedRecord {
+            config_hash: "next".into(),
+            previous_hash: Some("a".into()),
+            changes: vec![::audit::ConfigChange {
+                field: "/risk/leverage".into(),
+                before: Some("1".into()),
+                after: Some("2".into()),
+            }],
+        });
+        let review = |leverage| {
+            E::EntryReviewed(::audit::EntryReviewedRecord {
+                input: json!({"config":{"leverage":leverage}}),
+                assessment: json!({}),
+                policy_version: "v1".into(),
+            })
+        };
+        i.audit_log[3].event = review(1);
+        assert_eq!(check(&build_bundle(&i).unwrap(), "C13")["state"], "fail");
+        i.audit_log[3].event = review(2);
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(check(&b, "C13")["state"], "pass");
+        assert_eq!(b["config"]["changes"][0]["config_hash"], "next");
+    }
+    #[test]
+    fn missing_history_does_not_imply_zero_signals_or_compliance() {
+        let b = build_bundle(&synthetic_day()).unwrap();
+        for code in ["C04", "C05", "C06", "C07", "C11", "C12", "C13"] {
+            assert_eq!(check(&b, code)["state"], "not_evaluable", "{code}");
+        }
+        assert!(b["overview"]["signals"]["generated"].is_null());
+        assert_eq!(b["overview"]["readiness"]["unknown_ms"], TO - FROM);
+    }
+    #[test]
+    fn data_quality_uses_window_deltas_and_detects_candle_holes() {
+        use domain::trace::{CandleSnapshot, MarketId, PriceSource, Timeframe, TimestampMs};
+        let bar = |open| {
+            E::CandleObserved(CandleSnapshot {
+                market: MarketId("BTC".into()),
+                timeframe: Timeframe("5m".into()),
+                source: PriceSource("paper".into()),
+                open_time: TimestampMs(open),
+                close_time: TimestampMs(open + 300000),
+                observed_at: TimestampMs(open + 300000),
+                open: Decimal::ONE,
+                high: Decimal::ONE,
+                low: Decimal::ONE,
+                close: Decimal::ONE,
+                volume: Decimal::ZERO,
+            })
+        };
+        let sample = |n| E::ConnectionObserved {
+            reconnects: n,
+            http_fallbacks: 1,
+            skew_ms: Some(-4),
+            max_clock_skew_ms: 10,
+            skew_alarms: 0,
+        };
+        let mut i = input_with_events(vec![], vec![]);
+        i.audit_log = vec![
+            record(1, FROM - 1, sample(18)),
+            record(2, FROM, sample(1)),
+            record(3, FROM + 300000, bar(FROM as u64)),
+            record(4, FROM + 600000, bar(FROM as u64 + 300000)),
+            record(
+                5,
+                FROM + 600001,
+                E::EntryReviewed(::audit::EntryReviewedRecord {
+                    input: json!({"config":{"max_clock_skew_ms":5},"review":{"now_ms":FROM+600001,"quote":{"timestamp":FROM+600000}},"max_data_age_ms":20}),
+                    assessment: json!({}),
+                    policy_version: "v1".into(),
+                }),
+            ),
+            record(6, FROM + 600002, sample(2)),
+            record(7, TO, sample(9)),
+        ];
+        i.max_reconnects = Some(3);
+        i.max_http_fallbacks = Some(2);
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(b["operations"]["reconnects"], 3);
+        assert_eq!(b["operations"]["http_fallbacks"], 2);
+        assert_eq!(check(&b, "C11")["state"], "pass");
+        i.max_reconnects = Some(2);
+        assert_eq!(check(&build_bundle(&i).unwrap(), "C11")["state"], "fail");
+        i.max_reconnects = Some(3);
+        i.audit_log[3].event = bar(FROM as u64 + 600000);
+        let b = build_bundle(&i).unwrap();
+        assert_eq!(check(&b, "C11")["state"], "fail");
+        assert_eq!(b["operations"]["candle_gaps"][0]["from"], FROM + 300000);
+    }
+}
+
+#[test]
+fn audit_day_cli_dispatches_and_validates_thresholds_before_connecting() {
+    for (extra, expected) in [
+        (
+            vec!["--max-reconnects", "0", "--protection-window-ms", "100"],
+            "MONGODB_URI is required",
+        ),
+        (
+            vec!["--protection-window-ms", "0"],
+            "invalid protection window",
+        ),
+        (
+            vec!["--max-http-fallbacks", "-1"],
+            "invalid --max-http-fallbacks",
+        ),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
+            .args(["audit", "day", "--bot", "test-bot", "--day", "2026-12-26"])
+            .args(extra)
+            .env_remove("MONGODB_URI")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains(expected), "{err}");
+    }
 }
