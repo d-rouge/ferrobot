@@ -30,6 +30,7 @@ const MEMBERS: &[&str] = &[
     "strategies",
     "telemetry",
     "hyperliquid",
+    "lighter",
     "mock-exchange",
     "roboperp-bot",
 ];
@@ -168,7 +169,7 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
         "paper-venue" => ["domain", "exchange-port", "journal", "market-data"].as_slice(),
         "strategies" => ["domain"].as_slice(),
         "telemetry" => ["domain", "journal", "capital", "audit", "market-data"].as_slice(),
-        "hyperliquid" => ["domain", "exchange-port"].as_slice(),
+        "hyperliquid" | "lighter" => ["domain", "exchange-port"].as_slice(),
         "mock-exchange" => ["domain", "exchange-port"].as_slice(),
         "roboperp-bot" => [
             "audit",
@@ -183,6 +184,7 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
             "strategies",
             "telemetry",
             "hyperliquid",
+            "lighter",
             "mock-exchange",
         ]
         .as_slice(),

@@ -16,6 +16,8 @@ pub mod audit;
 pub mod cadence;
 pub mod controller_http;
 pub mod exchange_policy;
+#[cfg(feature = "lighter-testnet")]
+pub mod lighter_testnet;
 pub mod paper_runtime;
 pub mod paper_session;
 pub mod protection_policy;

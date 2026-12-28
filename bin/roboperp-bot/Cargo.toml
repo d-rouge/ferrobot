@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 description = "Entrypoint: env -> adapter -> engine"
 
+[features]
+lighter-testnet = ["lighter/testnet-signing"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,6 +28,7 @@ paper-venue = { workspace = true }
 strategies = { workspace = true }
 telemetry = { workspace = true }
 hyperliquid = { workspace = true }
+lighter.workspace = true
 mock-exchange = { workspace = true }
 secrecy = "0.8"
 chrono = { workspace = true }

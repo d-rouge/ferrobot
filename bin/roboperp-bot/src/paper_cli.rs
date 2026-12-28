@@ -7,6 +7,9 @@
 //! rewritten atomically after every event so duplicate-event and restart
 //! behavior exercise the normal entrypoint.
 
+mod automatic;
+mod lighter_feed;
+
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -155,6 +158,11 @@ fn settings_snapshot(config: &PaperRuntimeConfig) -> serde_json::Value {
 }
 
 async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let use_lighter = flag_value(args, "--provider").as_deref() == Some("lighter");
+    let automatic = args.iter().any(|arg| arg == "--auto");
+    let mut plan = None;
+    let mut provider = None;
+    let mut live_result = Ok(());
     let state_path = flag_value(args, "--state").map(PathBuf::from);
     let listen_addr = flag_value(args, "--listen").unwrap_or_else(|| {
         std::env::var("ROBOPER_CONTROLLER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
@@ -165,6 +173,9 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(_) => return Err("paper --clock must be monotonic or event".into()),
     };
     let advance_while_idle = matches!(clock, CliClock::Monotonic(_));
+    if automatic && (!use_lighter || !advance_while_idle) {
+        return Err("--auto requires --provider lighter and the monotonic clock".into());
+    }
     let persist = |runtime: &PaperRuntime| save_state(runtime, &state_path);
     let (input, mut lines) = tokio::sync::mpsc::channel(32);
     std::thread::Builder::new()
@@ -218,13 +229,33 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if line.is_empty() {
             continue;
         }
-        let event: PaperEvent = serde_json::from_str(line)
-            .map_err(|error| format!("paper event on line {}: {error}", index + 1))?;
+        let event: PaperEvent = if let Some(feed) = &provider {
+            lighter_feed::event(feed, line).await?
+        } else {
+            serde_json::from_str(line)
+                .map_err(|error| format!("paper event on line {}: {error}", index + 1))?
+        };
         let response = match event {
             PaperEvent::Start(start) => {
-                let (config, strategy) = start.build()?;
-                let loaded = load_state(&config, &state_path)?;
-                let settings = settings_snapshot(&config);
+                let (mut config, strategy) = start.build()?;
+                if use_lighter {
+                    config.account = format!("lighter:{}", config.account);
+                }
+                if automatic {
+                    plan = Some(automatic::Plan::new(
+                        &config,
+                        strategy.as_ref(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )?);
+                }
+                let mut loaded = load_state(&config, &state_path)?;
+                if use_lighter {
+                    provider = Some(lighter_feed::bind(&config, &mut loaded).await?);
+                }
+                let mut settings = settings_snapshot(&config);
+                if let (Some(_), Some(fields)) = (&provider, settings.as_object_mut()) {
+                    fields.insert("provider".into(), "lighter".into());
+                }
                 let audit = if std::env::var_os("ROBOPER_AUDIT_DIR").is_some()
                     || std::env::var_os("MONGODB_URI").is_some()
                 {
@@ -279,6 +310,29 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         write_response(&mut out, &response)?;
+        if let Some(plan) = plan.take() {
+            let feed = provider.take().ok_or("missing automatic provider")?;
+            let active = session.as_ref().ok_or("missing paper session")?;
+            live_result = automatic::run(
+                plan,
+                Arc::new(feed),
+                active,
+                &mut clock,
+                &mut lines,
+                persist,
+                |response| {
+                    if let Some(controller) = &router {
+                        publish_response(controller, active.runtime(), &response);
+                        if let Some(timer) = response.get("timer") {
+                            publish_response(controller, active.runtime(), timer)
+                        }
+                    }
+                    write_response(&mut out, &response)
+                },
+            )
+            .await;
+            break;
+        }
     }
     if let Some(session) = &session {
         session.shutdown(persist).await?;
@@ -289,7 +343,10 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(controller) = router {
         controller.shutdown_audit().await;
     }
-    Ok(())
+    if automatic && session.is_none() {
+        return Err("--auto requires a paper start event".into());
+    }
+    live_result
 }
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

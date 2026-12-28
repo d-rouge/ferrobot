@@ -13,6 +13,7 @@ members = [
     "crates/strategies",
     "crates/telemetry",
     "crates/adapters/hyperliquid",
+    "crates/adapters/lighter",
     "crates/adapters/mock-exchange",
     "bin/roboperp-bot",
     "xtask",
@@ -52,6 +53,7 @@ paper-venue = { path = "crates/paper-venue" }
 strategies = { path = "crates/strategies" }
 telemetry = { path = "crates/telemetry" }
 hyperliquid = { path = "crates/adapters/hyperliquid" }
+lighter = { path = "crates/adapters/lighter" }
 mock-exchange = { path = "crates/adapters/mock-exchange" }
 
 [workspace.lints.rust]

@@ -18,6 +18,8 @@
 //! safety/reconciliation path, so the "unknown journal state is never guessed"
 //! rule lives in exactly one place (`ARCHITECTURE.md` §6.1).
 
+pub mod submission_log;
+
 use core::fmt;
 
 use domain::model::{Direction, Timestamp};

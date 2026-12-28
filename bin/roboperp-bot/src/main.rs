@@ -35,6 +35,23 @@ fn main() -> ExitCode {
         };
     }
     let mode = flag_value(&args, "--mode").unwrap_or_else(|| "replay".to_string());
+    let providers = args
+        .iter()
+        .filter(|arg| arg.as_str() == "--provider")
+        .count();
+    if args.iter().any(|arg| arg == "--auto") && providers == 0 {
+        eprintln!("--auto requires --mode paper --provider lighter");
+        return ExitCode::FAILURE;
+    }
+    if args.iter().any(|arg| arg.starts_with("--provider="))
+        || (providers > 0
+            && (providers != 1
+                || mode != "paper"
+                || flag_value(&args, "--provider").as_deref() != Some("lighter")))
+    {
+        eprintln!("--provider is supported only as --mode paper --provider lighter");
+        return ExitCode::FAILURE;
+    }
     match mode.as_str() {
         "replay" => match replay::run_replay() {
             Ok(_) => ExitCode::SUCCESS,

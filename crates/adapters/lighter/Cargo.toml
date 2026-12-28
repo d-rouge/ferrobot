@@ -1,0 +1,32 @@
+[package]
+name = "lighter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testnet-signing = ["dep:df-lighter-core"]
+
+[dependencies]
+domain.workspace = true
+df-lighter-core = { optional = true, version = "=1.0.1", default-features = false, features = ["sign"] }
+async-trait.workspace = true
+exchange-port.workspace = true
+serde.workspace = true
+secrecy = { version = "0.8", features = ["serde"] }
+serde_json.workspace = true
+reqwest.workspace = true
+rustls = "0.23"
+webpki-roots = "1"
+chrono.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["time", "net", "sync", "rt", "macros"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt","io-util"] }
+
+[lints]
+workspace = true

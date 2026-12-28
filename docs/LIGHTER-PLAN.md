@@ -1,0 +1,84 @@
+# Lighter provider checklist
+
+Paper mode uses public Lighter market data and simulated execution.
+The private account feed and testnet IOC submission are library APIs.
+No CLI mode places Lighter orders. See the [adapter guide](../crates/adapters/lighter/README.md)
+for configuration, limits, examples and recovery.
+
+## Protocol and provider
+
+- [x] Add the Rust adapter and register it in the workspace, layer checks
+  and crate-root checks. Keep adapter dependencies within L0/L1.
+- [x] Map per-network perpetual market IDs, size and price grids, leverage,
+  minimum sizes and notionals, public fees and funding units.
+- [x] Expose market data and paper execution through the exchange ports.
+  Reject inconsistent simulator settings and unsupported capabilities.
+- [ ] Recheck live schemas, authentication, rate limits and testnet behavior
+  against current official documentation before enabling exchange execution.
+
+## Public data and paper mode
+
+- [x] Consume WebSocket snapshots and incremental books. Check continuity,
+  freshness and prices. Handle heartbeats, disconnects, bounded backoff,
+  resubscription and connection counters.
+- [x] Read REST metadata, closed candles and hourly funding. Detect missing
+  history, recover from persisted candle boundaries and prioritize overdue funding.
+- [x] Add `--mode paper --provider lighter` with isolated account names,
+  a shared simulator ledger, venue minimums and public quotes.
+- [x] Add `--auto` scheduling, strategy warmup, aligned candle boundaries
+  and fresh quote checks. Include manual and automatic paper examples.
+- [x] Cover malformed inputs, gaps, reconnects, provider contracts, minimum
+  size checks and restart scheduling with offline tests.
+
+## Private account and testnet submission
+
+- [x] Implement token-based account snapshots and updates for balances,
+  positions, orders and trades. Support token replacement, reconnection,
+  bounded REST backfill, deduplication and fill quantity checks.
+- [x] Pin the Rust signing dependency and document its license. Check IOC
+  encoding and signature verification against a public Go vector and
+  ephemeral test input. Restrict signing to testnet chain 300.
+- [x] Synchronize the nonce, reserve before signing and verify the signature.
+  Send a single IOC over a testnet-only WebSocket. Correlate acknowledgements
+  by request ID and hash and surface uncertain outcomes without resubmission.
+- [x] Add the optional `lighter-testnet` bot library feature. Lock and replay
+  a durable journal, sync before transmission, preserve pending attempts
+  across restarts and reject duplicate client IDs and nonces.
+- [x] Reconcile a unique terminal order against the account, market, side,
+  reduce-only flag and observed fills. Preserve unresolved attempts on
+  missing evidence. Record order and trade IDs separately from the trade ledger.
+- [x] Test loopback submission, refusals, ambiguous replies, competing writers,
+  truncated journal records, duplicate reservations and restart recovery.
+- [ ] Validate authenticated subscriptions, token renewal, signing and IOC
+  delivery end to end on testnet with operator authorization and credentials.
+- [ ] Review signing dependency security and maintenance. Expand interoperability
+  coverage beyond the current IOC vector.
+- [ ] Handle recovery when an attempted transaction never appears in history.
+  Prove non-execution before allowing any release or nonce recovery.
+- [ ] Integrate order evidence, fees, balances and positions with the execution
+  ledger and risk controls. Implement the remaining execution-port methods,
+  cancellation and protective orders with fault and contract tests.
+- [ ] Wire a guarded testnet runtime only after reconciliation and protection
+  work end to end. Review readiness separately before considering mainnet.
+  Mainnet orders always require explicit operator authorization.
+
+## Verification
+
+Run on the isolated staged sources on 2026-12-29.
+
+- [x] `cargo xtask ci` passed. The workspace reported 433 passed, 10 ignored
+  and zero failures. Formatting, Clippy, roots and layers passed. The corpus
+  ran 19 cases. All 20 v1 oracle events matched with zero gap.
+- [x] `cargo test -p lighter --features testnet-signing` passed 20 tests.
+- [x] `cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`
+  passed both journal tests. Clippy passed for both optional features with
+  all targets and warnings denied.
+- [ ] Run authorized live testnet verification separately. These checks used
+  offline inputs and local servers for submissions. No venue orders were sent.
+
+## References
+
+- [Lighter developer documentation](https://docs.lighter.xyz/developers)
+- [Official Python SDK and examples](https://github.com/elliottech/lighter-python)
+- [Official Go SDK](https://github.com/elliottech/lighter-go)
+- [Proposal for an official Rust SDK](https://github.com/elliottech/lighter-python/issues/91)

@@ -243,6 +243,7 @@ pub enum PaperRiskExitOutcome {
 
 /// The simulated broker.
 pub struct PaperVenue {
+    minimum_size: Option<Decimal>,
     config: PaperConfig,
     ledger: Arc<dyn PaperLedger>,
     state: Mutex<VenueState>,
@@ -261,6 +262,7 @@ impl PaperVenue {
         last_id: u64,
     ) -> Self {
         Self {
+            minimum_size: None,
             config,
             ledger,
             state: Mutex::new(VenueState {
@@ -268,6 +270,25 @@ impl PaperVenue {
                 ..VenueState::default()
             }),
         }
+    }
+
+    /// Pin the venue minimum independently of its quantity precision.
+    pub fn set_minimum_size(&mut self, minimum: Decimal) -> Result<(), ExchangeError> {
+        let step = to_decimal(10f64.powi(-(self.config.size_decimals as i32)));
+        if step <= Decimal::ZERO
+            || minimum < step
+            || minimum.checked_rem(step) != Some(Decimal::ZERO)
+        {
+            return Err(ExchangeError::MalformedInput {
+                message: "invalid paper minimum size".into(),
+            });
+        }
+        self.minimum_size = Some(minimum);
+        Ok(())
+    }
+
+    pub fn minimum_size(&self) -> Option<Decimal> {
+        self.minimum_size
     }
 
     pub fn last_order_id(&self) -> u64 {
@@ -933,7 +954,9 @@ impl ExecutionClient for PaperVenue {
             tick_size: to_decimal(self.config.tick_size),
             step_size: to_decimal(10f64.powi(-(self.config.size_decimals as i32))),
             size_decimals: self.config.size_decimals,
-            min_order_size: to_decimal(10f64.powi(-(self.config.size_decimals as i32))),
+            min_order_size: self
+                .minimum_size
+                .unwrap_or_else(|| to_decimal(10f64.powi(-(self.config.size_decimals as i32)))),
             max_leverage: to_decimal(self.config.leverage),
             min_order_value_usd: to_decimal(self.config.min_order_value_usd),
         })
@@ -948,6 +971,23 @@ impl ExecutionClient for PaperVenue {
         reduce_only: bool,
         client_order_id: ClientOrderId,
     ) -> Result<Fill, ExchangeError> {
+        if let Some(minimum) = self.minimum_size.filter(|_| !reduce_only) {
+            let price = if direction == Direction::Long {
+                quote.ask
+            } else {
+                quote.bid
+            };
+            if quantity < minimum
+                || quantity.trunc_with_scale(self.config.size_decimals.into()) != quantity
+                || quantity
+                    .checked_mul(price)
+                    .is_none_or(|value| value < to_decimal(self.config.min_order_value_usd))
+            {
+                return Err(ExchangeError::InvalidOrder {
+                    message: "invalid paper entry size or notional".into(),
+                });
+            }
+        }
         let fill_quote = self.to_fill_quote(quote, &symbol.market);
         let quantity = quantity.as_f64();
         let order_id = self
@@ -1514,6 +1554,47 @@ mod tests {
             tick_size: 0.1,
             min_order_value_usd: 10.0,
         }
+    }
+
+    #[tokio::test]
+    async fn minimum_size_is_independent_of_step_and_checked_before_allocating_an_entry() {
+        let mut venue = PaperVenue::new(
+            config(),
+            Arc::new(TestLedger {
+                position: Mutex::new(None),
+                candles: Vec::new(),
+                basis: basis(10_000, 10_000),
+            }),
+        );
+        let symbol = Symbol::from("BTC");
+        let minimum = Decimal::new(2, 1);
+        assert!(venue.set_minimum_size(Decimal::new(1, 6)).is_err());
+        venue.set_minimum_size(minimum).unwrap();
+        let info = venue.get_instrument_info(&symbol).await.unwrap();
+        assert_eq!(info.min_order_size, minimum);
+        assert!(info.step_size < minimum);
+        let quote = MarketQuote {
+            bid: Decimal::from(100),
+            ask: Decimal::from(101),
+            bid_size: Decimal::ONE,
+            ask_size: Decimal::ONE,
+            bid_levels: None,
+            ask_levels: None,
+        };
+        for amount in [minimum - info.step_size, minimum + Decimal::new(1, 6)] {
+            assert!(venue
+                .execute_ioc(
+                    &symbol,
+                    Direction::Long,
+                    &quote,
+                    amount,
+                    false,
+                    ClientOrderId::new("test".to_owned())
+                )
+                .await
+                .is_err());
+        }
+        assert_eq!(venue.last_order_id(), 0);
     }
 
     #[test]

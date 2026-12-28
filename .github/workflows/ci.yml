@@ -18,3 +18,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask ci
+      - run: cargo clippy -p lighter --features testnet-signing --all-targets -- -D warnings
+      - run: cargo test -p lighter --features testnet-signing
+      - run: cargo clippy -p roboperp-bot --features lighter-testnet --all-targets -- -D warnings
+      - run: cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet

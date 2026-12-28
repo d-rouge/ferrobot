@@ -544,7 +544,7 @@ pub struct PaperRuntime {
     audit: Option<crate::recorder::Recorder>,
     config: PaperRuntimeConfig,
     shared: Arc<Mutex<SharedState>>,
-    venue: PaperVenue,
+    venue: Arc<PaperVenue>,
     symbol: Symbol,
     strategy_store: LocalCheckpoints,
     strategy_cache: tokio::sync::Mutex<EmaAtrCache>,
@@ -608,7 +608,7 @@ impl PaperRuntime {
             audit: None,
             config,
             shared,
-            venue,
+            venue: Arc::new(venue),
             symbol,
             strategy_store: LocalCheckpoints::default(),
             strategy_cache: tokio::sync::Mutex::default(),
@@ -774,6 +774,18 @@ impl PaperRuntime {
         self.lock().inner.paused
     }
 
+    /// Share the same synthetic order sequence and journal with a market-data provider.
+    pub fn bind_paper_market(
+        &mut self,
+        minimum: Decimal,
+    ) -> Result<Arc<dyn exchange_port::PaperExecution>, String> {
+        Arc::get_mut(&mut self.venue)
+            .ok_or("paper market already bound")?
+            .set_minimum_size(minimum)
+            .map_err(|e| e.to_string())?;
+        Ok(self.venue.clone())
+    }
+
     pub fn with_audit(mut self, audit: Option<crate::recorder::Recorder>) -> Self {
         self.lock().runtime.set_audit(audit.clone());
         self.audit = audit;
@@ -880,6 +892,35 @@ impl PaperRuntime {
                 max_evidence_age_ms,
             )
             .map_err(|error| error.0)
+    }
+
+    pub fn latest_candle_close(&self, frame: &str) -> Option<i64> {
+        self.lock()
+            .inner
+            .candles_by_timeframe
+            .get(frame)?
+            .last()
+            .map(|bar| bar.close_time)
+    }
+
+    /// The oldest unresolved settlement takes priority after an outage.
+    pub fn missing_funding_hour(&self, now_ms: i64) -> Result<Option<i64>, String> {
+        let state = self.lock();
+        let current = chrono::DateTime::from_timestamp_millis(now_ms)
+            .and_then(|time| {
+                chrono::DurationRound::duration_trunc(time, chrono::TimeDelta::hours(1)).ok()
+            })
+            .ok_or("invalid funding clock")?
+            .timestamp_millis();
+        let hour = Self::pending_settlement(&state)?
+            .filter(|at| *at <= now_ms)
+            .unwrap_or(current);
+        let rates = &state.inner.funding_rates;
+        let index = rates.partition_point(|entry| entry.time < hour);
+        let known = rates
+            .get(index)
+            .is_some_and(|entry| entry.time.abs_diff(hour) <= FUNDING_SETTLEMENT_OFFSET_MS);
+        Ok((!known).then_some(hour))
     }
 
     pub fn observation_time(&self) -> i64 {
@@ -1681,7 +1722,7 @@ impl PaperRuntime {
         let quantity =
             Decimal::try_from(plan.quantity).map_err(|_| "invalid sized quantity".to_string())?;
         let hyperliquid = state.inner.oracle_prices.is_some();
-        let quantity = if hyperliquid {
+        let quantity = if hyperliquid || self.venue.minimum_size().is_some() {
             let rounded = quantity.trunc_with_scale(self.config.paper.size_decimals.into());
             let touch = if direction == Direction::Long {
                 quote.ask
@@ -1690,7 +1731,9 @@ impl PaperRuntime {
             };
             let minimum = Decimal::try_from(self.config.paper.min_order_value_usd)
                 .map_err(|_| "invalid minimum")?;
-            if rounded.checked_mul(touch).ok_or("order value overflow")? < minimum {
+            if self.venue.minimum_size().is_some_and(|size| rounded < size)
+                || rounded.checked_mul(touch).ok_or("order value overflow")? < minimum
+            {
                 let result = PaperActionResult {
                     event_id: event_id.into(),
                     outcome: PaperActionOutcome::Blocked {
@@ -2883,7 +2926,7 @@ fn consume_closing_liquidity(
     updated
 }
 
-pub(crate) fn timeframe_ms(interval_ms: i64) -> String {
+pub fn timeframe_ms(interval_ms: i64) -> String {
     if interval_ms % 86_400_000 == 0 {
         format!("{}d", interval_ms / 86_400_000)
     } else if interval_ms % 3_600_000 == 0 {

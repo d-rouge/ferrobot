@@ -1,0 +1,263 @@
+# Lighter paper trading, account feeds and testnet IOC submission
+
+List active, unfrozen perpetual markets or print three timestamped best bids
+and asks. Both networks use public read-only endpoints without credentials.
+
+```sh
+cargo run -p lighter --example quotes -- testnet
+cargo run -p lighter --example quotes -- testnet BTC-PERP
+cargo run -p lighter --example quotes -- mainnet BTC-PERP
+```
+
+`Network::markets()` reads `/api/v1/orderBookDetails`. Use the selected
+`Perpetual` from that network to open `quotes()`. Market IDs vary by network.
+The maximum leverage is rounded down to whole units. Native protection is
+disabled in this adapter.
+
+Call `next_quote().await` continuously to process heartbeats and book changes.
+Each result contains the full displayed depth, best prices first, and the
+venue message timestamp in milliseconds. Freshness refers to message time,
+not the time each individual order last changed. Messages older than five
+seconds or ahead of the local clock by more than the exchange port tolerance
+are rejected. A broken nonce chain, invalid book or disconnect discards the
+session. Each call allows ten seconds per attempt with up to three retries
+after one, two and four seconds. Cancelling a read also drops its session.
+
+## Paper session
+
+Run the included BTC example from the workspace root. It opens a simulated
+account, reads one closed candle, reviews the book and exits at EOF.
+
+```sh
+cargo run -p roboperp-bot -- --mode paper --provider lighter --listen 127.0.0.1:0 \
+  < crates/adapters/lighter/examples/paper.ndjson
+```
+
+The regular paper `start` event selects `testnet` or `mainnet`. Both market
+fields must use the same canonical symbol, such as `BTC-PERP`. The paper
+account gets a `lighter:` prefix for state isolation. Use a separate state
+file for each account and network. Match the instrument tick and size
+precision. Paper leverage must fit the venue cap. Paper fees and minimum
+notional must cover the public taker fee and exchange minimum. The adapter
+uses the public schedule at startup. Account discounts are unavailable.
+Only the runtime's simulator handles execution. Paper sessions never use the
+private account feed. Paper operation never signs or submits exchange orders.
+
+### Automatic paper operation
+
+Run the included EMA/ATR testnet example with one startup event. The example
+uses one-minute entry candles, a five-minute trend and 32 bars per window.
+The settings exercise the integration and have no performance implication.
+
+```sh
+cargo run -p roboperp-bot -- --mode paper --provider lighter --auto \
+  --listen 127.0.0.1:0 --state /tmp/lighter-example.json \
+  < crates/adapters/lighter/examples/automatic.ndjson
+```
+
+The process stays active after EOF. Ctrl+C saves state and shuts down the
+session. Reuse the same state file to resume. Keep the default monotonic
+clock. Only `pause` and `next_wakeup` commands are accepted after startup.
+
+- REST history fills the configured entry and trend windows, plus the 5m
+  bars needed for protection and funding. Catch-up runs in chronological
+  pages of up to 500 bars. Shared intervals are fetched once.
+- Startup bars are context only. Each new entry close waits for all required
+  intervals and a fresh post-close WebSocket quote. If several closes were
+  missed, only the most recent eligible close is considered for entry.
+- During exposure the loop reviews fresh book observations at roughly
+  one-second intervals. Watchdogs continue while REST calls are pending.
+  The paper model still checks protective fills against closed 5m candles.
+- The oldest missing settlement takes priority. Missing funding is reported
+  and retried after a minute. It is never inferred as zero. A missing
+  settlement can prevent accounting from becoming current on testnet.
+- The state file includes candle history and a growing journal. Monitor disk
+  usage during extended sessions.
+
+### Request-driven paper operation
+
+Without `--auto` the WebSocket runs continuously. The CLI dispatches market
+events on request. Send one JSON object per line.
+
+```json
+{"event":"lighter_candle","timeframe":"5m"}
+{"event":"lighter_book","event_id":"book-2"}
+{"event":"lighter_funding"}
+```
+
+- A candle request reads the latest closed bar and a fresh quote for strategy
+  evaluation. Request each required timeframe at its close. The example has
+  no strategy. Use `--auto` for strategy warmup and catch-up.
+- A book request reviews position risk using the current book. Supply a
+  unique event ID for each new review.
+- Funding reads the latest hourly settlement. An absent settlement (possible
+  on testnet) fails explicitly. This supplies no forward funding forecast.
+  Paper accounting uses the existing paper candle price model.
+- Pause and wakeup queries are available. Injected prices, signals and
+  funding rates are rejected for a Lighter session. Omit `--provider` for the
+  existing offline event interface.
+
+The Rust `LighterPaper` provider is bound to a single perpetual and implements
+`Provider` and `MarketDataStream`. History accepts 1–500 contiguous bars for
+`1m`, `5m`, `15m`, `30m`, `1h`, `4h` and `1d`. Candle subscriptions request
+each closed bar over REST and close the channel on missing data. Quotes use
+the WebSocket. The venue's funding percentages are converted to signed
+fractions of notional, positive when longs pay.
+
+## Private account feed
+
+`Perpetual::account_feed(account_index, token)` creates an independent reader
+for the selected network and instrument. Construct `account::ReadToken` with
+a pre-generated token in a `secrecy::SecretString` and its actual expiration
+as a Unix timestamp in milliseconds. Use a dedicated read-only credential.
+The reader checks the supplied deadline and rejects lifetimes above eight
+hours. The venue authorizes subscriptions. The reader cannot infer a token's
+permissions or generate a replacement. See the [official read-only token
+example](https://github.com/elliottech/lighter-python/tree/main/examples/read-only-auth).
+
+Continuously await `next_view()`. The first view requires initial responses
+from `user_stats`, `account_all_assets`, `account_all_positions`,
+`account_all_orders` and `account_all_trades`. Stats and assets cover the
+account. Positions, orders and executions cover the selected perpetual.
+Channels update independently. A view is not an atomic exchange snapshot.
+
+- An omitted position in a delta preserves the prior position. An explicit
+  zero clears it. An empty initial positions map means flat.
+- The order map includes known terminal orders. Filter with `status.active()`
+  for working and pending orders. Duplicate trade IDs count once.
+- `coverage(order_id)` compares observed fill quantity to the venue's
+  cumulative filled amount. Missing fills and fills ahead of an order update
+  are visible. A match does not establish full history or reconcile fees.
+- A disconnect drops the cached view. Transport failures retry after one,
+  two and four seconds. A new generation starts after each handshake.
+  The new generation merges REST history with the new WebSocket snapshots.
+  Never infer cancellation or resubmit an order solely from its absence.
+- Protocol errors and conflicting fills invalidate the session. A collection
+  above 16,384 records also ends the session rather than evicting trade IDs.
+  Cancelling a read discards the socket. Use `replace_token` before expiry
+  or after rejection and wait for fresh snapshots.
+
+### Private history after a gap
+
+The first connection defaults to WebSocket only. Call `request_history()`
+before `next_view()` to explicitly request a fresh generation with REST
+history, including on the first connection. Reconnects and token rotation
+after a successful handshake do this automatically. Active orders come from
+the WebSocket. The adapter requests `accountInactiveOrders` and unaggregated
+`trades` for the bound account and market, passing the token in a sensitive
+Authorization header. Redirects are disabled. The socket continues to process
+heartbeats and changes during the reads.
+
+Inspect `AccountView.history` after a generation change.
+
+- `None` means a WebSocket-only view. Otherwise `order_pages` and
+  `trade_pages` count the REST pages read for this generation.
+- `orders_exhausted` and `trades_exhausted` indicate whether the venue
+  stopped returning a cursor. Each series has a separate limit of ten
+  pages of up to 100 records. A false flag means truncated history.
+  Exhausting a cursor does not prove that the venue retained the entire gap.
+- `unresolved_orders` contains previously working order IDs still absent
+  from both sources. These IDs survive reconnects within this feed and are
+  removed when later evidence arrives. The reader does not persist them
+  across process restarts.
+- A repeated cursor, malformed page, mismatched account or market, conflicting
+  fill or failed page invalidates the entire attempt. The combined history
+  read has a 60-second timeout. Order quantities and fills may still disagree
+  temporarily. Check `coverage` for each order of interest.
+
+The `account_testnet` example checks BTC-PERP snapshots and both REST cursors
+on testnet. It returns an error if either series reaches the pagination cap
+with another cursor pending. It requires a private pipe supplying one JSON object with numeric
+`account_index`, numeric `expires_at_ms` and string `token`, followed by EOF.
+Run `cargo run -p lighter --example account_testnet` with that pipe as stdin.
+It refuses interactive token entry and prints only a success message. Keep
+credentials out of arguments, shell history, files, trace logs and chat.
+The example does not start the bot or place orders.
+
+## Optional testnet signing and WebSocket submission
+
+The `testnet-signing` feature exposes `signing::TestnetSigner` in the
+adapter library. It is off by default. No bot mode loads a signing key
+or sends a transaction. The tests use public vectors and an ephemeral key generated in memory.
+No account credentials or exchange connection are required.
+
+```sh
+cargo test -p lighter --features testnet-signing
+cargo clippy -p lighter --features testnet-signing --all-targets -- -D warnings
+```
+
+A signer binds the testnet account index, API key index and expected public
+key. Verify that binding against the venue before use. The caller must own
+the slot exclusively. `sync_nonce()` performs a read-only testnet request
+to `nextNonce`. `sign_ioc()` works locally and accepts a process-local
+`SecretString` containing the 40-byte API key in hex. It supports perpetual
+limit IOC orders only, on chain 300. Supply a unique numeric client index,
+positive exact market-grid quantity and price, and a transaction expiration
+in Unix milliseconds within ten minutes. IOC order expiry is zero.
+
+Each signing attempt reserves one nonce after validating the order and key.
+The reservation survives a signing error. The same instance refuses further
+signing until a successful refresh reports a higher counter. An advanced
+counter alone proves neither acceptance nor execution. The guard is in
+memory and does not coordinate processes.
+
+`SignedIoc::record()` exposes reconciliation metadata. The signed payload
+stays private. Calling `submit(reserve)` consumes the IOC and opens a
+dedicated testnet WebSocket. The caller supplies a synchronous callback
+that must atomically persist the pending record and reject duplicate
+account/key/nonce or client index reservations across restarts. A callback
+error prevents transmission. The adapter checks expiry again after the
+callback. The bot library supplies this callback through `TestnetJournal`.
+
+The adapter sends at most one `jsonapi/sendtx` frame. Acknowledgement
+requires the matching request ID and transaction hash. A correlated coded
+refusal returns `Submission::Rejected`. After a write attempt, timeout,
+disconnect or an unrecognized reply yields `ExchangeError::Ambiguous`.
+Reconcile pending records on cancellation, ambiguity and restart. Use the
+account feed to establish fills even after acknowledgement. The tests use
+a loopback WebSocket server and never submit to the venue.
+
+The pinned [df-lighter-core 1.0.1](https://crates.io/crates/df-lighter-core/1.0.1)
+dependency is MIT OR Apache-2.0. Only its Rust signing feature is enabled.
+It provides transaction encoding, OS randomness and signature verification.
+The alternative lighter-sdk 0.1.1 uses dynamic library loading. The selected
+implementation has not undergone an independent security review here.
+Check the pinned version and rerun interoperability tests on upgrades.
+The reference test compares the IOC hash and verifies a public signature
+from the crate's `lighter_go.json` vector generated by lighter-go 01933021.
+It also checks that changing chain ID invalidates that signature. The
+reference chain ID is confined to the test.
+
+## Durable testnet recovery
+
+Enable `roboperp-bot/lighter-testnet` to use
+`roboperp_bot::lighter_testnet::TestnetJournal` from Rust. This feature
+adds no CLI execution mode. Keep a single private, stable log path per
+testnet account across all API keys and restarts. Use an existing local
+directory with file locking and directory sync support. Protect this
+directory against deletion and modification. The file contains order
+metadata, transaction hashes and trade IDs. It excludes tokens, signing keys
+and signed payloads.
+
+1. Open the journal before signing. Opening takes an exclusive lock and
+   replays the file. On a lock, I/O, truncated record or replay error, stop
+   and inspect the original file. Never rotate or replace it to clear a lock.
+2. Check `pending()`. If clear, sign and pass the IOC to the journal's
+   `submit` method. It syncs the reservation before sending, then records
+   the sequencer reply. A refusal leaves the nonce and client ID reserved.
+   An acknowledgement still requires reconciliation.
+3. On restart or uncertain delivery, call `request_history()` on the same
+   testnet account and market feed before requesting a fresh view. Pass
+   each view to `reconcile`. A unique terminal order matching the client
+   index, side and reduce-only flag with complete quantity coverage records
+   settlement. A canceled IOC may have partial fills.
+4. If the order stays absent, fills disagree or history is incomplete,
+   leave the attempt pending and investigate with the venue. There is no
+   automatic override or retry. A reservation can survive even if expiry or
+   cancellation interrupted the operation before the first write.
+   Settlement here records order evidence only. Fee accounting, position
+   reconciliation and protection remain separate execution requirements.
+
+Run the recovery tests offline with
+`cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`.
+See [the implementation checklist](../../../docs/LIGHTER-PLAN.md).
