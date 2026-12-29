@@ -244,7 +244,31 @@ impl State {
 
     fn order(&mut self, row: OrderRow) -> Result<(), Error> {
         let status = order_status(&row.status)?;
+        let trigger = match row.kind.as_deref() {
+            Some(kind @ ("stop-loss" | "take-profit")) => Some(Trigger {
+                kind: kind.to_owned(),
+                price: amount(
+                    row.trigger_price
+                        .as_deref()
+                        .ok_or_else(|| protocol("missing trigger price"))?,
+                )?,
+                limit: amount(
+                    row.price
+                        .as_deref()
+                        .ok_or_else(|| protocol("missing order price"))?,
+                )?,
+                expiry: Timestamp(
+                    row.order_expiry
+                        .ok_or_else(|| protocol("missing order expiry"))?,
+                ),
+                waiting_for_mark: row.trigger_status.as_deref() == Some("mark-price")
+                    && row.time_in_force.as_deref() == Some("immediate-or-cancel")
+                    && row.trigger_time == Some(0),
+            }),
+            _ => None,
+        };
         let order = Order {
+            trigger,
             id: row.order_index,
             client_index: row.client_order_index.filter(|n| *n != 0),
             side: if row.is_ask {
@@ -341,6 +365,14 @@ struct PositionRow {
 }
 #[derive(Deserialize)]
 pub(super) struct OrderRow {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    price: Option<String>,
+    trigger_price: Option<String>,
+    trigger_status: Option<String>,
+    time_in_force: Option<String>,
+    trigger_time: Option<u64>,
+    order_expiry: Option<u64>,
     market_index: u32,
     owner_account_index: u64,
     order_index: u64,

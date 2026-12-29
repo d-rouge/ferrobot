@@ -1,4 +1,4 @@
-use super::{invalid, now, protocol, Error, Network, SignedIoc, SubmissionRecord};
+use super::{invalid, now, protocol, Error, Network, SignedTransaction, SubmissionRecord};
 use crate::{
     stream::{connect, Socket},
     transport,
@@ -11,7 +11,6 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 const DEADLINE: Duration = Duration::from_secs(10);
-const CREATE_ORDER: u8 = 14;
 
 /// Sequencer response only. Check the account feed for executions.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,12 +20,12 @@ pub enum Submission {
     Rejected { code: i64 },
 }
 
-impl SignedIoc {
+impl SignedTransaction {
     pub fn record(&self) -> &SubmissionRecord {
         &self.record
     }
 
-    /// Consume this IOC in one testnet attempt. The caller must durably
+    /// Consume this transaction in one testnet attempt. The caller must durably
     /// reserve the account/key/nonce and client index before returning Ok.
     /// On cancellation or ambiguity reconcile the reservation before trading.
     pub async fn submit(
@@ -42,20 +41,25 @@ impl SignedIoc {
 
     fn check_expiry(&self) -> Result<(), Error> {
         if now()? >= self.record.expires_at_ms {
-            return Err(invalid("Lighter IOC expired before submission"));
+            return Err(invalid("Lighter transaction expired before submission"));
         }
         Ok(())
     }
 
-    async fn submit_to(
+    pub(super) async fn submit_to(
         self,
         url: &str,
         reserve: impl FnOnce(&SubmissionRecord) -> Result<(), Error>,
     ) -> Result<Submission, Error> {
         self.check_expiry()?;
-        let id = self.record.client_index.to_string();
-        let request = live::send_tx(&id, CREATE_ORDER, self.tx_info.expose_secret())
-            .map_err(|_| protocol("invalid signed Lighter IOC"))?;
+        let id = match self.record.operation {
+            super::Operation::Cancel { order_id } => order_id,
+            super::Operation::CancelMarket { .. } => self.record.nonce,
+            _ => self.record.client_index,
+        }
+        .to_string();
+        let request = live::send_tx(&id, self.tx_type, self.tx_info.expose_secret())
+            .map_err(|_| protocol("invalid signed Lighter transaction"))?;
         let mut socket = timeout(DEADLINE, async {
             let mut socket = connect(url).await?;
             match read(&mut socket).await? {
@@ -125,9 +129,11 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
-    fn fixture() -> SignedIoc {
-        SignedIoc {
+    fn fixture() -> SignedTransaction {
+        SignedTransaction {
+            tx_type: 14,
             record: SubmissionRecord {
+                operation: crate::signing::Operation::Ioc,
                 is_sell: false,
                 quantity: domain::Decimal::ONE,
                 reduce_only: false,

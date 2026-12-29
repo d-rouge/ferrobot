@@ -1,7 +1,7 @@
 # Lighter provider checklist
 
 Paper mode uses public Lighter market data and simulated execution.
-The private account feed and testnet IOC submission are library APIs.
+The private account feed and testnet order management are library APIs.
 No CLI mode places Lighter orders. See the [adapter guide](../crates/adapters/lighter/README.md)
 for configuration, limits, examples and recovery.
 
@@ -56,6 +56,14 @@ for configuration, limits, examples and recovery.
   missing evidence. Record order and trade IDs separately from the trade ledger.
 - [x] Test loopback submission, refusals, ambiguous replies, competing writers,
   truncated journal records, duplicate reservations and restart recovery.
+- [x] Sign testnet reduce-only stop loss and take profit for long and short
+  positions. Check live order evidence for every requested leg in a single view.
+- [x] Sign cancellation by client ID, venue order ID or single-market scope.
+  Preserve uncertain attempts and distinguish fills from confirmed cancellations.
+- [x] Journal management outcomes separately from IOC settlement. Test replay,
+  missing orders, residuals, partial coverage and cancellation races offline.
+- [ ] Verify native trigger states, both protective legs, residual orders,
+  expiry, market-scoped cancellation and fill races on authorized testnet.
 - [ ] Validate authenticated subscriptions, token renewal, signing and IOC
   delivery end to end on testnet with operator authorization and credentials.
 - [ ] Review signing dependency security and maintenance. Expand interoperability
@@ -64,7 +72,8 @@ for configuration, limits, examples and recovery.
   Prove non-execution before allowing any release or nonce recovery.
 - [ ] Integrate order evidence, fees, balances and positions with the execution
   ledger and risk controls. Implement the remaining execution-port methods,
-  cancellation and protective orders with fault and contract tests.
+  including protection monitoring, sibling cleanup and cancellation through
+  the common execution interface. Add fault and contract tests.
 - [ ] Wire a guarded testnet runtime only after reconciliation and protection
   work end to end. Review readiness separately before considering mainnet.
   Mainnet orders always require explicit operator authorization.
@@ -73,14 +82,14 @@ for configuration, limits, examples and recovery.
 
 Run on the isolated staged sources on 2026-12-29.
 
-- [x] `cargo xtask ci` passed. The workspace reported 437 passed, 10 ignored
+- [x] `cargo xtask ci` passed. The workspace reported 438 passed, 10 ignored
   and zero failures. Formatting, Clippy, roots and layers passed. The corpus
   ran 19 cases. All 20 v1 oracle events matched with zero gap.
 - [x] `cargo xtask adapters` verified the Hyperliquid, Lighter and mock
   matrices. CI also runs this check on every adapter crate.
-- [x] `cargo test -p lighter --features testnet-signing` passed 20 tests.
+- [x] `cargo test -p lighter --features testnet-signing` passed 25 tests.
 - [x] `cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`
-  passed both journal tests. Clippy passed for both optional features with
+  passed three journal tests. Clippy passed for both optional features with
   all targets and warnings denied.
 - [ ] Run authorized live testnet verification separately. These checks used
   offline inputs and local servers for submissions. No venue orders were sent.

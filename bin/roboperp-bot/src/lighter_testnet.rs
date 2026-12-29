@@ -4,7 +4,7 @@ use exchange_port::ExchangeError as Error;
 use journal::submission_log::SubmissionLog;
 use lighter::{
     account::AccountView,
-    signing::{SignedIoc, Submission, SubmissionRecord},
+    signing::{ManagementOutcome, Operation, SignedTransaction, Submission, SubmissionRecord},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, path::Path};
@@ -18,6 +18,10 @@ enum Event {
     Rejected {
         hash: String,
         code: i64,
+    },
+    Managed {
+        hash: String,
+        outcome: ManagementOutcome,
     },
     Settled {
         hash: String,
@@ -42,14 +46,18 @@ impl State {
             Event::Reserved(record) => {
                 let nonce = (record.account, record.api_key_index, record.nonce);
                 let client = (record.account, record.client_index);
+                let creating =
+                    matches!(record.operation, Operation::Ioc | Operation::Protect { .. });
                 if self.pending.is_some()
                     || self.nonces.contains(&nonce)
-                    || self.clients.contains(&client)
+                    || (creating && self.clients.contains(&client))
                 {
                     return Err(conflict());
                 }
                 self.nonces.insert(nonce);
-                self.clients.insert(client);
+                if creating {
+                    self.clients.insert(client);
+                }
                 self.pending = Some(record);
                 self.acknowledged = false;
             }
@@ -62,8 +70,48 @@ impl State {
                     Event::Rejected { hash, .. } if hash == pending.hash && !self.acknowledged => {
                         self.pending = None
                     }
+                    Event::Managed { hash, outcome } if hash == pending.hash => {
+                        if let Operation::CancelMarket { order_ids } = &pending.operation {
+                            let ManagementOutcome::MarketTerminal(rows) = outcome else {
+                                return Err(conflict());
+                            };
+                            if order_ids.is_empty()
+                                || !order_ids
+                                    .iter()
+                                    .copied()
+                                    .eq(rows.iter().map(|o| o.order_id))
+                            {
+                                return Err(conflict());
+                            }
+                            self.pending = None;
+                            return Ok(());
+                        }
+                        let (order_id, filled) = match outcome {
+                            ManagementOutcome::Resting { order_id }
+                                if matches!(pending.operation, Operation::Protect { .. }) =>
+                            {
+                                (order_id, Decimal::ZERO)
+                            }
+                            ManagementOutcome::Canceled {
+                                order_id, filled, ..
+                            } => (order_id, filled),
+                            ManagementOutcome::Filled {
+                                order_id, filled, ..
+                            } if filled == pending.quantity => (order_id, filled),
+                            _ => return Err(conflict()),
+                        };
+                        if matches!(pending.operation, Operation::Ioc)
+                            || matches!(pending.operation, Operation::Cancel { order_id: id } if id != order_id)
+                            || filled < Decimal::ZERO
+                            || filled > pending.quantity
+                        {
+                            return Err(conflict());
+                        }
+                        self.pending = None;
+                    }
                     Event::Settled { hash, filled, .. }
                         if hash == pending.hash
+                            && matches!(pending.operation, Operation::Ioc)
                             && filled >= Decimal::ZERO
                             && filled <= pending.quantity =>
                     {
@@ -124,7 +172,7 @@ impl TestnetJournal {
         Ok(())
     }
 
-    pub async fn submit(&mut self, signed: SignedIoc) -> Result<Submission, Error> {
+    pub async fn submit(&mut self, signed: SignedTransaction) -> Result<Submission, Error> {
         if self.failed || self.pending().is_some() {
             return Err(uncertain());
         }
@@ -137,6 +185,28 @@ impl TestnetJournal {
             Submission::Rejected { code } => Event::Rejected { hash, code },
         })?;
         Ok(reply)
+    }
+
+    /// Only release a management attempt after observing its actual outcome.
+    /// A filled target of a cancellation must be accounted for as a fill.
+    pub fn reconcile_management(
+        &mut self,
+        view: &AccountView,
+    ) -> Result<Option<ManagementOutcome>, Error> {
+        if self.failed {
+            return Err(uncertain());
+        }
+        let Some(record) = self.pending() else {
+            return Ok(None);
+        };
+        let Some(outcome) = record.management_outcome(view)? else {
+            return Ok(None);
+        };
+        self.record(Event::Managed {
+            hash: record.hash.clone(),
+            outcome: outcome.clone(),
+        })?;
+        Ok(Some(outcome))
     }
 
     /// Returns the terminal venue order ID only after all fills agree.
@@ -171,6 +241,7 @@ mod tests {
 
     fn intent() -> SubmissionRecord {
         SubmissionRecord {
+            operation: Operation::Ioc,
             account: 7,
             api_key_index: 3,
             market_id: 1,
@@ -229,6 +300,7 @@ mod tests {
         let mut account = view();
         assert_eq!(journal.reconcile(&account).unwrap(), None);
         let mut order = Order {
+            trigger: None,
             id: 8,
             client_index: Some(42),
             side: OrderSide::Buy,
@@ -298,5 +370,74 @@ mod tests {
             .unwrap();
         assert!(state.pending.is_none());
         assert!(state.apply(Event::Reserved(intent())).is_err());
+    }
+
+    #[test]
+    fn management_replay_keeps_client_id_reserved_and_checks_cancellation_target() {
+        let path = std::env::temp_dir().join(format!(
+            "lighter-management-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let mut journal = TestnetJournal::open(&path).unwrap();
+        let mut leg = intent();
+        leg.operation = Operation::Protect {
+            kind: lighter::signing::TriggerKind::StopLoss,
+            trigger: Decimal::from(90),
+            limit: Decimal::from(89),
+            expiry: 123,
+        };
+        leg.reduce_only = true;
+        journal.record(Event::Reserved(leg.clone())).unwrap();
+        let id = (1_u64 << 48) + 1;
+        journal
+            .record(Event::Managed {
+                hash: leg.hash.clone(),
+                outcome: ManagementOutcome::Resting { order_id: id },
+            })
+            .unwrap();
+        let mut cancel = leg.clone();
+        cancel.operation = Operation::Cancel { order_id: id };
+        cancel.nonce += 1;
+        cancel.hash = "cancel".into();
+        journal.record(Event::Reserved(cancel.clone())).unwrap();
+        drop(journal);
+        let mut journal = TestnetJournal::open(&path).unwrap();
+        let mut account = view();
+        assert_eq!(journal.reconcile_management(&account).unwrap(), None);
+        assert!(journal
+            .record(Event::Managed {
+                hash: cancel.hash,
+                outcome: ManagementOutcome::Canceled {
+                    order_id: id + 1,
+                    filled: Decimal::ZERO,
+                    trade_ids: vec![]
+                }
+            })
+            .is_err());
+        account.orders.insert(
+            id,
+            Order {
+                id,
+                trigger: None,
+                client_index: Some(leg.client_index),
+                side: OrderSide::Buy,
+                reduce_only: true,
+                status: Status::Canceled,
+                remaining: Decimal::ZERO,
+                filled: Decimal::ZERO,
+                updated_at: Timestamp(100),
+            },
+        );
+        assert!(
+            matches!(journal.reconcile_management(&account).unwrap(),Some(ManagementOutcome::Canceled {order_id,..}) if order_id == id)
+        );
+        drop(journal);
+        let mut journal = TestnetJournal::open(&path).unwrap();
+        assert!(journal.pending().is_none());
+        leg.nonce += 2;
+        assert!(journal.record(Event::Reserved(leg)).is_err());
+        drop(journal);
+        fs::remove_file(path).unwrap();
     }
 }

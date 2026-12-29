@@ -104,7 +104,17 @@ impl Status {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub struct Trigger {
+    pub kind: String,
+    pub price: Decimal,
+    pub limit: Decimal,
+    pub expiry: Timestamp,
+    pub waiting_for_mark: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Order {
+    pub trigger: Option<Trigger>,
     pub id: u64,
     pub client_index: Option<u64>,
     pub side: OrderSide,

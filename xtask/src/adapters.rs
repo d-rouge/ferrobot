@@ -168,15 +168,37 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_missing_or_inconsistent_evidence() {
-        let input = include_str!("../../crates/adapters/lighter/contracts.toml");
-        assert!(matrix("lighter", input).is_ok());
-        assert!(matrix("lighter", &input.replace("spot = false", "")).is_err());
+        // This fixture must stay incomplete as real adapters acquire new capabilities.
+        let input = r#"
+            session = "bot:session"
+            paper = "bot:paper"
+            spot = false
+            perpetual = "lib:funding"
+            stream = "lib:stream"
+            fills = "lib:fills"
+            submission = "lib:submit"
+            protection = false
+            cancel = false
+            execution = false
+            recovery = "lib:reconcile"
+        "#;
+        assert!(matrix("fixture", input).is_ok());
+        assert!(matrix("fixture", &input.replace("spot = false", "")).is_err());
         assert!(matrix(
-            "lighter",
+            "fixture",
             &input.replace("execution = false", "execution = \"lib:ioc\"")
         )
         .is_err());
-        assert!(matrix("lighter", &input.replace("bot:", "bad:")).is_err());
+        assert!(matrix("fixture", &input.replace("bot:", "bad:")).is_err());
+        let enabled = input
+            .replace("execution = false", "execution = \"lib:ioc\"")
+            .replace("cancel = false", "cancel = \"lib:cancel\"");
+        assert!(matrix("fixture", &enabled).is_ok());
+        assert!(matrix(
+            "fixture",
+            &enabled.replace("fills = \"lib:fills\"", "fills = false")
+        )
+        .is_err());
     }
     #[test]
     fn a_successful_exit_alone_cannot_pass_a_contract() {

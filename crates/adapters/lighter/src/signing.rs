@@ -1,4 +1,4 @@
-//! IOC signing and explicit one-shot submission for Lighter testnet.
+//! Order signing and explicit one-shot submission for Lighter testnet.
 //! Use one owner per account/key slot. A signed nonce stays locked until
 //! the venue reports a higher counter, regardless of transaction outcome.
 use super::{invalid, protocol, stream::now, Error, Network, Perpetual};
@@ -16,6 +16,11 @@ use domain::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
+mod management;
+pub use management::{
+    verify_protection, CancelTarget, ManagementOutcome, Operation, Protection, TerminalOrder,
+    TriggerKind,
+};
 mod submission;
 pub use submission::Submission;
 
@@ -32,14 +37,20 @@ pub struct Ioc {
 }
 
 /// The signed payload is replayable until consumed or expired. Never log it.
-pub struct SignedIoc {
+pub struct SignedTransaction {
+    tx_type: u8,
     record: SubmissionRecord,
     tx_info: SecretString,
 }
 
+/// Compatibility name for callers signing immediate orders.
+pub type SignedIoc = SignedTransaction;
+
 /// Metadata for durable reservation and subsequent reconciliation on testnet.
 #[derive(Clone, serde::Serialize, Deserialize)]
 pub struct SubmissionRecord {
+    #[serde(default)]
+    pub operation: Operation,
     pub is_sell: bool,
     pub quantity: Decimal,
     pub reduce_only: bool,
@@ -58,6 +69,9 @@ impl SubmissionRecord {
         &self,
         view: &crate::account::AccountView,
     ) -> Result<Option<exchange_port::reconciliation::Settlement>, Error> {
+        if !matches!(self.operation, Operation::Ioc) {
+            return Err(invalid("expected an IOC record"));
+        }
         use crate::account::Status;
         use exchange_port::reconciliation as port;
         let intent = port::Intent {
@@ -180,6 +194,30 @@ impl TestnetSigner {
         private_key: &SecretString,
     ) -> Result<SignedIoc, Error> {
         let tx = prepare(market, intent, now()?)?;
+        let record = SubmissionRecord {
+            operation: Operation::Ioc,
+            is_sell: intent.side == OrderSide::Sell,
+            quantity: intent.quantity,
+            reduce_only: intent.reduce_only,
+            account: self.account.get(),
+            api_key_index: self.api_key.get(),
+            market_id: market.market_id,
+            client_index: intent.client_index,
+            expires_at_ms: intent.expires_at.0,
+            nonce: 0,
+            hash: String::new(),
+        };
+        self.sign(&tx, record, private_key)
+    }
+
+    fn sign(
+        &mut self,
+        tx: &impl Tx,
+        mut record: SubmissionRecord,
+        private_key: &SecretString,
+    ) -> Result<SignedTransaction, Error> {
+        tx.check()
+            .map_err(|_| invalid("invalid Lighter transaction"))?;
         let key = SecretKey::from_hex(private_key.expose_secret())
             .map_err(|_| invalid("invalid Lighter API key"))?;
         if key.to_le_bytes().iter().all(|b| *b == 0) || key.public_key() != self.public {
@@ -190,9 +228,9 @@ impl TestnetSigner {
             account: self.account,
             api_key: self.api_key,
             nonce,
-            expired_at: intent.expires_at.0,
+            expired_at: record.expires_at_ms,
         };
-        let signed = sign::sign(&tx, TESTNET_CHAIN, &envelope, &key)
+        let signed = sign::sign(tx, TESTNET_CHAIN, &envelope, &key)
             .map_err(|_| protocol("Lighter signing failed"))?;
         let signature = signed
             .signature()
@@ -200,22 +238,14 @@ impl TestnetSigner {
         if !self.public.verifies(signed.hash().element(), &signature) {
             return Err(protocol("Lighter signature verification failed"));
         }
-        if now()? >= intent.expires_at.0 {
+        if now()? >= record.expires_at_ms {
             return Err(invalid("transaction expired while signing"));
         }
-        Ok(SignedIoc {
-            record: SubmissionRecord {
-                is_sell: intent.side == OrderSide::Sell,
-                quantity: intent.quantity,
-                reduce_only: intent.reduce_only,
-                account: self.account.get(),
-                api_key_index: self.api_key.get(),
-                market_id: market.market_id,
-                client_index: intent.client_index,
-                expires_at_ms: intent.expires_at.0,
-                nonce,
-                hash: signed.hash().to_hex(),
-            },
+        record.nonce = nonce;
+        record.hash = signed.hash().to_hex();
+        Ok(SignedTransaction {
+            tx_type: tx.tx_type().code(),
+            record,
             tx_info: SecretString::new(signed.tx_info()),
         })
     }
@@ -234,16 +264,21 @@ fn units(value: Decimal, step: Decimal) -> Result<u64, Error> {
         .ok_or_else(|| invalid("Lighter grid overflow"))
 }
 
-fn prepare(market: &Perpetual, intent: &Ioc, clock: u64) -> Result<CreateOrder, Error> {
+fn validate(market: &Perpetual, expires_at: Timestamp, clock: u64) -> Result<(), Error> {
     if !matches!(market.network, Network::Testnet)
         || market.pair.symbol.network != "testnet"
         || market.pair.symbol.product != "perp"
     {
         return Err(invalid("only Lighter testnet perpetuals can be signed"));
     }
-    if !(1..=600_000).contains(&intent.expires_at.0.saturating_sub(clock)) {
+    if !(1..=600_000).contains(&expires_at.0.saturating_sub(clock)) {
         return Err(invalid("transaction expiry must be within ten minutes"));
     }
+    Ok(())
+}
+
+fn prepare(market: &Perpetual, intent: &Ioc, clock: u64) -> Result<CreateOrder, Error> {
+    validate(market, intent.expires_at, clock)?;
     let info = &market.info;
     let base_amount = units(intent.quantity, info.step_size)?;
     let price = u32::try_from(units(intent.limit, info.tick_size)?)
@@ -438,5 +473,280 @@ mod tests {
         assert!(tx.order.reduce_only && tx.order.side == Side::Ask);
         m.network = Network::Mainnet;
         assert!(prepare(&m, &intent(), clock).is_err());
+    }
+    fn management_view() -> crate::account::AccountView {
+        use crate::account::{AccountView, Position, Stats};
+        AccountView {
+            account_index: 100001,
+            market_id: 0,
+            generation: 1,
+            history: None,
+            symbol: market().pair.symbol,
+            stats: Stats {
+                portfolio_value: Decimal::ZERO,
+                available_balance: Decimal::ZERO,
+                collateral: Decimal::ZERO,
+            },
+            position: Some(Position {
+                signed_size: Decimal::ONE,
+                average_entry: Decimal::from(100),
+                unrealized_pnl: Decimal::ZERO,
+            }),
+            assets: Default::default(),
+            orders: Default::default(),
+            fills: Default::default(),
+        }
+    }
+
+    fn signer() -> (TestnetSigner, SecretString) {
+        let key = SecretKey::generate().unwrap();
+        let mut signer = TestnetSigner::new(100001, 4, &key.public_key().to_hex()).unwrap();
+        signer.counter.sync(br#"{"code":200,"nonce":7}"#).unwrap();
+        (signer, SecretString::new(key.to_hex().as_str().to_owned()))
+    }
+
+    fn stop() -> Protection {
+        let clock = now().unwrap();
+        Protection {
+            client_index: 42,
+            kind: TriggerKind::StopLoss,
+            mark: Decimal::from(100),
+            trigger: Decimal::from(90),
+            worst_price: Decimal::from(89),
+            order_expiry: Timestamp(clock + 3_600_000),
+            expires_at: Timestamp(clock + 60_000),
+        }
+    }
+
+    fn resting(leg: &Protection) -> crate::account::Order {
+        use crate::account::{Order, Status, Trigger};
+        Order {
+            id: (1_u64 << 48) + 1,
+            client_index: Some(leg.client_index),
+            side: OrderSide::Sell,
+            reduce_only: true,
+            status: Status::Open,
+            remaining: Decimal::ONE,
+            filled: Decimal::ZERO,
+            updated_at: Timestamp(now().unwrap()),
+            trigger: Some(Trigger {
+                kind: "stop-loss".into(),
+                price: leg.trigger,
+                limit: leg.worst_price,
+                expiry: leg.order_expiry,
+                waiting_for_mark: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn protection_checks_position_trigger_and_resting_evidence() {
+        let (mut signer, key) = signer();
+        let mut view = management_view();
+        let mut leg = stop();
+        leg.trigger = Decimal::from(110);
+        assert!(signer
+            .sign_protection(&market(), &view, &leg, &key)
+            .is_err());
+        leg.trigger = Decimal::from(90);
+        let signed = signer
+            .sign_protection(&market(), &view, &leg, &key)
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(signed.tx_info.expose_secret()).unwrap();
+        assert_eq!(signed.tx_type, 14);
+        for (field, expected) in [
+            ("Type", 2),
+            ("TriggerPrice", 9000),
+            ("Price", 8900),
+            ("BaseAmount", 1000),
+            ("ReduceOnly", 1),
+            ("IsAsk", 1),
+            ("TimeInForce", 0),
+            ("OrderExpiry", leg.order_expiry.0),
+        ] {
+            assert_eq!(wire.get(field).and_then(|v| v.as_u64()), Some(expected));
+        }
+        let mut order = resting(&leg);
+        let id = order.id;
+        view.orders.insert(id, order.clone());
+        assert_eq!(
+            signed.record().management_outcome(&view).unwrap(),
+            Some(ManagementOutcome::Resting { order_id: id })
+        );
+        order.remaining = Decimal::new(5, 1);
+        view.orders.insert(id, order.clone());
+        assert_eq!(signed.record().management_outcome(&view).unwrap(), None);
+        order.trigger.as_mut().unwrap().kind = "take-profit".into();
+        view.orders.insert(id, order);
+        assert!(signed.record().management_outcome(&view).is_err());
+        view.orders.clear();
+        view.position.as_mut().unwrap().signed_size = -Decimal::ONE;
+        leg.kind = TriggerKind::TakeProfit;
+        leg.worst_price = Decimal::from(91);
+        signer.counter.sync(br#"{"code":200,"nonce":8}"#).unwrap();
+        let short = signer
+            .sign_protection(&market(), &view, &leg, &key)
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(short.tx_info.expose_secret()).unwrap();
+        assert_eq!(wire.get("Type").and_then(|v| v.as_u64()), Some(4));
+        assert_eq!(wire.get("IsAsk").and_then(|v| v.as_u64()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn cancel_by_either_index_requires_terminal_evidence_and_detects_fill_race() {
+        use crate::account::{Fill, Status};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let leg = stop();
+        let mut order = resting(&leg);
+        let id = order.id;
+        for (target, index) in [
+            (CancelTarget::Venue(id), id),
+            (CancelTarget::Client(leg.client_index), leg.client_index),
+        ] {
+            let (mut signer, key) = signer();
+            let mut view = management_view();
+            assert!(signer
+                .sign_cancel(&market(), &view, target, leg.expires_at, &key)
+                .is_err());
+            order.status = Status::Open;
+            order.filled = Decimal::ZERO;
+            order.remaining = Decimal::ONE;
+            view.orders.insert(id, order.clone());
+            let signed = signer
+                .sign_cancel(&market(), &view, target, leg.expires_at, &key)
+                .unwrap();
+            let record = signed.record().clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = async {
+                let mut socket = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::text(r#"{"type":"connected"}"#))
+                    .await
+                    .unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    request.pointer("/data/tx_type").and_then(|v| v.as_u64()),
+                    Some(15)
+                );
+                assert_eq!(
+                    request
+                        .pointer("/data/tx_info/Index")
+                        .and_then(|v| v.as_u64()),
+                    Some(index)
+                );
+                let reply =
+                    serde_json::json!({"id":id.to_string(),"code":200,"tx_hash":record.hash});
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            };
+            let (out, ()) = tokio::join!(signed.submit_to(&url, |_| Ok(())), server);
+            assert_eq!(out.unwrap(), Submission::Acknowledged);
+            assert_eq!(record.management_outcome(&view).unwrap(), None);
+            view.orders.clear();
+            assert_eq!(record.management_outcome(&view).unwrap(), None);
+            order.status = Status::Canceled;
+            view.orders.insert(id, order.clone());
+            assert!(matches!(
+                record.management_outcome(&view).unwrap(),
+                Some(ManagementOutcome::Canceled { .. })
+            ));
+            order.status = Status::Filled;
+            order.filled = Decimal::ONE;
+            order.remaining = Decimal::ZERO;
+            view.orders.insert(id, order.clone());
+            assert_eq!(record.management_outcome(&view).unwrap(), None);
+            view.fills.insert(
+                7,
+                Fill {
+                    trade_id: 7,
+                    order_id: id,
+                    side: order.side,
+                    quantity: Decimal::ONE,
+                    price: leg.trigger,
+                    at: order.updated_at,
+                },
+            );
+            assert!(
+                matches!(record.management_outcome(&view).unwrap(),Some(ManagementOutcome::Filled{trade_ids,..}) if trade_ids==[7])
+            );
+        }
+    }
+
+    #[test]
+    fn market_cancel_preserves_scope_and_waits_for_every_target() {
+        let (mut signer, key) = signer();
+        let leg = stop();
+        let mut view = management_view();
+        let mut first = resting(&leg);
+        let mut second = first.clone();
+        second.id += 1;
+        second.client_index = Some(43);
+        view.orders.insert(first.id, first.clone());
+        view.orders.insert(second.id, second.clone());
+        view.account_index += 1;
+        assert!(signer
+            .sign_cancel_market(&market(), &view, leg.expires_at, &key)
+            .is_err());
+        view.account_index -= 1;
+        let signed = signer
+            .sign_cancel_market(&market(), &view, leg.expires_at, &key)
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(signed.tx_info.expose_secret()).unwrap();
+        assert_eq!(signed.tx_type, 16);
+        assert_eq!(
+            wire.pointer("/L2TxAttributes/5").and_then(|v| v.as_u64()),
+            Some(u64::from(view.market_id))
+        );
+        first.status = crate::account::Status::Canceled;
+        view.orders.insert(first.id, first);
+        assert!(signed.record().management_outcome(&view).unwrap().is_none());
+        view.orders.remove(&second.id);
+        assert!(signed.record().management_outcome(&view).unwrap().is_none());
+        second.status = crate::account::Status::Canceled;
+        view.orders.insert(second.id, second);
+        assert!(
+            matches!(signed.record().management_outcome(&view).unwrap(),Some(ManagementOutcome::MarketTerminal(rows)) if rows.len()==2 && rows.iter().all(|r|r.canceled))
+        );
+    }
+
+    #[test]
+    fn both_requested_legs_must_cover_the_same_live_position() {
+        let (mut signer, key) = signer();
+        let mut view = management_view();
+        let leg = stop();
+        let stop = signer
+            .sign_protection(&market(), &view, &leg, &key)
+            .unwrap();
+        let first = resting(&leg);
+        let id = first.id;
+        view.orders.insert(id, first);
+        let target = Protection {
+            client_index: leg.client_index + 1,
+            kind: TriggerKind::TakeProfit,
+            trigger: Decimal::from(110),
+            worst_price: Decimal::from(109),
+            ..leg
+        };
+        signer.counter.sync(br#"{"code":200,"nonce":8}"#).unwrap();
+        let tp = signer
+            .sign_protection(&market(), &view, &target, &key)
+            .unwrap();
+        let covered = |v: &crate::account::AccountView| {
+            verify_protection(v, stop.record(), Some(tp.record())).unwrap()
+        };
+        assert!(verify_protection(&view, stop.record(), None).unwrap());
+        assert!(!covered(&view));
+        let mut second = resting(&target);
+        second.id += 1;
+        second.trigger.as_mut().unwrap().kind = "take-profit".into();
+        view.orders.insert(second.id, second);
+        assert!(covered(&view));
+        view.orders.remove(&id);
+        assert!(!covered(&view));
     }
 }

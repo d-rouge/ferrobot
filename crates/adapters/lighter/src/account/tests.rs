@@ -447,3 +447,41 @@ async fn page_budget_marks_only_the_truncated_series() {
     assert!(history.trades_exhausted);
     assert_eq!(history.order_pages, cursors.len());
 }
+
+#[test]
+fn trigger_snapshot_keeps_price_expiry_and_waiting_state() {
+    let mut row = order();
+    row["type"] = json!("stop-loss");
+    row["trigger_price"] = json!("95.50");
+    row["price"] = json!("94");
+    row["order_expiry"] = json!(1792918063399_u64);
+    row["trigger_status"] = json!("mark-price");
+    row["trigger_time"] = json!(0);
+    row["time_in_force"] = json!("immediate-or-cancel");
+    row["reduce_only"] = json!(true);
+    row["order_index"] = json!(1_u64 << 48);
+    let mut state = ready();
+    let update = |row: &Value| {
+        event(
+            "update",
+            "account_all_orders",
+            json!({"orders":{"1":[row]}}),
+        )
+        .to_string()
+    };
+    state.apply(&update(&row)).unwrap();
+    let trigger = state
+        .view()
+        .unwrap()
+        .orders
+        .get(&(1_u64 << 48))
+        .unwrap()
+        .trigger
+        .as_ref()
+        .unwrap();
+    assert!(trigger.waiting_for_mark);
+    assert_eq!(trigger.price, Decimal::new(955, 1));
+    assert_eq!(trigger.limit, Decimal::from(94));
+    row["trigger_price"] = json!("-1");
+    assert!(state.apply(&update(&row)).is_err());
+}
