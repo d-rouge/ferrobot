@@ -13,6 +13,7 @@ use serde::Deserialize;
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 10;
 
+#[derive(Clone)]
 pub struct History {
     pub order_pages: usize,
     pub trade_pages: usize,

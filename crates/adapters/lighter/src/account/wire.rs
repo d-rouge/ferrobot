@@ -319,7 +319,33 @@ impl State {
             (false, true) => (row.bid_id, OrderSide::Buy),
             _ => return Err(protocol("ambiguous fill ownership")),
         };
-        let fill = Fill {
+        let rate = row.is_maker_ask.and_then(|ask| {
+            if ask == (side == OrderSide::Sell) {
+                row.maker_fee
+            } else {
+                row.taker_fee
+            }
+        });
+        let fee = match (rate, row.usd_amount.as_deref()) {
+            (Some(0), _) => Some(Decimal::ZERO),
+            (Some(rate), Some(usd)) => Some(
+                positive(usd)?
+                    .checked_mul(Decimal::new(i64::from(rate), 6))
+                    .ok_or_else(|| protocol("trade fee overflow"))?
+                    .round_dp_with_strategy(6, domain::DecimalRounding::MidpointAwayFromZero),
+            ),
+            _ => None,
+        };
+        let realized_pnl = match side {
+            OrderSide::Buy => row.bid_account_pnl,
+            OrderSide::Sell => row.ask_account_pnl,
+        }
+        .as_deref()
+        .map(decimal)
+        .transpose()?;
+        let mut fill = Fill {
+            fee,
+            realized_pnl,
             trade_id: row.trade_id,
             order_id,
             side,
@@ -327,14 +353,19 @@ impl State {
             price: positive(&row.price)?,
             at: Timestamp(row.timestamp),
         };
-        if row.timestamp == 0
-            || self
-                .data
-                .fills
-                .get(&fill.trade_id)
-                .is_some_and(|old| old != &fill)
-        {
-            return Err(protocol("invalid or conflicting Lighter fill"));
+        if row.timestamp == 0 {
+            return Err(protocol("invalid Lighter fill time"));
+        }
+        if let Some(old) = self.data.fills.get(&fill.trade_id) {
+            // REST and WebSocket can supply different subsets of the same evidence.
+            let mut merged = old.clone();
+            merged.fee = old.fee.or(fill.fee);
+            merged.realized_pnl = old.realized_pnl.or(fill.realized_pnl);
+            fill.fee = fill.fee.or(old.fee);
+            fill.realized_pnl = fill.realized_pnl.or(old.realized_pnl);
+            if merged != fill {
+                return Err(protocol("conflicting Lighter fill"));
+            }
         }
         self.data.fills.insert(fill.trade_id, fill);
         Ok(())
@@ -386,6 +417,12 @@ pub(super) struct OrderRow {
 }
 #[derive(Deserialize)]
 pub(super) struct Trade {
+    usd_amount: Option<String>,
+    is_maker_ask: Option<bool>,
+    maker_fee: Option<u32>,
+    taker_fee: Option<u32>,
+    ask_account_pnl: Option<String>,
+    bid_account_pnl: Option<String>,
     market_id: u32,
     trade_id: u64,
     ask_account_id: u64,

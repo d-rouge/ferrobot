@@ -285,7 +285,13 @@ async fn reply(listener: &TcpListener, path: &str, cursor: Option<&str>, body: V
     .unwrap();
     let params: BTreeMap<_, _> = url.query_pairs().collect();
     assert_eq!(params["account_index"], "7");
-    assert_eq!(params["market_id"], "1");
+    if path == "positionFunding" {
+        assert_eq!(params["market_ids"], "1");
+        assert_eq!(params["start_timestamp"], "1000");
+        assert_eq!(params["end_timestamp"], "7200000");
+    } else {
+        assert_eq!(params["market_id"], "1");
+    }
     assert_eq!(params.get("cursor").map(|v| v.as_ref()), cursor);
     if path == "trades" {
         assert_eq!(params["sort_by"], "timestamp");
@@ -484,4 +490,76 @@ fn trigger_snapshot_keeps_price_expiry_and_waiting_state() {
     assert_eq!(trigger.limit, Decimal::from(94));
     row["trigger_price"] = json!("-1");
     assert!(state.apply(&update(&row)).is_err());
+}
+
+#[test]
+fn matches_private_fees_and_pnl_to_our_side_across_sparse_replays() {
+    for (maker, expected) in [(true, 25), (false, 75)] {
+        let mut state = ready();
+        let update = |row| {
+            event(
+                "update",
+                "account_all_trades",
+                json!({"trades":{"1":[row]}}),
+            )
+            .to_string()
+        };
+        let mut row = trade(42);
+        row["usd_amount"] = json!("25");
+        row["is_maker_ask"] = json!(maker);
+        row["maker_fee"] = json!(1);
+        row["taker_fee"] = json!(3);
+        row["ask_account_pnl"] = json!("-2");
+        row["bid_account_pnl"] = json!("2");
+        state.apply(&update(row.clone())).unwrap();
+        state.apply(&update(trade(42))).unwrap();
+        let fill = &state.view().unwrap().fills[&42];
+        assert_eq!(fill.fee, Some(Decimal::new(expected, 6)));
+        assert_eq!(fill.realized_pnl, Some(Decimal::from(-2)));
+        row["ask_account_pnl"] = json!("0");
+        assert!(state.apply(&update(row)).is_err());
+    }
+}
+
+#[cfg(feature = "testnet-signing")]
+#[tokio::test]
+async fn funding_pages_merge_overlap_and_reject_conflicting_payments() {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed = AccountFeed {
+        url: String::new(),
+        rest: format!("http://{}/api/v1/", http.local_addr().unwrap()),
+        account: 7,
+        market: 1,
+        symbol: Symbol::new("BTC-PERP", "testnet", "perp"),
+        token: token(),
+        generation: 1,
+        session: None,
+        history_requested: false,
+        outstanding: BTreeSet::new(),
+    };
+    let payment =
+        |id, time, change| json!({"market_id":1,"funding_id":id,"timestamp":time,"change":change});
+    for conflict in [false, true] {
+        let server = async {
+            reply(
+                &http,
+                "positionFunding",
+                None,
+                json!({"code":200,"position_fundings":[payment(42,7200,"1")],"next_cursor":"a+b"}),
+            )
+            .await;
+            reply(&http,"positionFunding",Some("a+b"),json!({"code":200,"position_fundings":[payment(42,7200,if conflict{"2"}else{"1"}),payment(41,3600,"-3")]})).await;
+        };
+        let (_, result) =
+            tokio::join!(server, feed.payments(Timestamp(1000), Timestamp(7_200_000)));
+        if conflict {
+            assert!(result.is_err());
+        } else {
+            let charges = result.unwrap();
+            assert_eq!(charges.len(), 2);
+            assert!(charges[0].charge_time < charges[1].charge_time);
+            assert_eq!(charges[0].amount, Decimal::from(3));
+            assert_eq!(charges[1].amount, Decimal::from(-1));
+        }
+    }
 }

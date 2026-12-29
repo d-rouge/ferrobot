@@ -100,6 +100,16 @@ impl TestnetSigner {
         leg: &Protection,
         key: &SecretString,
     ) -> Result<SignedTransaction, Error> {
+        let (tx, record) = self.prepare_protection(market, view, leg)?;
+        self.sign(&tx, record, key)
+    }
+
+    pub(crate) fn prepare_protection(
+        &self,
+        market: &Perpetual,
+        view: &AccountView,
+        leg: &Protection,
+    ) -> Result<(CreateOrder, SubmissionRecord), Error> {
         self.check_view(market, view, leg.expires_at)?;
         let size = view
             .position
@@ -162,7 +172,7 @@ impl TestnetSigner {
             nonce: 0,
             hash: String::new(),
         };
-        self.sign(&tx, record, key)
+        Ok((tx, record))
     }
 
     /// Immediately cancel all orders on one testnet perpetual, including

@@ -9,6 +9,30 @@ use lighter::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, path::Path};
 
+use crate::account_guard::{self, AccountGuardOutcome, AccountGuardRequest, AccountGuardScope};
+
+fn check_risk_scope(scope: &AccountGuardScope<'_>, account: u64) -> Result<(), String> {
+    if scope.venue != "lighter"
+        || scope.network != "testnet"
+        || scope.account != account.to_string()
+    {
+        return Err("Lighter risk reservation does not match the signing account".into());
+    }
+    Ok(())
+}
+
+/// Use the common portfolio lock and reservation limits with the exact signing
+/// account. The caller supplies authoritative transfers for stored baselines.
+pub async fn reserve_entry_risk(
+    store: &telemetry::MongoStore,
+    client: &lighter::execution::TestnetExecution,
+    request: &AccountGuardRequest<'_>,
+    load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, Error>,
+) -> Result<AccountGuardOutcome, String> {
+    check_risk_scope(&request.scope, client.account_index())?;
+    account_guard::reserve_account_risk(store, client, request, load_transfers).await
+}
+
 #[derive(Serialize, Deserialize)]
 enum Event {
     Reserved(SubmissionRecord),
@@ -231,6 +255,23 @@ impl TestnetJournal {
     }
 }
 
+#[async_trait::async_trait]
+impl lighter::execution::SubmissionJournal for TestnetJournal {
+    fn pending(&self) -> Option<&SubmissionRecord> {
+        TestnetJournal::pending(self)
+    }
+    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, Error> {
+        TestnetJournal::submit(self, tx).await
+    }
+    fn reconcile(&mut self, view: &AccountView) -> Result<bool, Error> {
+        match self.pending().map(|r| &r.operation) {
+            Some(Operation::Ioc) => Ok(TestnetJournal::reconcile(self, view)?.is_some()),
+            Some(_) => Ok(self.reconcile_management(view)?.is_some()),
+            None => Ok(false),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -253,6 +294,24 @@ mod tests {
             reduce_only: false,
             is_sell: false,
         }
+    }
+
+    #[test]
+    fn reservations_share_only_the_canonical_signing_account() {
+        let mut scope = AccountGuardScope {
+            bot_name: "test",
+            venue: "lighter",
+            network: "testnet",
+            account: "7",
+            scope_id: "test",
+        };
+        assert!(check_risk_scope(&scope, 7).is_ok());
+        assert!(check_risk_scope(&scope, 8).is_err());
+        scope.account = "07";
+        assert!(check_risk_scope(&scope, 7).is_err());
+        scope.account = "7";
+        scope.network = "mainnet";
+        assert!(check_risk_scope(&scope, 7).is_err());
     }
 
     fn view() -> AccountView {
@@ -315,6 +374,8 @@ mod tests {
         account.fills.insert(
             6,
             Fill {
+                fee: None,
+                realized_pnl: None,
                 trade_id: 6,
                 order_id: order.id,
                 side: order.side,

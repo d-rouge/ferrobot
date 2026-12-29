@@ -1,6 +1,8 @@
 //! Read-only private WebSocket. A view is scoped to one account and one
 //! perpetual. Balances are account-wide. Orders and fills use venue IDs.
 mod backfill;
+#[cfg(feature = "testnet-signing")]
+mod funding;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests;
@@ -127,6 +129,8 @@ pub struct Order {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fill {
+    pub fee: Option<Decimal>,
+    pub realized_pnl: Option<Decimal>,
     pub trade_id: u64,
     pub order_id: u64,
     pub side: OrderSide,
@@ -143,6 +147,7 @@ pub enum Coverage {
     UnknownOrder,
 }
 
+#[derive(Clone)]
 pub struct AccountView {
     pub account_index: u64,
     pub market_id: u32,

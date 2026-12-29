@@ -12,7 +12,7 @@ cargo run -p lighter --example quotes -- mainnet BTC-PERP
 `Network::markets()` reads `/api/v1/orderBookDetails`. Use the selected
 `Perpetual` from that network to open `quotes()`. Market IDs vary by network.
 The maximum leverage is rounded down to whole units. Native protection stays disabled in the paper provider. The optional
-testnet library exposes individual protective transactions.
+testnet library exposes individual transactions and a scoped execution client.
 
 Call `next_quote().await` continuously to process heartbeats and book changes.
 Each result contains the full displayed depth, best prices first, and the
@@ -173,6 +173,43 @@ Run `cargo run -p lighter --example account_testnet` with that pipe as stdin.
 It refuses interactive token entry and prints only a success message. Keep
 credentials out of arguments, shell history, files, trace logs and chat.
 The example does not start the bot or place orders.
+
+## Optional testnet execution client
+
+With `testnet-signing`, `execution::TestnetExecution` implements
+`exchange_port::ExecutionClient` for one testnet perpetual. Construct it with
+the catalog market, signer, process-local key, read token, boxed
+`SubmissionJournal`, slippage in basis points and trigger lifetime in
+milliseconds. The bot's `lighter-testnet` feature supplies `TestnetJournal`.
+The client serializes writes. Use one owner per account and key slot.
+
+- Call `recover` before trading after a restart. Missing terminal evidence or
+  missing costs on an IOC preserve the pending attempt. Reconcile positions,
+  trade IDs and fees before recording settlement. A canceled order with
+  zero executed size gives `None` on lookup. Missing orders are ambiguous.
+- Use unique canonical decimal client IDs from 1 through 2^48 − 1.
+  Supply a fresh quote and sufficient top-level depth. The port carries no
+  quote timestamp. The runtime must enforce freshness. `prepare_market`
+  requires the requested leverage to be configured already.
+- Read account-wide perpetual exposure from the REST account snapshot. The
+  adapter derives used margin from equity less available balance, floored
+  at zero. Available balance is also the current withdrawable estimate.
+  The bot's `reserve_entry_risk` checks the account identity before calling
+  the common guard. Supply authoritative net transfers when required and
+  check the decision and reservation before entry.
+- Each protection leg requires its own client ID. Start `monitor_protection`
+  with the confirmed pair and a separate account feed. It can submit a
+  cancellation after a full exit, a fresh check of the untouched sibling
+  and independent confirmation of a flat market. Supervise the future and
+  reconcile on any error or interruption. A partial exit requires a new
+  sizing decision. Reading protective fills never cancels orders.
+- Account-wide cancellation is unsupported. `cancel_all_orders(Some(symbol))`
+  affects all working orders on that market. Funding queries cover at most
+  ten pages of 100 payments and invert signed collateral changes.
+
+This interface is experimental and disabled by default. The matrix keeps
+`execution = false` pending end-to-end qualification. No CLI route starts the
+monitor or submits orders. See the [remaining work](../../../docs/LIGHTER-PLAN.md).
 
 ## Optional testnet signing and WebSocket submission
 

@@ -11,6 +11,8 @@
 
 //! Public perpetual markets, paper execution and read-only account streams.
 pub mod account;
+#[cfg(feature = "testnet-signing")]
+pub mod execution;
 mod history;
 mod provider;
 #[cfg(feature = "testnet-signing")]

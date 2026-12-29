@@ -70,10 +70,18 @@ for configuration, limits, examples and recovery.
   coverage beyond the current IOC vector.
 - [ ] Handle recovery when an attempted transaction never appears in history.
   Prove non-execution before allowing any release or nonce recovery.
-- [ ] Integrate order evidence, fees, balances and positions with the execution
-  ledger and risk controls. Implement the remaining execution-port methods,
-  including protection monitoring, sibling cleanup and cancellation through
-  the common execution interface. Add fault and contract tests.
+- [x] Implement the optional testnet `ExecutionClient` with preconfigured
+  leverage, scoped cancellation, durable submissions, recovery, IOC aggregation,
+  protective fills, funding and account-wide perpetual exposure.
+- [x] Validate both legs before submission and verify the stop before sending
+  the target. Expose a caller-driven monitor for residual sibling cancellation.
+- [x] Bind the bot's shared risk reservation to the canonical signing account.
+  Keep MongoDB, reservation policy and journal ownership in the bot.
+- [ ] Verify fee, P&L, collateral, leverage and funding fields on authenticated
+  testnet. Reconcile cash transfers and funding gaps with the durable risk ledger.
+- [ ] Integrate the runtime's client ID allocator, fresh quotes, risk reservations,
+  fill posting and supervision of partial exits, expiry and monitor restarts.
+  Qualify the entire execution contract before enabling the matrix entry.
 - [ ] Wire a guarded testnet runtime only after reconciliation and protection
   work end to end. Review readiness separately before considering mainnet.
   Mainnet orders always require explicit operator authorization.
@@ -82,14 +90,16 @@ for configuration, limits, examples and recovery.
 
 Run on the isolated staged sources on 2026-12-29.
 
-- [x] `cargo xtask ci` passed. The workspace reported 438 passed, 10 ignored
+- [x] `cargo xtask ci` passed. The workspace reported 439 passed, 10 ignored
   and zero failures. Formatting, Clippy, roots and layers passed. The corpus
   ran 19 cases. All 20 v1 oracle events matched with zero gap.
 - [x] `cargo xtask adapters` verified the Hyperliquid, Lighter and mock
   matrices. CI also runs this check on every adapter crate.
-- [x] `cargo test -p lighter --features testnet-signing` passed 25 tests.
+- [x] `cargo test -p lighter --features testnet-signing` passed 32 unit tests
+  and two integration tests.
 - [x] `cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`
-  passed three journal tests. Clippy passed for both optional features with
+  passed three journal tests and one account scope test.
+  Clippy passed for both optional features with
   all targets and warnings denied.
 - [ ] Run authorized live testnet verification separately. These checks used
   offline inputs and local servers for submissions. No venue orders were sent.

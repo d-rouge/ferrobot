@@ -163,6 +163,9 @@ pub struct TestnetSigner {
 }
 
 impl TestnetSigner {
+    pub(crate) fn account_index(&self) -> u64 {
+        self.account.get()
+    }
     pub fn new(account: u64, api_key: u8, expected_public_key: &str) -> Result<Self, Error> {
         let public = PublicKey::from_hex(expected_public_key)
             .map_err(|_| invalid("invalid Lighter public key"))?;
@@ -663,6 +666,8 @@ mod tests {
             view.fills.insert(
                 7,
                 Fill {
+                    fee: None,
+                    realized_pnl: None,
                     trade_id: 7,
                     order_id: id,
                     side: order.side,
