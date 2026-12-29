@@ -133,7 +133,7 @@ fn push_manifests(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_internal_deps(manifest: &Path) -> Result<(String, Vec<String>), String> {
+pub(super) fn parse_internal_deps(manifest: &Path) -> Result<(String, Vec<String>), String> {
     let text =
         fs::read_to_string(manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
     let value: toml::Value =

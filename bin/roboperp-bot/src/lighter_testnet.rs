@@ -1,9 +1,9 @@
 //! Testnet-only submission and recovery. No bot mode enables live execution.
-use domain::{model::OrderSide, Decimal};
+use domain::Decimal;
 use exchange_port::ExchangeError as Error;
 use journal::submission_log::SubmissionLog;
 use lighter::{
-    account::{AccountView, Coverage, Status},
+    account::AccountView,
     signing::{SignedIoc, Submission, SubmissionRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -148,43 +148,16 @@ impl TestnetJournal {
         let Some(record) = self.pending() else {
             return Ok(None);
         };
-        if view.symbol.network != "testnet"
-            || view.symbol.product != "perp"
-            || view.account_index != record.account
-            || view.market_id != record.market_id
-        {
-            return Err(uncertain());
-        }
-        let mut matches = view
-            .orders
-            .values()
-            .filter(|o| o.client_index == Some(record.client_index));
-        let Some(order) = matches.next() else {
+        let Some(settlement) = record.reconcile(view)? else {
             return Ok(None);
         };
-        if matches.next().is_some()
-            || (order.side == OrderSide::Sell) != record.is_sell
-            || order.reduce_only != record.reduce_only
-            || order.filled > record.quantity
-            || (order.status == Status::Filled && order.filled != record.quantity)
-        {
-            return Err(uncertain());
-        }
-        if order.status.active() || view.coverage(order.id)? != Coverage::Matched {
-            return Ok(None);
-        }
         self.record(Event::Settled {
             hash: record.hash.clone(),
-            order_id: order.id,
-            filled: order.filled,
-            trade_ids: view
-                .fills
-                .values()
-                .filter(|f| f.order_id == order.id)
-                .map(|f| f.trade_id)
-                .collect(),
+            order_id: settlement.order_id,
+            filled: settlement.filled,
+            trade_ids: settlement.trade_ids,
         })?;
-        Ok(Some(order.id))
+        Ok(Some(settlement.order_id))
     }
 }
 
@@ -192,8 +165,8 @@ impl TestnetJournal {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use domain::model::{Symbol, Timestamp};
-    use lighter::account::{Fill, Order, Stats};
+    use domain::model::{OrderSide, Symbol, Timestamp};
+    use lighter::account::{Fill, Order, Stats, Status};
     use std::{fs, io::Write};
 
     fn intent() -> SubmissionRecord {

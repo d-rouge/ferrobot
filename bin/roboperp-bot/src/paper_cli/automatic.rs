@@ -1,10 +1,10 @@
-//! Lighter paper scheduling. Only the main loop mutates the ledger. REST work
+//! Perpetual paper scheduling. Only the main loop mutates the ledger. REST work
 //! runs independently so an unavailable candle cannot delay a watchdog.
 use super::{CliClock, PaperEvent, PaperRuntime, PaperRuntimeConfig, PaperSession};
+use crate::providers::PaperSource;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use domain::model::{Candle, Timeframe, Timestamp};
-use exchange_port::Provider;
-use lighter::LighterPaper;
+use exchange_port::PaperFeed;
 use roboperp_bot::{
     paper_runtime::{timeframe_ms, FundingRateEntry},
     paper_session::{ConfiguredStrategy, PaperQuote},
@@ -39,7 +39,7 @@ impl Frame {
     fn window(&self, restored: Option<i64>, end: i64, ms: i64) -> Result<(i64, usize)> {
         let previous = self.through.or(restored);
         if previous.is_some_and(|at| at > end || at < 0 || at % ms != 0) {
-            return Err("invalid persisted Lighter candle boundary".into());
+            return Err("invalid persisted provider candle boundary".into());
         }
         let missing = previous.map_or(0, |at| (end - at) / ms);
         let initial = if self.through.is_none() {
@@ -67,6 +67,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(
+        source: PaperSource,
         config: &PaperRuntimeConfig,
         strategy: Option<&ConfiguredStrategy>,
         now: i64,
@@ -75,8 +76,8 @@ impl Plan {
         let mut frames = BTreeMap::<i64, Frame>::new();
         let mut require = |ms, depth| -> Result<()> {
             let frame = Timeframe(timeframe_ms(ms));
-            if lighter::interval_ms(&frame)? != u64::try_from(ms)? {
-                return Err("unsupported Lighter interval".into());
+            if source.interval_ms(&frame)? != u64::try_from(ms)? {
+                return Err("unsupported provider interval".into());
             }
             let row = frames.entry(ms).or_insert(Frame {
                 depth,
@@ -126,7 +127,7 @@ impl Plan {
     fn schedule(
         &mut self,
         rt: &PaperRuntime,
-        feed: &Arc<LighterPaper>,
+        feed: &Arc<dyn PaperFeed>,
         jobs: &mut JoinSet<Update>,
         now: i64,
     ) -> Result<()> {
@@ -190,13 +191,14 @@ fn store(rt: &PaperRuntime, bars: Vec<Candle>) -> Result<()> {
 
 pub(super) async fn run(
     mut plan: Plan,
-    feed: Arc<LighterPaper>,
+    feed: Arc<dyn PaperFeed>,
     session: &PaperSession,
     clock: &mut CliClock,
     lines: &mut Lines,
     persist: impl Fn(&PaperRuntime) -> std::result::Result<(), String> + Copy,
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
+    let name = feed.details().provider;
     let rt = session.runtime();
     let mut jobs = JoinSet::new();
     let mut tick = interval(Duration::from_millis(250));
@@ -218,7 +220,7 @@ pub(super) async fn run(
         let wake = tokio::select! {
             stopped=&mut stop=>{stopped?;break}
             line=lines.recv(),if input_open=>Wake::Input(line),
-            update=jobs.join_next(),if !jobs.is_empty()=>Wake::Data(update.ok_or("missing Lighter update")??),
+            update=jobs.join_next(),if !jobs.is_empty()=>Wake::Data(update.ok_or("missing provider update")??),
             _=tick.tick()=>Wake::Tick,
         };
         let now = Utc::now().timestamp_millis();
@@ -243,7 +245,10 @@ pub(super) async fn run(
             }
             Wake::Data(update) => match update {
                 Update::Candles { ms, target, bars } => {
-                    let frame = plan.frames.get_mut(&ms).ok_or("unknown Lighter interval")?;
+                    let frame = plan
+                        .frames
+                        .get_mut(&ms)
+                        .ok_or("unknown provider interval")?;
                     frame.busy = false;
                     match bars {
                         Ok(bars) => {
@@ -252,13 +257,13 @@ pub(super) async fn run(
                             frame.through = Some(target);
                             persist(rt)?;
                             emit(
-                                json!({"event":"lighter_history","timeframe":timeframe_ms(ms),"count":count,"through":target}),
+                                json!({"event":format!("{name}_history"),"timeframe":timeframe_ms(ms),"count":count,"through":target}),
                             )?;
                         }
                         Err(e) if e.is_retryable() => {
                             frame.retry_at = now + 5_000;
                             emit(
-                                json!({"event":"lighter_history_pending","timeframe":timeframe_ms(ms),"error":e.message()}),
+                                json!({"event":format!("{name}_history_pending"),"timeframe":timeframe_ms(ms),"error":e.message()}),
                             )?;
                         }
                         Err(e) => return Err(e.into()),
@@ -275,7 +280,7 @@ pub(super) async fn run(
                         Err(e) => {
                             funding_retry = now + 60_000;
                             emit(
-                                json!({"event":"lighter_funding_pending","time":at,"error":e.message()}),
+                                json!({"event":format!("{name}_funding_pending"),"time":at,"error":e.message()}),
                             )?;
                         }
                     }
@@ -302,7 +307,7 @@ pub(super) async fn run(
                 }
                 let Some((book, time)) = feed.latest_quote()? else {
                     if connected {
-                        emit(json!({"event":"lighter_book_unavailable"}))?;
+                        emit(json!({"event":format!("{name}_book_unavailable")}))?;
                         connected = false;
                     }
                     continue;
@@ -313,21 +318,21 @@ pub(super) async fn run(
                 }
                 if !connected {
                     emit(
-                        json!({"event":"lighter_connected","at":at,"reconnects":feed.details().reconnects}),
+                        json!({"event":format!("{name}_connected"),"at":at,"reconnects":feed.details().reconnects}),
                     )?;
                     connected = true;
                 }
                 let ready = plan.ready(now)?;
                 if ready && !warmed {
                     warmed = true;
-                    emit(json!({"event":"lighter_warmup_complete","at":now}))?;
+                    emit(json!({"event":format!("{name}_warmup_complete"),"at":now}))?;
                 }
                 let decision = plan.decision(now, at, rt.observation_time())?;
                 let review = rt.needs_wakeup() && last_book.is_none_or(|last| at - last >= 1000);
                 if decision.is_none() && !review {
                     continue;
                 }
-                let id = format!("lighter:book:{at}");
+                let id = format!("{name}:book:{at}");
                 if let Some(close) = decision {
                     let quote = PaperQuote {
                         bid: book.bid,
@@ -374,7 +379,7 @@ mod tests {
         }
         .unwrap();
         let (config, strategy) = start.build().unwrap();
-        Plan::new(&config, strategy.as_ref(), now).unwrap()
+        Plan::new(PaperSource::Lighter, &config, strategy.as_ref(), now).unwrap()
     }
 
     #[test]

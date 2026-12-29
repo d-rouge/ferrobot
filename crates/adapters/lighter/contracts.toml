@@ -1,0 +1,14 @@
+feature = "testnet-signing"
+bot_feature = "lighter-testnet"
+
+session = "bot:paper_cli::lighter_feed::tests::paper_session_is_bound_to_the_simulator_and_rejects_external_prices"
+paper = "bot:paper_cli::automatic::tests::startup_and_restart_never_trade_the_warmup_window"
+spot = false
+perpetual = "lib:history::tests::settlement_requires_the_requested_hour_and_signed_fraction"
+stream = "lib:stream::tests::resubscribes_after_gap_and_discards_old_levels"
+fills = "lib:account::tests::reconciles_fills_in_either_order_and_rejects_conflicting_replay"
+submission = "lib:signing::submission::tests::lost_or_uncorrelated_reply_is_ambiguous"
+protection = false
+cancel = false
+execution = false
+recovery = "bot-lib:lighter_testnet::tests::replay_blocks_reuse_and_waits_for_matching_terminal_fills"

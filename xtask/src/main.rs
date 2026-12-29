@@ -11,6 +11,7 @@
 
 //! `xtask`: repository tooling. Run via `cargo xtask <command>`.
 
+mod adapters;
 mod checks;
 mod compare;
 mod corpus;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
         "regen" => run_regen(),
         "roots" => finish(checks::run_roots()),
         "layers" => finish(checks::run_layers()),
+        "adapters" => finish(adapters::run()),
         "corpus" => run_corpus(),
         "ci" => run_ci(),
         "help" => {
@@ -66,9 +68,10 @@ fn print_help() {
     println!("  gap     Run the parity comparator (writes gap-report.json)");
     println!("  regen   Regenerate the engine + oracle traces from source");
     println!("  roots   Verify crate-root forbid/deny attributes");
+    println!("  adapters  Verify each adapter capability against named offline tests");
     println!("  layers  Verify dependency layering");
     println!("  corpus  Run the hostile-input sweep corpus");
-    println!("  ci      Run fmt, clippy, test, roots, layers");
+    println!("  ci      Run workspace checks, adapter contracts, corpus and parity");
     println!("  help    Show this help");
 }
 
@@ -235,6 +238,10 @@ fn run_ci() -> ExitCode {
             eprintln!("corpus: FAILED: {message}");
             failed = true;
         }
+    }
+    if let Err(msg) = adapters::run() {
+        eprintln!("adapters: {msg}");
+        failed = true;
     }
     if let Err(msg) = checks::run_layers() {
         eprintln!("layers: {msg}");

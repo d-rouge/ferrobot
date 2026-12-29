@@ -15,6 +15,13 @@ for configuration, limits, examples and recovery.
   Reject inconsistent simulator settings and unsupported capabilities.
 - [ ] Recheck live schemas, authentication, rate limits and testnet behavior
   against current official documentation before enabling exchange execution.
+- [x] Route paper sessions through the central [provider selection](../bin/roboperp-bot/src/providers.rs)
+  and expose the shared `PaperFeed` interface to the scheduler.
+- [x] Translate native account records to the [shared IOC checks](../crates/exchange-port/src/reconciliation.rs).
+  Preserve the testnet journal format and the signed transaction boundary.
+- [x] Register supported capabilities and exact tests in the
+  [adapter matrix](../crates/adapters/lighter/contracts.toml). The paper session
+  and signed IOC transport are separate from full venue execution.
 
 ## Public data and paper mode
 
@@ -66,9 +73,11 @@ for configuration, limits, examples and recovery.
 
 Run on the isolated staged sources on 2026-12-29.
 
-- [x] `cargo xtask ci` passed. The workspace reported 433 passed, 10 ignored
+- [x] `cargo xtask ci` passed. The workspace reported 437 passed, 10 ignored
   and zero failures. Formatting, Clippy, roots and layers passed. The corpus
   ran 19 cases. All 20 v1 oracle events matched with zero gap.
+- [x] `cargo xtask adapters` verified the Hyperliquid, Lighter and mock
+  matrices. CI also runs this check on every adapter crate.
 - [x] `cargo test -p lighter --features testnet-signing` passed 20 tests.
 - [x] `cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`
   passed both journal tests. Clippy passed for both optional features with

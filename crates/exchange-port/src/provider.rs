@@ -252,6 +252,15 @@ pub fn slippage_bps(
         .ok_or_else(|| input("slippage overflow"))
 }
 
+/// Extra observations for an automatic perpetual paper session. Polling a
+/// quote must never block the risk timer. Funding is settled, not predicted.
+#[async_trait]
+pub trait PaperFeed: Provider {
+    fn latest_quote(&self) -> Result<Option<(MarketQuote, Timestamp)>, ExchangeError>;
+    async fn settlement(&self) -> Result<(Timestamp, Decimal), ExchangeError>;
+    async fn settlement_at(&self, at: Timestamp) -> Result<Decimal, ExchangeError>;
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

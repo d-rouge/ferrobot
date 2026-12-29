@@ -17,6 +17,7 @@
 mod backtest;
 mod exchange_cli;
 mod paper_cli;
+mod providers;
 mod replay;
 mod risk_review;
 
@@ -35,22 +36,30 @@ fn main() -> ExitCode {
         };
     }
     let mode = flag_value(&args, "--mode").unwrap_or_else(|| "replay".to_string());
-    let providers = args
-        .iter()
-        .filter(|arg| arg.as_str() == "--provider")
-        .count();
-    if args.iter().any(|arg| arg == "--auto") && providers == 0 {
-        eprintln!("--auto requires --mode paper --provider lighter");
-        return ExitCode::FAILURE;
-    }
-    if args.iter().any(|arg| arg.starts_with("--provider="))
-        || (providers > 0
-            && (providers != 1
-                || mode != "paper"
-                || flag_value(&args, "--provider").as_deref() != Some("lighter")))
-    {
-        eprintln!("--provider is supported only as --mode paper --provider lighter");
-        return ExitCode::FAILURE;
+    match providers::select(&mode, &args) {
+        Ok(providers::Route::Paper(source)) => {
+            return match paper_cli::run(&args, source) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("paper runtime failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(providers::Route::Hyperliquid) => {
+            return match exchange_cli::run(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("exchange runtime failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(providers::Route::Local) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
     }
     match mode.as_str() {
         "replay" => match replay::run_replay() {
@@ -71,20 +80,6 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("backtest failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        "paper" => match paper_cli::run(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("paper runtime failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        "exchange" => match exchange_cli::run(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("exchange runtime failed: {error}");
                 ExitCode::FAILURE
             }
         },

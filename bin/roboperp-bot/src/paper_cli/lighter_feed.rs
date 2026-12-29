@@ -1,6 +1,6 @@
 //! Explicit NDJSON requests keep the paper session in charge of all decisions.
 use domain::model::{Timeframe, Timestamp};
-use exchange_port::Provider;
+use exchange_port::PaperFeed;
 use lighter::{LighterPaper, Network};
 use roboperp_bot::{
     paper_runtime::{PaperRuntime, PaperRuntimeConfig},
@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub(super) async fn bind(
+pub(crate) async fn bind(
     config: &PaperRuntimeConfig,
     runtime: &mut PaperRuntime,
 ) -> Result<LighterPaper> {
@@ -50,7 +50,7 @@ enum Request {
     Funding {},
 }
 
-async fn quote(provider: &LighterPaper) -> Result<(PaperQuote, i64)> {
+async fn quote(provider: &dyn PaperFeed) -> Result<(PaperQuote, i64)> {
     let (book, time) = provider.quote().await?;
     Ok((
         PaperQuote {
@@ -65,7 +65,7 @@ async fn quote(provider: &LighterPaper) -> Result<(PaperQuote, i64)> {
     ))
 }
 
-pub(super) async fn event(provider: &LighterPaper, line: &str) -> Result<PaperEvent> {
+pub(crate) async fn event(provider: &dyn PaperFeed, line: &str) -> Result<PaperEvent> {
     if let Ok(event) = serde_json::from_str::<PaperEvent>(line) {
         return match event {
             PaperEvent::Pause { .. } | PaperEvent::NextWakeup { .. } => Ok(event),
@@ -131,7 +131,7 @@ pub(super) async fn event(provider: &LighterPaper, line: &str) -> Result<PaperEv
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use exchange_port::{Market, Mode};
+    use exchange_port::{Market, Mode, Provider};
 
     #[tokio::test]
     async fn paper_session_is_bound_to_the_simulator_and_rejects_external_prices() {
@@ -151,7 +151,11 @@ mod tests {
         let simulator = runtime
             .bind_paper_market(market.info.min_order_size)
             .unwrap();
+        let fees = market.fees;
         let mut feed = market.paper(config.account, simulator).await.unwrap();
+        exchange_port::run_session_tests(&mut feed, Mode::Paper, "paper", fees)
+            .await
+            .unwrap();
         assert_eq!(feed.details().mode, Mode::Paper);
         assert_eq!(feed.execution().broker_name(), "paper");
         let original = feed.details().symbol;

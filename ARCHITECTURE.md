@@ -55,6 +55,7 @@ roboperp-engine/
 │   ├── telemetry/                # MongoDB client (bots, bot_events, heartbeat) + internal HTTP API
 │   └── adapters/                 # Broker-specific implementations
 │       ├── hyperliquid/          # Hyperliquid (hypersdk WebSocket-first transport + EIP-712 signing)
+│       ├── lighter/              # Perpetual data, paper sessions and optional testnet IOC
 │       └── mock-exchange/        # In-memory adapter for contract tests and E2E
 └── bin/
     └── roboperp-bot/             # Entrypoint: reads .env, instantiates adapter + engine
@@ -457,7 +458,8 @@ Production readiness is per provider, network and advertised market. All
 applicable gates below are mandatory. A missing testnet run is **unverified**,
 not a pass. Never use real funds for qualification.
 
-1. Implement `exchange_port::Provider` and run `run_provider_tests` against a
+1. Implement `exchange_port::Provider` and run `run_session_tests` for each
+   session mode. For dual-product execution run `run_provider_tests` against a
    local translation of **provider-v1**. The shared data in `contract_tests.rs`
    specifies HYPE/USDC cash, BTC perpetual, maker rebate, different taker
    rates, negative hourly funding and three 5-minute closes. Verify identity,
@@ -482,7 +484,7 @@ not a pass. Never use real funds for qualification.
 
 The separate `run_all_execution_tests` suite in `crates/exchange-port/src/contract_tests.rs` **submits and cancels orders**. Run it against a compatible isolated mock, never a production account. Its scenarios are:
 
-1. **Auth and account state** — credentials valid, `get_account_state()` coherent (`equity >= 0`), network actually Testnet/Mainnet (guards against accidental real-account sends).
+1. **Account state** — a successful `get_account_state()` returns nonnegative equity. The harness must enforce network and credential isolation before calling the suite.
 2. **Instrument normalization and precision** — valid `tick_size`/`step_size`, correct price/quantity rounding without venue precision errors.
 3. **Resting order lifecycle** — place a protective pair, verify visibility, cancel by venue and client ID, verify removal.
 4. **Idempotency and `client_order_id`** — the adapter associates the bot's `client_order_id` with the venue order, allowing tracking across disconnects.
@@ -636,6 +638,29 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 
 ## 14. Checklist for Adding a New Broker
 
+Start with the intended mode and product. For a paper-only milestone,
+implement the provider session and candle stream, inject a simulator and
+document the unavailable execution capabilities. For venue execution add
+the native execution client and qualify every supported operation.
+
+| Owner | Responsibility |
+| --- | --- |
+| `domain` and `exchange-port` | Normalized values, units, traits, error classes and reusable tests. Keep native JSON, signatures and endpoints in the adapter. |
+| `adapters/<broker>` | Decode wire data, bind account and market, manage connections, sign requests, track venue nonces, translate client IDs and report venue evidence. Return `Ambiguous` after an uncertain write. Never resubmit it blindly. |
+| `paper-venue` | Simulate fills, inventory and exits. Supply `PaperExecution` through the bot. |
+| `safety`, `risk-engine`, `strategies` | Decide whether to trade, sizing, protection requirements and safe recovery policy. |
+| `journal`, `capital` | Persist evidence, replay state and account for economic effects. An acknowledgement alone cannot create a fill. |
+| `roboperp-bot` | Construct the provider, inject dependencies, orchestrate persistence and reconcile venue evidence with pending intents. Keep CLI flags and process configuration here. |
+
+The [Lighter checklist](docs/LIGHTER-PLAN.md) tracks a partial implementation.
+Its account feed and signed IOC API are adapter-specific. The adapter maps a
+snapshot into [shared IOC reconciliation](crates/exchange-port/src/reconciliation.rs).
+Use one venue, network, account and instrument scope, match a unique client
+ID and supply deduplicated fills. Missing or active orders and incomplete
+coverage stay pending. Conflicts return `Ambiguous`. A terminal cancellation
+can settle with partial fills. The [testnet journal](bin/roboperp-bot/src/lighter_testnet.rs)
+owns the Lighter reservation format and persists the resulting evidence.
+
 ### 14.1 Create the adapter
 
 1. Add `crates/adapters/<broker>` to the [workspace](Cargo.toml) and register
@@ -653,6 +678,14 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
    reuse `PaperVenue` via `PaperExecution::market()` rather than importing the
    simulator into the adapter's runtime dependencies.
 
+4. For CLI integration register the mode in
+   [providers.rs](bin/roboperp-bot/src/providers.rs). Paper without a provider
+   uses input events. Exchange without a provider retains Hyperliquid.
+   Unknown explicit selections fail before authentication. Implement the
+   provider factory, interval validation and input decoding for each paper
+   source. Preserve its account namespace across restarts. A matrix entry
+   alone never enables a CLI route.
+
 ### 14.2 Required functions
 
 Implement every row. The session and execution client may be separate types.
@@ -666,13 +699,18 @@ the model permits, document it and reject incompatible requests before writing.
 | `Provider` | `pairs`, `select` | List active base/quote pairs, leverage cap and native protection support. Validate the complete symbol. Failed selection leaves the session unchanged; existing streams retain their symbol. |
 | `Provider` | `fees`, `carry` | Return account maker/taker fractions including rebates. Distinguish no carry, signed funding with interval, and overnight rate. Missing data is not zero. |
 | `Provider` | `quote`, `history` | Return a fresh, ordered two-sided book with executable depth and observation time. Return exactly the requested number of contiguous closed bars, oldest first, or an error. |
+| `PaperFeed` (automatic perpetual paper) | `latest_quote`, `settlement`, `settlement_at` | Return a fresh cached book without blocking the watchdog, the latest settled hourly rate and the rate at a specified boundary. The scheduler requests up to 500 closed candles per page. |
 | `MarketDataStream` | `subscribe_candles` | Deliver the requested symbol and timeframe only. Resubscribe and backfill missing closed bars without duplicates; stop the stream on an unresolved gap. |
 | `ExecutionClient` | `broker_name`, `get_instrument_info`, `prepare_market` | Identify the broker; expose tick, step, precision, minimums and leverage cap. Apply allowed leverage and return size precision. |
 | `ExecutionClient` | `available_usd`, `position_size`, `get_account_state`, `get_positions`, `account_snapshot` | Reconcile available funds, holds, positions, equity, margin and notional without double counting. Distinguish venue and journal evidence. |
 | `ExecutionClient` | `execute_ioc`, `order_fills`, `find_order_fills` | Respect price band, quantity precision, side and reduce-only. Preserve client IDs, aggregate partial fills and fees, and distinguish absent fills from incomplete evidence. |
-| `ExecutionClient` | `open_orders`, `place_protection`, `protective_fills` | Return resting orders, place stop then target, verify both legs and track their fills. A partial acknowledgement is not successful protection. |
+| `ExecutionClient` | `open_orders`, `place_protection_orders`, `protective_fills` | Return resting orders, place stop then target, verify both legs and track their fills. A partial acknowledgement is not successful protection. |
 | `ExecutionClient` | `funding_charges` | Return actual signed charges by settlement time, separate from the current indicative rate. Positive means paid. |
 | `ExecutionClient` | `cancel_order`, `cancel_by_client_order_ids`, `cancel_all_orders` | Respect venue ID, client IDs and symbol/account scope respectively. Verify residual orders and surface partial failures. |
+
+`ExecutionClient::place_protection` provides the two-leg convenience wrapper
+over `place_protection_orders`. Implement the latter for a stop with an
+optional target. Test both a stop alone and a complete pair.
 
 **Reuse, do not reimplement by default:** [`Provider`](crates/exchange-port/src/provider.rs)
 supplies `trade` (position direction, IOC, signed slippage), `set_leverage`
@@ -687,6 +725,21 @@ instead of submitting a perpetual reduce-only order.
 Use one integration binary with scenario modules. The [shared suites](crates/exchange-port/src/contract_tests.rs)
 are functions, **not automatically run for a new crate**. Call them from
 `#[tokio::test]` and propagate contract failures.
+
+| Scope | Shared check | Additional evidence |
+| --- | --- | --- |
+| Each paper or execution session | `run_session_tests(&mut provider, mode, broker, fees)` | Use the expected backend name and fee fractions from the fixture. Verify keyless paper routing with zero signed writes. |
+| Spot and perpetual execution | `run_provider_tests(&mut provider)` | Metadata, fees, carry and history using the fixture below. |
+| Single product | Session checks plus equivalent native tests for the supported fixture rows | Reject unsupported products explicitly. Do not invent listings. |
+| Order execution | `run_execution_contract(provider.execution(), &provider, symbol)` or `run_all_execution_tests(&client, symbol)` | Both write orders. Use a compatible isolated mock or map each scenario to a native test. |
+| Each transport and live product | Adapter-specific tests in steps 3 and 4 | Record local fault tests separately from authorized testnet results. |
+
+The session check runs before subscriptions. It verifies account, symbol,
+network, mode and execution backend stability, rejects foreign selection and
+subscription, checks fees and rejects zero history depth. See the [Lighter
+paper call](bin/roboperp-bot/src/paper_cli/lighter_feed.rs) and the
+[Hyperliquid execution fixture](crates/adapters/hyperliquid/tests/it/provider.rs).
+It does not prove that a stream delivers candles or an order executes.
 
 1. **Read-only provider contract.** Call `run_provider_tests(&mut provider)`
    in `Mode::Execution` against a local server, without live credentials.
@@ -724,7 +777,35 @@ are functions, **not automatically run for a new crate**. Call them from
    and orders; reconcile fills, fees and final state independently. Fail on
    residual orders or unexplained exposure. Document any sub-lot remainder.
 
-### 14.4 Qualification record
+### 14.4 Capability matrix and qualification record
+
+Every crate directly under `crates/adapters` needs a `contracts.toml` file.
+Copy the [Lighter](crates/adapters/lighter/contracts.toml) or
+[Hyperliquid](crates/adapters/hyperliquid/contracts.toml) example. Declare
+each of `session`, `paper`, `spot`, `perpetual`, `stream`, `fills`, `submission`,
+`protection`, `cancel`, `execution` and `recovery`. Use `false` for unavailable
+capabilities or `"target:fully::qualified::test_name"` for local evidence.
+Use only deterministic local tests. Never name a live test here.
+
+| Target | Test binary |
+| --- | --- |
+| `lib` | Adapter unit tests |
+| `it` | Adapter integration tests in `tests/it/main.rs` |
+| `bot` | Bot CLI tests |
+| `bot-lib` | Bot library tests |
+
+Optional `feature` and `bot_feature` select the Cargo feature for the
+adapter and bot targets respectively. Use `cargo xtask adapters` to validate
+all matrices and run their exact tests. `cargo xtask ci` invokes this check.
+Missing files, unknown or omitted capabilities, inconsistent declarations,
+ignored tests and zero matches fail the check. Each provider needs a session,
+stream and at least one product. Submission needs recovery evidence and
+execution needs submission, fills and cancellation. The in-memory mock has
+no provider session or remote write recovery requirement.
+
+These declarations identify representative tests. Review their assertions
+and the rest of the scenarios above before claiming coverage. A successful
+matrix does not qualify live trading or enable features at runtime.
 
 Run the local checks below with the actual package name. `cargo xtask ci`
 is the workspace gate, not a substitute for the ignored live tests.

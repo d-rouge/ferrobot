@@ -11,15 +11,19 @@
 
 //! Broker boundary traits, shared error taxonomy, and the contract test suite.
 //!
-//! This crate is the L1 layer: it defines the interface every broker adapter
-//! implements ([`ExecutionClient`], [`MarketDataStream`]), the shared
-//! [`ExchangeError`] taxonomy (retryable vs fatal), and the reusable contract
-//! test suite ([`contract_tests`]) that validates an adapter in-memory or on
-//! testnet (`ARCHITECTURE.md` §3, §11.1).
+//! Implement [`Provider`] and [`MarketDataStream`] for each session.
+//! Return a simulator via [`PaperExecution`] in paper mode or a native
+//! [`ExecutionClient`] in execution mode. Map venue failures to [`ExchangeError`].
+//!
+//! Start with [`run_session_tests`] for every mode. [`run_provider_tests`]
+//! adds the dual-product fixture. [`run_execution_contract`] accepts separate
+//! execution and stream implementations and **submits and cancels orders**.
+//! See `ARCHITECTURE.md` §14 for responsibilities, methods and qualification.
 
 pub mod contract_tests;
 mod error;
 mod provider;
+pub mod reconciliation;
 mod traits;
 
 /// Default tolerance (milliseconds) for venue-sourced timestamps that lead
@@ -36,7 +40,10 @@ pub fn valid_clock_skew_ms(max_clock_skew_ms: i64) -> bool {
     (0..=MAX_CLOCK_SKEW_LIMIT_MS).contains(&max_clock_skew_ms)
 }
 
-pub use contract_tests::{run_all_execution_tests, run_provider_tests, ContractTestError};
+pub use contract_tests::{
+    run_all_execution_tests, run_execution_contract, run_provider_tests, run_session_tests,
+    ContractTestError,
+};
 pub use error::ExchangeError;
 pub use provider::*;
 pub use traits::{ExecutionClient, MarketDataStream};

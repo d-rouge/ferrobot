@@ -8,7 +8,8 @@
 //! behavior exercise the normal entrypoint.
 
 mod automatic;
-mod lighter_feed;
+pub(crate) mod lighter_feed;
+use crate::providers::PaperSource;
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -157,11 +158,13 @@ fn settings_snapshot(config: &PaperRuntimeConfig) -> serde_json::Value {
     })
 }
 
-async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let use_lighter = flag_value(args, "--provider").as_deref() == Some("lighter");
+async fn run_async(
+    args: &[String],
+    source: Option<PaperSource>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let automatic = args.iter().any(|arg| arg == "--auto");
     let mut plan = None;
-    let mut provider = None;
+    let mut provider: Option<Arc<dyn exchange_port::PaperFeed>> = None;
     let mut live_result = Ok(());
     let state_path = flag_value(args, "--state").map(PathBuf::from);
     let listen_addr = flag_value(args, "--listen").unwrap_or_else(|| {
@@ -173,8 +176,8 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(_) => return Err("paper --clock must be monotonic or event".into()),
     };
     let advance_while_idle = matches!(clock, CliClock::Monotonic(_));
-    if automatic && (!use_lighter || !advance_while_idle) {
-        return Err("--auto requires --provider lighter and the monotonic clock".into());
+    if automatic && (source.is_none() || !advance_while_idle) {
+        return Err("--auto requires a paper provider and the monotonic clock".into());
     }
     let persist = |runtime: &PaperRuntime| save_state(runtime, &state_path);
     let (input, mut lines) = tokio::sync::mpsc::channel(32);
@@ -230,7 +233,10 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let event: PaperEvent = if let Some(feed) = &provider {
-            lighter_feed::event(feed, line).await?
+            source
+                .ok_or("missing paper source")?
+                .event(feed.as_ref(), line)
+                .await?
         } else {
             serde_json::from_str(line)
                 .map_err(|error| format!("paper event on line {}: {error}", index + 1))?
@@ -238,23 +244,24 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let response = match event {
             PaperEvent::Start(start) => {
                 let (mut config, strategy) = start.build()?;
-                if use_lighter {
-                    config.account = format!("lighter:{}", config.account);
+                if let Some(source) = source {
+                    config.account = format!("{}:{}", source.name(), config.account);
                 }
                 if automatic {
                     plan = Some(automatic::Plan::new(
+                        source.ok_or("missing automatic source")?,
                         &config,
                         strategy.as_ref(),
                         chrono::Utc::now().timestamp_millis(),
                     )?);
                 }
                 let mut loaded = load_state(&config, &state_path)?;
-                if use_lighter {
-                    provider = Some(lighter_feed::bind(&config, &mut loaded).await?);
+                if let Some(source) = source {
+                    provider = Some(source.bind(&config, &mut loaded).await?);
                 }
                 let mut settings = settings_snapshot(&config);
-                if let (Some(_), Some(fields)) = (&provider, settings.as_object_mut()) {
-                    fields.insert("provider".into(), "lighter".into());
+                if let (Some(source), Some(fields)) = (source, settings.as_object_mut()) {
+                    fields.insert("provider".into(), source.name().into());
                 }
                 let audit = if std::env::var_os("ROBOPER_AUDIT_DIR").is_some()
                     || std::env::var_os("MONGODB_URI").is_some()
@@ -315,7 +322,7 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let active = session.as_ref().ok_or("missing paper session")?;
             live_result = automatic::run(
                 plan,
-                Arc::new(feed),
+                feed,
                 active,
                 &mut clock,
                 &mut lines,
@@ -349,9 +356,9 @@ async fn run_async(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     live_result
 }
 
-pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: &[String], source: Option<PaperSource>) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(run_async(args))
+    runtime.block_on(run_async(args, source))
 }

@@ -70,7 +70,70 @@ pub const HISTORY_END: Timestamp = Timestamp(1_710_000_000_000);
 pub const HISTORY_STEP: u64 = 300_000;
 pub const HISTORY_CLOSES: [u32; 3] = [101, 99, 100];
 
-/// Read-only contract against a local fixture; deliberately never submits orders.
+/// Shared read-only checks for a selected session, including single-market
+/// paper adapters. Use fixture fees and the expected execution backend name.
+/// Run before opening any streams. Selection may read venue metadata.
+pub async fn run_session_tests(
+    provider: &mut dyn Provider,
+    mode: Mode,
+    broker: &str,
+    fees: Fees,
+) -> Result<(), ContractTestError> {
+    let original = provider.details();
+    check(
+        !original.provider.is_empty()
+            && !original.account.is_empty()
+            && !original.symbol.market.is_empty()
+            && !original.symbol.product.is_empty()
+            && !original.symbol.network.is_empty()
+            && original.mode == mode
+            && !broker.is_empty(),
+        "incomplete session identity or wrong mode",
+    )?;
+    let check_binding = |session: &dyn Provider| {
+        let current = session.details();
+        check(
+            current.provider == original.provider
+                && current.account == original.account
+                && current.symbol == original.symbol
+                && current.mode == mode
+                && session.execution().broker_name() == broker,
+            "session identity or execution backend changed",
+        )
+    };
+    check_binding(provider)?;
+    provider
+        .select(&original.symbol)
+        .await
+        .map_err(|e| exchange_err("select current symbol", e))?;
+    check_binding(provider)?;
+    let mut foreign = original.symbol.clone();
+    foreign.network.push_str("-other");
+    check(
+        provider.select(&foreign).await.is_err(),
+        "accepted foreign network",
+    )?;
+    check_binding(provider)?;
+    let timeframe = Timeframe("5m".into());
+    check(
+        provider
+            .subscribe_candles(&foreign, timeframe.clone())
+            .await
+            .is_err(),
+        "subscribed to a foreign network",
+    )?;
+    check(
+        provider.history(timeframe, 0, HISTORY_END).await.is_err(),
+        "zero depth accepted",
+    )?;
+    check(
+        provider.fees().await.map_err(|e| exchange_err("fees", e))? == fees,
+        "wrong session fees",
+    )?;
+    check_binding(provider)
+}
+
+/// Read-only spot + perpetual execution fixture. See also [`run_session_tests`].
 pub async fn run_provider_tests(provider: &mut dyn Provider) -> Result<(), ContractTestError> {
     let original = provider.details();
     check(
@@ -175,13 +238,27 @@ pub async fn run_all_execution_tests<C>(client: &C, symbol: Symbol) -> Result<()
 where
     C: ExecutionClient + MarketDataStream + ?Sized,
 {
+    run_execution_contract(client, client, symbol).await
+}
+
+/// Same seven scenarios with separate execution and data implementations.
+/// This submits and cancels orders. Use an isolated simulator or authorized testnet.
+pub async fn run_execution_contract<C, S>(
+    client: &C,
+    stream: &S,
+    symbol: Symbol,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+    S: MarketDataStream + ?Sized,
+{
     test_auth_and_account_state(client, &symbol).await?;
     test_instrument_precision(client, &symbol).await?;
     test_client_order_id_association(client, &symbol).await?;
     test_order_lifecycle(client, &symbol).await?;
     test_market_order_and_position_sync(client, &symbol).await?;
     test_emergency_stop(client, &symbol).await?;
-    test_market_data_subscription(client, &symbol).await?;
+    test_market_data_subscription(stream, &symbol).await?;
     Ok(())
 }
 
@@ -522,7 +599,7 @@ async fn test_market_data_subscription<C>(
     symbol: &Symbol,
 ) -> Result<(), ContractTestError>
 where
-    C: ExecutionClient + MarketDataStream + ?Sized,
+    C: MarketDataStream + ?Sized,
 {
     let _receiver = client
         .subscribe_candles(symbol, Timeframe("5m".to_string()))

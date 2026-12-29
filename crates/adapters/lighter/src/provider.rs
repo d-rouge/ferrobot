@@ -203,3 +203,18 @@ impl MarketDataStream for LighterPaper {
         Ok(rx)
     }
 }
+
+#[async_trait]
+impl exchange_port::PaperFeed for LighterPaper {
+    fn latest_quote(&self) -> Result<Option<Quote>, Error> {
+        LighterPaper::latest_quote(self)
+    }
+
+    async fn settlement(&self) -> Result<(Timestamp, Decimal), Error> {
+        LighterPaper::settlement(self).await
+    }
+
+    async fn settlement_at(&self, at: Timestamp) -> Result<Decimal, Error> {
+        LighterPaper::settlement_at(self, at).await
+    }
+}

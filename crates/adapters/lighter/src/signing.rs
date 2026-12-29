@@ -52,6 +52,53 @@ pub struct SubmissionRecord {
     pub hash: String,
 }
 
+impl SubmissionRecord {
+    /// Translate a single testnet account generation into the common IOC contract.
+    pub fn reconcile(
+        &self,
+        view: &crate::account::AccountView,
+    ) -> Result<Option<exchange_port::reconciliation::Settlement>, Error> {
+        use crate::account::Status;
+        use exchange_port::reconciliation as port;
+        let intent = port::Intent {
+            scope: ("testnet", "perp", self.account, self.market_id),
+            client: self.client_index,
+            side: if self.is_sell {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+            quantity: self.quantity,
+            reduce_only: self.reduce_only,
+        };
+        let scope = (
+            view.symbol.network.as_str(),
+            view.symbol.product.as_str(),
+            view.account_index,
+            view.market_id,
+        );
+        let orders = view.orders.values().map(|o| port::Order {
+            id: o.id,
+            client: o.client_index,
+            side: o.side,
+            reduce_only: o.reduce_only,
+            filled: o.filled,
+            status: match o.status {
+                Status::Open | Status::Pending => port::Status::Active,
+                Status::Filled => port::Status::Filled,
+                Status::Canceled => port::Status::Canceled,
+            },
+        });
+        let trades = view.fills.values().map(|t| port::Trade {
+            order_id: t.order_id,
+            id: t.trade_id,
+            side: t.side,
+            quantity: t.quantity,
+        });
+        port::reconcile(intent, scope, orders, trades)
+    }
+}
+
 #[derive(Default)]
 struct Counter {
     next: Option<u64>,

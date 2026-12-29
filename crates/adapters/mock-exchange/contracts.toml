@@ -1,0 +1,11 @@
+session = false
+paper = false
+spot = false
+perpetual = "lib:tests::funding_charges_are_filtered_by_window"
+stream = "lib:tests::market_data_delivers_pushed_candles"
+fills = "lib:tests::reduce_only_realizes_long_pnl"
+submission = "lib:tests::ioc_buys_the_ask_and_sells_the_bid"
+protection = "lib:tests::passes_the_shared_contract_suite"
+cancel = "lib:tests::emergency_stop_clears_every_symbol_when_unscoped"
+execution = "lib:tests::passes_the_shared_contract_suite"
+recovery = false

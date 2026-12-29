@@ -148,6 +148,17 @@ async fn provider_v1_contract_and_incomplete_history() {
             vec![first, middle],
         ])
         .await;
+    exchange_port::run_session_tests(
+        &mut provider,
+        Mode::Execution,
+        "hyperliquid",
+        exchange_port::Fees {
+            maker: Decimal::new(-1, 5),
+            taker: Decimal::new(45, 5),
+        },
+    )
+    .await
+    .unwrap();
     run_provider_tests(&mut provider).await.unwrap();
     for depth in [2, 3, 2, 5001] {
         assert!(provider
