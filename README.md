@@ -4,6 +4,9 @@ The Rust **Execution Plane** for a trading bot. The [per-bot risk policy](RISK-P
 defines current risk behavior. The reproducible replay in `ARCHITECTURE.md` §15
 checks historical execution behavior against the NestJS SampleBot baseline.
 
+See the [Lighter guide](crates/adapters/lighter/README.md) for paper trading
+and the experimental guarded testnet CLI. Live testnet qualification is pending.
+
 This Cargo workspace has three main project documents.
 
 - `ARCHITECTURE.md` — architecture, safety invariants, paper model, and the

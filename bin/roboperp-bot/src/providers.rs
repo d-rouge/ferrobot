@@ -17,6 +17,8 @@ pub enum PaperSource {
 pub enum Route {
     Paper(Option<PaperSource>),
     Hyperliquid,
+    #[cfg(feature = "lighter-testnet")]
+    LighterTestnet,
     Local,
 }
 
@@ -32,6 +34,8 @@ pub fn select(mode: &str, args: &[String]) -> Result<Route, &'static str> {
     let route = match (mode, named.as_deref()) {
         ("paper", None) => Route::Paper(None),
         ("paper", Some("lighter")) => Route::Paper(Some(PaperSource::Lighter)),
+        #[cfg(feature = "lighter-testnet")]
+        ("exchange", Some("lighter")) if count("--testnet") == 1 => Route::LighterTestnet,
         ("exchange", None) => Route::Hyperliquid,
         (_, None) => Route::Local,
         _ => return Err("unsupported provider for this mode"),
@@ -111,6 +115,13 @@ mod tests {
         ] {
             assert!(choose("paper", args).is_err());
         }
+        #[cfg(feature = "lighter-testnet")]
+        assert_eq!(
+            choose("exchange", "--provider lighter --testnet"),
+            Ok(Route::LighterTestnet)
+        );
+        #[cfg(not(feature = "lighter-testnet"))]
+        assert!(choose("exchange", "--provider lighter --testnet").is_err());
         for mode in ["exchange", "replay", "lab"] {
             assert!(choose(mode, "--provider lighter").is_err());
         }

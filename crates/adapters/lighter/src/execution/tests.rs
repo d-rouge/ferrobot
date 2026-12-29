@@ -234,3 +234,181 @@ async fn ioc_remains_pending_until_costs_are_known() {
     assert!(session.settle(&v).unwrap());
     assert!(session.journal.pending().is_none());
 }
+
+#[test]
+fn renewal_needs_matching_position_and_complete_fill_evidence() {
+    let (mut v, pair) = closed();
+    v.position = Some(account::Position {
+        signed_size: Decimal::from(3),
+        average_entry: Decimal::from(100),
+        unrealized_pnl: Decimal::ZERO,
+    });
+    v.fills.clear();
+    let stop = v.orders.get_mut(&1).unwrap();
+    stop.status = Status::Open;
+    stop.remaining = Decimal::from(3);
+    stop.filled = Decimal::ZERO;
+    let trigger = stop.trigger.as_mut().unwrap();
+    trigger.waiting_for_mark = true;
+    trigger.expiry = Timestamp(50_000);
+    let due = |v: &AccountView, at| evidence::renewal_due(v, &pair, Decimal::from(3), at);
+    assert!(!due(&v, 40_000).unwrap());
+    assert!(due(&v, 50_000).unwrap());
+    v.orders.get_mut(&2).unwrap().remaining = Decimal::from(4);
+    assert!(due(&v, 40_000).unwrap());
+    v.orders.get_mut(&2).unwrap().filled = Decimal::ONE;
+    assert!(due(&v, 40_000).is_err());
+    v.position = None;
+    assert!(due(&v, 40_000).is_err());
+}
+
+#[test]
+fn submission_rechecks_quote_and_rounds_triggers_toward_tighter_stops() {
+    let client = offline(market(), None).unwrap();
+    let symbol = &client.market().pair.symbol;
+    let raw = Decimal::new(100_005, 3);
+    let long = client.trigger_price(symbol, Direction::Long, raw).unwrap();
+    let short = client.trigger_price(symbol, Direction::Short, raw).unwrap();
+    assert!(long >= raw && short <= raw);
+    assert_eq!(long - short, client.market().info.tick_size);
+    let at = Timestamp(20_000);
+    assert!(fresh(at, at.0).is_ok());
+    assert!(fresh(at, at.0 + 5001).is_err());
+    assert!(fresh(at, 0).is_err());
+}
+
+#[test]
+fn non_execution_proof_requires_complete_history_and_unused_nonce() {
+    use crate::account::History;
+    let record = SubmissionRecord {
+        operation: Operation::Ioc,
+        is_sell: false,
+        quantity: Decimal::ONE,
+        reduce_only: false,
+        account: 7,
+        api_key_index: 4,
+        market_id: 1,
+        client_index: 42,
+        expires_at_ms: 1000,
+        nonce: 9,
+        hash: "proof".into(),
+    };
+    let mut v = view();
+    assert!(!record.proves_not_executed(&v, 9).unwrap());
+    v.history = Some(History {
+        order_pages: 1,
+        trade_pages: 1,
+        orders_exhausted: true,
+        trades_exhausted: true,
+        unresolved_orders: Default::default(),
+    });
+    assert!(record.proves_not_executed(&v, 9).unwrap());
+    assert!(!record.proves_not_executed(&v, 10).unwrap());
+    assert!(record.proves_not_executed(&v, 8).is_err());
+    v.history.as_mut().unwrap().trades_exhausted = false;
+    assert!(!record.proves_not_executed(&v, 9).unwrap());
+    v.history.as_mut().unwrap().trades_exhausted = true;
+    v.history.as_mut().unwrap().unresolved_orders.insert(99);
+    assert!(!record.proves_not_executed(&v, 9).unwrap());
+    v.history.as_mut().unwrap().unresolved_orders.clear();
+    v.orders.insert(
+        5,
+        Order {
+            trigger: None,
+            id: 5,
+            client_index: Some(42),
+            side: OrderSide::Buy,
+            reduce_only: false,
+            status: Status::Canceled,
+            remaining: Decimal::ZERO,
+            filled: Decimal::ZERO,
+            updated_at: Timestamp(10),
+        },
+    );
+    assert!(!record.proves_not_executed(&v, 9).unwrap());
+    v.orders.clear();
+    v.fills.insert(
+        8,
+        account::Fill {
+            fee: Some(Decimal::ZERO),
+            realized_pnl: Some(Decimal::ZERO),
+            trade_id: 8,
+            order_id: 77,
+            side: OrderSide::Buy,
+            quantity: Decimal::ONE,
+            price: Decimal::ONE,
+            at: Timestamp(10),
+        },
+    );
+    assert!(!record.proves_not_executed(&v, 9).unwrap());
+    let mut cancel = record.clone();
+    cancel.operation = Operation::Cancel { order_id: 77 };
+    cancel.client_index = 0;
+    assert!(cancel.proves_not_executed(&v, 9).unwrap());
+    v.account_index = 8;
+    assert!(record.proves_not_executed(&v, 9).is_err());
+}
+
+#[test]
+fn protection_monitor_supervision_surfaces_partial_expiry_and_sibling_cleanup() {
+    use crate::account::Position;
+    let (mut v, pair) = closed();
+    v.position = Some(Position {
+        signed_size: Decimal::from(3),
+        average_entry: Decimal::from(100),
+        unrealized_pnl: Decimal::ZERO,
+    });
+    v.fills.clear();
+    for id in [1, 2] {
+        let order = v.orders.get_mut(&id).unwrap();
+        order.status = Status::Open;
+        order.remaining = Decimal::from(3);
+        order.filled = Decimal::ZERO;
+        let trigger = order.trigger.as_mut().unwrap();
+        trigger.waiting_for_mark = true;
+        trigger.expiry = Timestamp(50_000);
+    }
+    let step = |v: &AccountView, at| evidence::monitor_step(v, &pair, Decimal::from(3), at);
+    assert_eq!(step(&v, 40_000).unwrap(), evidence::MonitorStep::Wait);
+    assert_eq!(
+        step(&v, 50_000).unwrap(),
+        evidence::MonitorStep::Expired {
+            client_order_id: pair.stop.clone()
+        }
+    );
+
+    let stop = v.orders.get_mut(&1).unwrap();
+    stop.filled = Decimal::ONE;
+    stop.remaining = Decimal::from(2);
+    stop.status = Status::Open;
+    v.fills.insert(
+        5,
+        account::Fill {
+            fee: Some(Decimal::ZERO),
+            realized_pnl: Some(Decimal::ZERO),
+            trade_id: 5,
+            order_id: 1,
+            side: OrderSide::Sell,
+            quantity: Decimal::ONE,
+            price: Decimal::from(99),
+            at: Timestamp(5),
+        },
+    );
+    v.position.as_mut().unwrap().signed_size = Decimal::from(2);
+    assert_eq!(
+        step(&v, 40_000).unwrap(),
+        evidence::MonitorStep::PartialExit(Decimal::from(2))
+    );
+    let stop = v.orders.get_mut(&1).unwrap();
+    stop.filled = Decimal::from(3);
+    stop.remaining = Decimal::ZERO;
+    stop.status = Status::Filled;
+    v.fills.get_mut(&5).unwrap().quantity = Decimal::from(3);
+    v.position = None;
+    assert_eq!(
+        step(&v, 40_000).unwrap(),
+        evidence::MonitorStep::CleanupSibling(2)
+    );
+    v.orders.get_mut(&2).unwrap().status = Status::Canceled;
+    assert_eq!(step(&v, 40_000).unwrap(), evidence::MonitorStep::Closed);
+}

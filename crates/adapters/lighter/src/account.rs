@@ -6,6 +6,7 @@ mod funding;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests;
+mod transfers;
 mod wire;
 pub use backfill::History;
 
@@ -37,6 +38,7 @@ const CHANNELS: [&str; 5] = [
 
 /// A pre-generated token. The expiry is Unix time in milliseconds.
 /// No signing key is needed. A rejected or expired token must be replaced.
+#[derive(Clone)]
 pub struct ReadToken {
     secret: SecretString,
     expires_at: Timestamp,
@@ -203,9 +205,24 @@ pub struct AccountFeed {
 
 impl Perpetual {
     pub fn account_feed(&self, account_index: u64, token: ReadToken) -> AccountFeed {
+        self.account_feed_at(
+            account_index,
+            token,
+            self.network.stream_url(),
+            self.network.rest_base(),
+        )
+    }
+
+    pub(crate) fn account_feed_at(
+        &self,
+        account_index: u64,
+        token: ReadToken,
+        url: String,
+        rest: String,
+    ) -> AccountFeed {
         AccountFeed {
-            url: format!("wss://{}/stream", self.network.host()),
-            rest: format!("https://{}/api/v1/", self.network.host()),
+            url,
+            rest,
             history_requested: false,
             outstanding: BTreeSet::new(),
             account: account_index,

@@ -198,3 +198,139 @@ pub(super) fn sibling(view: &AccountView, pair: &ProtectionOrderIds) -> Result<O
     }
     Ok(None)
 }
+
+/// Replace a known expiring or oversized bracket only against confirmed
+/// remaining exposure. Missing legs and in-flight fills need reconciliation.
+pub(super) fn renewal_due(
+    view: &AccountView,
+    ids: &ProtectionOrderIds,
+    quantity: Decimal,
+    horizon: u64,
+) -> Result<bool, Error> {
+    let size = view.position.as_ref().ok_or_else(unknown)?.signed_size;
+    if size.abs() != quantity || quantity <= Decimal::ZERO {
+        return Err(unknown());
+    }
+    let mut due = false;
+    for (id, kind) in [
+        (Some(&ids.stop), "stop-loss"),
+        (ids.target.as_ref(), "take-profit"),
+    ] {
+        let Some(id) = id else { continue };
+        let leg = order(view, index(id)?)?;
+        let trigger = leg.trigger.as_ref().ok_or_else(unknown)?;
+        if trigger.kind != kind
+            || !leg.reduce_only
+            || (leg.side == OrderSide::Sell) != (size > Decimal::ZERO)
+            || view.coverage(leg.id)? != Coverage::Matched
+            || leg.status == Status::Pending
+            || leg.status == Status::Filled
+        {
+            return Err(unknown());
+        }
+        due |= leg.status == Status::Canceled
+            || trigger.expiry.0 <= horizon
+            || leg.remaining != quantity
+            || !leg.filled.is_zero();
+    }
+    Ok(due)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MonitorStep {
+    Wait,
+    Closed,
+    CleanupSibling(u64),
+    PartialExit(Decimal),
+    Expired { client_order_id: ClientOrderId },
+}
+
+/// One view interpretation for a protected position. Only a complete,
+/// matching pair advances; partial fills, expiry and lost legs are explicit
+/// outcomes so a supervisor can replace protection instead of waiting forever.
+pub(super) fn monitor_step(
+    view: &AccountView,
+    pair: &ProtectionOrderIds,
+    expected_quantity: Decimal,
+    clock: u64,
+) -> Result<MonitorStep, Error> {
+    let target = pair.target.as_ref().ok_or_else(unknown)?;
+    let stop = order(view, index(&pair.stop)?)?;
+    let take = order(view, index(target)?)?;
+    if expected_quantity <= Decimal::ZERO
+        || stop.id == take.id
+        || stop.client_index == take.client_index
+        || stop.side != take.side
+        || !stop.reduce_only
+        || !take.reduce_only
+        || stop.trigger.as_ref().is_none_or(|t| t.kind != "stop-loss")
+        || take
+            .trigger
+            .as_ref()
+            .is_none_or(|t| t.kind != "take-profit")
+    {
+        return Err(unknown());
+    }
+    let has_fills = stop.filled > Decimal::ZERO
+        || take.filled > Decimal::ZERO
+        || stop.status == Status::Filled
+        || take.status == Status::Filled;
+    if has_fills {
+        if view.coverage(stop.id)? != Coverage::Matched
+            || view.coverage(take.id)? != Coverage::Matched
+        {
+            return Err(unknown());
+        }
+        if let Some(size) = view.position.as_ref().map(|p| p.signed_size) {
+            let filled = stop.filled.checked_add(take.filled).ok_or_else(overflow)?;
+            let remaining = size.abs();
+            if size.is_zero()
+                || remaining >= expected_quantity
+                || (stop.filled > Decimal::ZERO && take.filled > Decimal::ZERO)
+                || expected_quantity
+                    .checked_sub(remaining)
+                    .is_none_or(|reduced| reduced != filled)
+            {
+                return Err(unknown());
+            }
+            return Ok(MonitorStep::PartialExit(remaining));
+        }
+        if let Some(id) = sibling(view, pair)? {
+            return Ok(MonitorStep::CleanupSibling(id));
+        }
+        if !stop.status.active() && !take.status.active() {
+            return Ok(MonitorStep::Closed);
+        }
+        return Err(unknown());
+    }
+    let Some(position) = &view.position else {
+        if !stop.status.active() && !take.status.active() {
+            return Ok(MonitorStep::Closed);
+        }
+        return Err(unknown());
+    };
+    let size = position.signed_size;
+    if size.abs() != expected_quantity {
+        return Err(unknown());
+    }
+    for leg in [stop, take] {
+        if leg.status != Status::Open
+            || !leg.filled.is_zero()
+            || leg.remaining != expected_quantity
+            || (leg.side == OrderSide::Sell) != (size > Decimal::ZERO)
+            || view.coverage(leg.id)? != Coverage::Matched
+        {
+            return Err(unknown());
+        }
+        let trigger = leg.trigger.as_ref().ok_or_else(unknown)?;
+        if trigger.expiry.0 <= clock {
+            let client_order_id =
+                ClientOrderId::new(leg.client_index.ok_or_else(unknown)?.to_string());
+            return Ok(MonitorStep::Expired { client_order_id });
+        }
+        if !trigger.waiting_for_mark {
+            return Err(unknown());
+        }
+    }
+    Ok(MonitorStep::Wait)
+}

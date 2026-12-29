@@ -46,7 +46,7 @@ impl SignedTransaction {
         Ok(())
     }
 
-    pub(super) async fn submit_to(
+    pub(crate) async fn submit_to(
         self,
         url: &str,
         reserve: impl FnOnce(&SubmissionRecord) -> Result<(), Error>,

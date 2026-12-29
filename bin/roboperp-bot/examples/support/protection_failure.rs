@@ -24,6 +24,18 @@ fn rejection() -> ExchangeError {
 
 #[async_trait]
 impl QualificationVenue for RejectProtection<'_> {
+    fn broker(&self) -> &'static str {
+        self.0.broker()
+    }
+    fn scoped_symbol(
+        &self,
+        scope: &roboperp_bot::qualification::QualificationScope<'_>,
+    ) -> Result<Symbol, String> {
+        self.0.scoped_symbol(scope)
+    }
+    fn client_order_id(&self, intent: &str) -> String {
+        self.0.client_order_id(intent)
+    }
     async fn position_size(&self, symbol: &Symbol) -> Result<Decimal, ExchangeError> {
         QualificationVenue::position_size(self.0, symbol).await
     }

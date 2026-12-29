@@ -42,6 +42,21 @@ const ENTRY_INTERVAL: i64 = 900_000;
 const PROTECTION_INTERVAL: i64 = 300_000;
 const MIDNIGHT: i64 = 1_800_057_600_000;
 
+#[cfg(feature = "lighter-testnet")]
+#[test]
+fn lighter_cli_rejects_conflicting_deployment_before_loading_credentials() {
+    for (name, value) in [("BROKER", "hyperliquid"), ("LIGHTER_NETWORK", "mainnet")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
+            .env_clear()
+            .env(name, value)
+            .args(["--mode", "exchange", "--provider", "lighter", "--testnet"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(name));
+    }
+}
+
 #[test]
 fn exchange_policy_rejects_higher_venue_fees_and_adapter_slippage() {
     use exchange_port::Fees;
@@ -2612,6 +2627,7 @@ mod qualification_mocks {
         pub withhold_reduction_fill: bool,
         pub protective_fills: Vec<domain::model::ProtectiveFill>,
         pub funding: Vec<domain::model::FundingCharge>,
+        pub renew_and_disconnect: bool,
         pub reject_protection: bool,
         pub foreign_order_on_entry: bool,
         pub log: Arc<SharedLog>,
@@ -2647,6 +2663,7 @@ mod qualification_mocks {
                     withhold_reduction_fill: false,
                     protective_fills: Vec::new(),
                     funding: Vec::new(),
+                    renew_and_disconnect: false,
                     reject_protection: false,
                     foreign_order_on_entry: false,
                     log,
@@ -2670,6 +2687,22 @@ mod qualification_mocks {
 
     #[async_trait]
     impl QualificationVenue for MockVenue {
+        fn broker(&self) -> &'static str {
+            "mock-exchange"
+        }
+        fn scoped_symbol(&self, scope: &QualificationScope<'_>) -> Result<Symbol, String> {
+            Ok(Symbol::from(scope.market))
+        }
+        fn client_order_id(&self, intent: &str) -> String {
+            hyperliquid::client_order_id(intent)
+        }
+        async fn renewal_due(
+            &self,
+            _: &domain::model::ProtectionOrderIds,
+            _: Decimal,
+        ) -> Result<bool, ExchangeError> {
+            Ok(self.state.lock().unwrap().renew_and_disconnect)
+        }
         fn qualification_kind(&self) -> QualificationOutcomeKind {
             QualificationOutcomeKind::Simulated
         }
@@ -3034,6 +3067,10 @@ mod qualification_mocks {
                     trigger_price: Some(price),
                     is_position_tpsl: true,
                 });
+            }
+            if state.renew_and_disconnect {
+                state.renew_and_disconnect = false;
+                state.fail_orders = true;
             }
             Ok(domain::model::ProtectionOrderIds {
                 stop: stop_id,
@@ -4024,6 +4061,81 @@ mod qualification_mocks {
             operator_paused: None,
         };
         run_exchange_entry(venue, persistence, clock, scope, &mut tracker, &entry).await
+    }
+
+    #[tokio::test]
+    async fn expiry_renewal_survives_lost_confirmation_without_duplicate_orders() {
+        use roboperp_bot::qualification::maintain_exchange;
+        let log = Arc::new(SharedLog::default());
+        let venue = MockVenue::new(log.clone());
+        let persistence = MockPersistence {
+            log,
+            checkpoint: Mutex::new(None),
+            daily_start_equity: Mutex::new(None),
+        };
+        let scope = scope("owner");
+        let mut signal = paper_signal(NOW - ENTRY_INTERVAL, NOW);
+        signal.take_profit = Some(risk_engine::TakeProfit::RiskMultiple(2.0));
+        let config = risk_config();
+        let clock = TestClock::fixed(NOW);
+        guarded_entry(
+            &venue,
+            &persistence,
+            &clock,
+            &scope,
+            &signal,
+            &config,
+            risk_engine::AccountRiskLimits {
+                max_notional_usd: 1000.0,
+                max_margin_utilization: 1.0,
+                max_open_positions: 1,
+                max_daily_loss_pct: 0.05,
+            },
+        )
+        .await
+        .unwrap();
+        let original = {
+            let mut observed = venue.state.lock().unwrap();
+            observed.renew_and_disconnect = true;
+            observed.orders.clone()
+        };
+        let maintain = || {
+            maintain_exchange(
+                &venue,
+                &persistence,
+                &clock,
+                &scope,
+                &config,
+                Decimal::from(1000),
+                true,
+            )
+        };
+        assert!(maintain().await.is_err());
+        let replacements = {
+            let mut observed = venue.state.lock().unwrap();
+            observed.fail_orders = false;
+            assert!(original.iter().all(|o| observed.orders.contains(o)));
+            observed
+                .orders
+                .iter()
+                .filter(|o| !original.contains(o))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(replacements.len(), original.len());
+        assert!(!replacements.is_empty());
+        maintain().await.unwrap();
+        maintain().await.unwrap();
+        let observed = venue.state.lock().unwrap();
+        assert_eq!(observed.orders, replacements);
+        assert_eq!(
+            observed
+                .mutations
+                .iter()
+                .filter(|op| op.starts_with("protect:"))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]

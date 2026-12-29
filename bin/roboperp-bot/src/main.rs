@@ -55,6 +55,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(feature = "lighter-testnet")]
+        Ok(providers::Route::LighterTestnet) => {
+            return match roboperp_bot::lighter_testnet::cli::run(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Lighter testnet failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(providers::Route::Local) => {}
         Err(error) => {
             eprintln!("{error}");

@@ -1,5 +1,7 @@
 //! Testnet-only execution port. One serialized owner signs transactions and
 //! checks independent account evidence before reporting an outcome.
+#[cfg(test)]
+mod contract_tests;
 mod evidence;
 mod portfolio;
 #[cfg(test)]
@@ -22,6 +24,15 @@ use portfolio::Portfolio;
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 
+/// Explicit protection monitor outcome. Partial exits and expiry require a
+/// fresh protection decision; a closed position may have its sibling cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtectionSupervision {
+    Closed { canceled_sibling: Option<OrderId> },
+    PartialExit { remaining: Decimal },
+    Expired { client_order_id: ClientOrderId },
+}
+
 /// Persistence belongs to the caller. Implementations reserve before the
 /// first write and keep ambiguous submissions pending across restarts.
 #[async_trait]
@@ -29,6 +40,11 @@ pub trait SubmissionJournal: Send {
     fn pending(&self) -> Option<&SubmissionRecord>;
     async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, Error>;
     fn reconcile(&mut self, view: &AccountView) -> Result<bool, Error>;
+    /// Release a pending reservation only with proof that its nonce was never
+    /// accepted and no matching order or fill exists in complete history.
+    fn release_unexecuted(&mut self, _view: &AccountView, _next_nonce: u64) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 struct Session {
@@ -36,6 +52,7 @@ struct Session {
     signer: TestnetSigner,
     key: SecretString,
     journal: Box<dyn SubmissionJournal>,
+    rest_base: String,
 }
 
 pub struct TestnetExecution {
@@ -43,6 +60,7 @@ pub struct TestnetExecution {
     account: u64,
     slippage_bps: u16,
     protection_lifetime_ms: u64,
+    rest_base: String,
     session: Mutex<Session>,
 }
 
@@ -97,7 +115,7 @@ impl Session {
         if self.journal.pending().is_some() {
             return Err(unknown());
         }
-        self.signer.sync_nonce().await?;
+        self.signer.sync_nonce_at(&self.rest_base).await?;
         Ok(())
     }
     fn settle(&mut self, view: &AccountView) -> Result<bool, Error> {
@@ -171,6 +189,33 @@ impl TestnetExecution {
         {
             return Err(invalid("invalid Lighter testnet execution configuration"));
         }
+        let rest_base = market.rest_base();
+        let stream_url = market.stream_url();
+        Self::with_urls(
+            market,
+            signer,
+            key,
+            token,
+            journal,
+            slippage_bps,
+            protection_lifetime_ms,
+            rest_base,
+            stream_url,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_urls(
+        market: Perpetual,
+        signer: TestnetSigner,
+        key: SecretString,
+        token: ReadToken,
+        journal: Box<dyn SubmissionJournal>,
+        slippage_bps: u16,
+        protection_lifetime_ms: u64,
+        rest_base: String,
+        stream_url: String,
+    ) -> Result<Self, Error> {
         let account = signer.account_index();
         if journal
             .pending()
@@ -178,17 +223,19 @@ impl TestnetExecution {
         {
             return Err(unknown());
         }
-        let feed = market.account_feed(account, token);
+        let feed = market.account_feed_at(account, token, stream_url, rest_base.clone());
         Ok(Self {
             market,
             account,
             slippage_bps,
             protection_lifetime_ms,
+            rest_base: rest_base.clone(),
             session: Mutex::new(Session {
                 feed,
                 signer,
                 key,
                 journal,
+                rest_base,
             }),
         })
     }
@@ -203,23 +250,54 @@ impl TestnetExecution {
         Ok(())
     }
     async fn portfolio(&self) -> Result<Portfolio, Error> {
-        Portfolio::read(self.account, &self.market).await
+        Portfolio::read_at(self.account, &self.market, &self.rest_base).await
     }
     pub async fn replace_token(&self, token: ReadToken) {
         self.session.lock().await.feed.replace_token(token);
     }
-    /// Resolve a prior attempt without resubmitting. The caller must still
-    /// inspect fills, position and remaining protections after recovery.
+    pub async fn net_transfers_between(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Decimal, Error> {
+        self.session
+            .lock()
+            .await
+            .feed
+            .net_transfers_between(start, end)
+            .await
+    }
+    /// Resolve a prior attempt without resubmitting. Missing terminal evidence
+    /// stays pending unless the venue nonce still equals the reserved nonce
+    /// and complete history proves that no order or fill exists. The caller
+    /// must still inspect fills, position and protections after recovery.
     pub async fn recover(&self) -> Result<bool, Error> {
         let mut session = self.session.lock().await;
         if session.journal.pending().is_none() {
             return Ok(false);
         }
         let view = session.view().await?;
-        if !session.settle(&view)? {
+        if session.settle(&view) == Ok(true) {
+            return Ok(true);
+        }
+        let Some(record) = session.journal.pending().cloned() else {
+            return Ok(false);
+        };
+        if !record
+            .proves_not_executed(&view, record.nonce)
+            .map_err(|_| unknown())?
+        {
             return Err(unknown());
         }
-        Ok(true)
+        let next_nonce = session
+            .signer
+            .read_next_nonce_at(&session.rest_base)
+            .await?;
+        if session.journal.release_unexecuted(&view, next_nonce)? {
+            session.signer.reopen_proven_nonce(next_nonce)?;
+            return Ok(true);
+        }
+        Err(unknown())
     }
     /// Called by the protection monitor. A flat account and a confirmed
     /// filled leg are both required before canceling its remaining sibling.
@@ -318,61 +396,15 @@ impl ExecutionClient for TestnetExecution {
         reduce_only: bool,
         client_order_id: ClientOrderId,
     ) -> Result<Fill, Error> {
-        self.check(symbol)?;
-        if quote.bid <= Decimal::ZERO || quote.ask <= quote.bid || quantity <= Decimal::ZERO {
-            return Err(invalid("invalid IOC quote or quantity"));
-        }
-        let (side, touch, depth) = match direction {
-            Direction::Long => (OrderSide::Buy, quote.ask, quote.ask_size),
-            Direction::Short => (OrderSide::Sell, quote.bid, quote.bid_size),
-        };
-        if depth < quantity {
-            return Err(invalid("insufficient protected depth"));
-        }
-        let client_index = evidence::index(&client_order_id)?;
-        let limit = price(touch, side, self.slippage_bps, self.market.info.tick_size)?;
-        let mut session = self.session.lock().await;
-        let before = session.view().await?;
-        if before
-            .orders
-            .values()
-            .any(|o| o.client_index == Some(client_index))
-        {
-            return Err(unknown());
-        }
-        if reduce_only
-            && before.position.as_ref().is_none_or(|p| {
-                p.signed_size.abs() < quantity
-                    || (p.signed_size > Decimal::ZERO) != (side == OrderSide::Sell)
-            })
-        {
-            return Err(invalid("reduce-only IOC conflicts with position"));
-        }
-        session.prepare().await?;
-        let intent = Ioc {
-            client_index,
-            side,
+        self.submit_ioc(
+            symbol,
+            direction,
+            (quote, None),
             quantity,
-            limit,
             reduce_only,
-            expires_at: expiry()?,
-        };
-        let Session { signer, key, .. } = &mut *session;
-        let signed = signer.sign_ioc(&self.market, &intent, key)?;
-        let view = session.send(signed).await?;
-        let totals = evidence::aggregate(&view, client_order_id.clone(), Timestamp(0))
-            .map_err(|_| unknown())?
-            .ok_or_else(|| Error::InvalidOrder {
-                message: "IOC canceled without a fill".into(),
-            })?;
-        Ok(Fill {
-            order_id: evidence::order(&view, client_index)?.id,
-            client_order_id: Some(client_order_id),
-            price: totals.price,
-            quantity: totals.quantity,
-            fee: Some(totals.fee),
-            realized_pnl: totals.realized_pnl,
-        })
+            client_order_id,
+        )
+        .await
     }
     async fn order_fills(
         &self,
@@ -669,5 +701,234 @@ impl TestnetExecution {
                 }
             }
         }
+    }
+
+    /// Restartable protection supervision with a fresh authenticated feed on
+    /// each retryable transport/session failure. Returns explicit outcomes for
+    /// full closure, partial exits and expiry instead of waiting forever.
+    pub async fn supervise_protection(
+        &self,
+        pair: &ProtectionOrderIds,
+        quantity: Decimal,
+        token: ReadToken,
+        max_restarts: u32,
+    ) -> Result<ProtectionSupervision, Error> {
+        if quantity <= Decimal::ZERO || pair.target.is_none() {
+            return Err(invalid("invalid Lighter protection supervision scope"));
+        }
+        let mut restarts = 0_u32;
+        loop {
+            let mut feed = self.market.account_feed(self.account, token.clone());
+            match self
+                .monitor_protection_once(pair, quantity, &mut feed)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) if error.is_retryable() && restarts < max_restarts => {
+                    restarts += 1;
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn monitor_protection_once(
+        &self,
+        pair: &ProtectionOrderIds,
+        quantity: Decimal,
+        feed: &mut AccountFeed,
+    ) -> Result<ProtectionSupervision, Error> {
+        feed.request_history();
+        loop {
+            let view = feed.next_view().await?;
+            if view.account_index != self.account
+                || view.market_id != self.market.market_id
+                || view.symbol != self.market.pair.symbol
+            {
+                return Err(invalid("wrong protection feed"));
+            }
+            match evidence::monitor_step(view, pair, quantity, now()?)? {
+                evidence::MonitorStep::Wait => {}
+                evidence::MonitorStep::Closed => {
+                    return Ok(ProtectionSupervision::Closed {
+                        canceled_sibling: None,
+                    })
+                }
+                evidence::MonitorStep::CleanupSibling(id) => {
+                    let canceled = self.cleanup_sibling(pair).await?.ok_or_else(unknown)?;
+                    if canceled.0 != id {
+                        return Err(unknown());
+                    }
+                    return Ok(ProtectionSupervision::Closed {
+                        canceled_sibling: Some(canceled),
+                    });
+                }
+                evidence::MonitorStep::PartialExit(remaining) => {
+                    return Ok(ProtectionSupervision::PartialExit { remaining })
+                }
+                evidence::MonitorStep::Expired { client_order_id } => {
+                    return Ok(ProtectionSupervision::Expired { client_order_id })
+                }
+            }
+        }
+    }
+}
+
+fn fresh(at: Timestamp, clock: u64) -> Result<(), Error> {
+    if at.0 == 0
+        || clock.saturating_sub(at.0) > 5000
+        || at.0.saturating_sub(clock) > exchange_port::DEFAULT_MAX_CLOCK_SKEW_MS as u64
+    {
+        return Err(invalid("stale or future Lighter execution quote"));
+    }
+    Ok(())
+}
+
+impl TestnetExecution {
+    pub fn market(&self) -> &Perpetual {
+        &self.market
+    }
+    pub fn slippage_bps(&self) -> u16 {
+        self.slippage_bps
+    }
+    pub fn limit_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+    ) -> Result<Decimal, Error> {
+        self.check(symbol)?;
+        let (touch, side) = match direction {
+            Direction::Long => (quote.ask, OrderSide::Buy),
+            Direction::Short => (quote.bid, OrderSide::Sell),
+        };
+        price(touch, side, self.slippage_bps, self.market.info.tick_size)
+    }
+
+    /// Round toward tighter stop coverage on the instrument's price grid.
+    pub fn trigger_price(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        value: Decimal,
+    ) -> Result<Decimal, Error> {
+        self.check(symbol)?;
+        let tick = self.market.info.tick_size;
+        let floor = domain::precision::round_down(value, tick)
+            .map_err(|_| invalid("invalid trigger price"))?;
+        let rounded = if direction == Direction::Long && value > floor {
+            floor.checked_add(tick).ok_or_else(overflow)?
+        } else {
+            floor
+        };
+        if value <= Decimal::ZERO || rounded <= Decimal::ZERO {
+            return Err(invalid("nonpositive trigger price"));
+        }
+        Ok(rounded)
+    }
+
+    pub async fn renewal_due(
+        &self,
+        ids: &ProtectionOrderIds,
+        quantity: Decimal,
+    ) -> Result<bool, Error> {
+        let view = self.session.lock().await.view().await?;
+        let horizon = now()?
+            .checked_add((self.protection_lifetime_ms / 3).min(60_000))
+            .ok_or_else(overflow)?;
+        evidence::renewal_due(&view, ids, quantity, horizon)
+    }
+
+    /// Recheck the venue timestamp after account recovery and nonce sync.
+    pub async fn execute_observed_ioc(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        observation: (&MarketQuote, Timestamp),
+        quantity: Decimal,
+        reduce_only: bool,
+        client_order_id: ClientOrderId,
+    ) -> Result<Fill, Error> {
+        self.submit_ioc(
+            symbol,
+            direction,
+            (observation.0, Some(observation.1)),
+            quantity,
+            reduce_only,
+            client_order_id,
+        )
+        .await
+    }
+    async fn submit_ioc(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        (quote, at): (&MarketQuote, Option<Timestamp>),
+        quantity: Decimal,
+        reduce_only: bool,
+        client_order_id: ClientOrderId,
+    ) -> Result<Fill, Error> {
+        self.check(symbol)?;
+        if let Some(at) = at {
+            fresh(at, now()?)?;
+        }
+        if quote.bid <= Decimal::ZERO || quote.ask <= quote.bid || quantity <= Decimal::ZERO {
+            return Err(invalid("invalid IOC quote or quantity"));
+        }
+        let (side, depth) = match direction {
+            Direction::Long => (OrderSide::Buy, quote.ask_size),
+            Direction::Short => (OrderSide::Sell, quote.bid_size),
+        };
+        if depth < quantity {
+            return Err(invalid("insufficient protected depth"));
+        }
+        let client_index = evidence::index(&client_order_id)?;
+        let limit = self.limit_price(symbol, direction, quote)?;
+        let mut session = self.session.lock().await;
+        let before = session.view().await?;
+        if before
+            .orders
+            .values()
+            .any(|o| o.client_index == Some(client_index))
+        {
+            return Err(unknown());
+        }
+        if reduce_only
+            && before.position.as_ref().is_none_or(|p| {
+                p.signed_size.abs() < quantity
+                    || (p.signed_size > Decimal::ZERO) != (side == OrderSide::Sell)
+            })
+        {
+            return Err(invalid("reduce-only IOC conflicts with position"));
+        }
+        session.prepare().await?;
+        if let Some(at) = at {
+            fresh(at, now()?)?;
+        }
+        let intent = Ioc {
+            client_index,
+            side,
+            quantity,
+            limit,
+            reduce_only,
+            expires_at: expiry()?,
+        };
+        let Session { signer, key, .. } = &mut *session;
+        let signed = signer.sign_ioc(&self.market, &intent, key)?;
+        let view = session.send(signed).await?;
+        let totals = evidence::aggregate(&view, client_order_id.clone(), Timestamp(0))
+            .map_err(|_| unknown())?
+            .ok_or_else(|| Error::InvalidOrder {
+                message: "IOC canceled without a fill".into(),
+            })?;
+        Ok(Fill {
+            order_id: evidence::order(&view, client_index)?.id,
+            client_order_id: Some(client_order_id),
+            price: totals.price,
+            quantity: totals.quantity,
+            fee: Some(totals.fee),
+            realized_pnl: totals.realized_pnl,
+        })
     }
 }

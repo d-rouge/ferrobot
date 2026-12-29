@@ -31,9 +31,13 @@ pub struct Quotes {
 
 impl Quotes {
     pub(super) fn new(network: Network, id: u32) -> Self {
+        Self::at(format!("wss://{}/stream", network.host()), id)
+    }
+
+    pub(super) fn at(url: String, id: u32) -> Self {
         Self {
             connections: Arc::default(),
-            url: format!("wss://{}/stream", network.host()),
+            url,
             id,
             session: None,
         }

@@ -85,9 +85,25 @@ pub trait Clock {
 }
 
 /// Venue operations needed by the qualification path. Implemented for the
-/// Hyperliquid adapter and by deterministic test doubles.
+/// exchange adapters and deterministic test doubles.
 #[async_trait]
 pub trait QualificationVenue: Send + Sync {
+    /// Canonical provider namespace for account locks and reservations.
+    fn broker(&self) -> &'static str;
+    /// Validate the checkpoint scope and return the adapter's full symbol.
+    fn scoped_symbol(&self, scope: &QualificationScope<'_>) -> Result<Symbol, String>;
+    /// Stable venue-native ID for the same persisted intent across restarts.
+    fn client_order_id(&self, intent: &str) -> String;
+    async fn recover_pending(&self) -> Result<(), ExchangeError> {
+        Ok(())
+    }
+    async fn renewal_due(
+        &self,
+        _ids: &ProtectionOrderIds,
+        _quantity: Decimal,
+    ) -> Result<bool, ExchangeError> {
+        Ok(false)
+    }
     fn qualification_kind(&self) -> QualificationOutcomeKind {
         QualificationOutcomeKind::VerifiedTestnet
     }
@@ -210,6 +226,15 @@ pub trait QualificationVenue: Send + Sync {
 
 #[async_trait]
 impl QualificationVenue for HyperliquidAdapter {
+    fn broker(&self) -> &'static str {
+        "hyperliquid"
+    }
+    fn scoped_symbol(&self, scope: &QualificationScope<'_>) -> Result<Symbol, String> {
+        Ok(Symbol::from(scope.market))
+    }
+    fn client_order_id(&self, intent: &str) -> String {
+        hyperliquid::client_order_id(intent)
+    }
     async fn zero_funding_at(
         &self,
         symbol: &Symbol,
@@ -721,10 +746,14 @@ impl QualificationScope<'_> {
         )
     }
 
-    fn account_guard_scope<'a>(&'a self, scope_id: &'a str) -> AccountGuardScope<'a> {
+    fn account_guard_scope<'a>(
+        &'a self,
+        scope_id: &'a str,
+        broker: &'static str,
+    ) -> AccountGuardScope<'a> {
         AccountGuardScope {
             bot_name: self.bot,
-            venue: "hyperliquid",
+            venue: broker,
             network: self.network,
             account: self.account,
             scope_id,
@@ -923,7 +952,7 @@ async fn tokio_sleep() {
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 }
 
-fn next_utc_funding_hour(at: i64) -> Result<i64, String> {
+pub(crate) fn next_utc_funding_hour(at: i64) -> Result<i64, String> {
     use chrono::Timelike;
     chrono::DateTime::from_timestamp_millis(at)
         .and_then(|time| time.with_minute(0))
@@ -1090,7 +1119,7 @@ async fn run_entry_cycle(
     tracker: &mut RunTracker,
     scenario: EntryScenario<'_>,
 ) -> Result<QualificationReport, String> {
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
     // Verified preflight: any lookup error or pre-existing exposure aborts
     // before any venue mutation and leaves cleanup unnecessary.
     let preflight_position = venue
@@ -1338,7 +1367,7 @@ async fn run_entry_cycle(
     let trade_id = signal.id.clone();
     let scope_id = scope.scope_id();
     let cloid = |suffix: &str| {
-        hyperliquid::client_order_id(&format!(
+        venue.client_order_id(&format!(
             "{scope_id}:{}:{trade_id}:{suffix}",
             PerpetualRisk::CONTRACT.id
         ))
@@ -1356,7 +1385,7 @@ async fn run_entry_cycle(
     let notional = quantity
         .checked_mul(limit_price.max(quote.ask))
         .ok_or("entry notional overflow")?;
-    let guard_scope = scope.account_guard_scope(&scope_id);
+    let guard_scope = scope.account_guard_scope(&scope_id, venue.broker());
     let reservation = reservation_id(&scope_id, &entry_cloid.0);
     let guard_now = clock.now_ms();
     let guard = AccountGuardRequest {
@@ -1596,6 +1625,7 @@ async fn run_entry_cycle(
     )
     .await?;
     if release_verified_entry_reservation(
+        venue,
         persistence,
         scope,
         &mut state,
@@ -1719,6 +1749,7 @@ pub async fn cleanup_run(
     scope: &QualificationScope<'_>,
     tracker: &mut RunTracker,
 ) -> Result<CleanupReport, String> {
+    let symbol = venue.scoped_symbol(scope)?;
     if !tracker.preflight_verified {
         return Ok(CleanupReport::default());
     }
@@ -1727,7 +1758,7 @@ pub async fn cleanup_run(
             let scope_id = scope.scope_id();
             persistence
                 .release_entry(
-                    &scope.account_guard_scope(&scope_id),
+                    &scope.account_guard_scope(&scope_id, venue.broker()),
                     reservation,
                     clock.now_ms(),
                 )
@@ -1739,10 +1770,10 @@ pub async fn cleanup_run(
     if scope.network != "testnet" {
         return Err("qualification cleanup requires testnet".into());
     }
-    let symbol = Symbol::from(scope.market);
     let scope_id = scope.scope_id();
     let now = clock.now_ms();
     persistence.authorize_exchange_mutation(scope, now).await?;
+    venue.recover_pending().await.map_err(|e| e.to_string())?;
     let checkpoint = persistence
         .load_checkpoint(scope, now)
         .await?
@@ -1893,13 +1924,24 @@ pub async fn cleanup_run(
     let snapshot = classify_current(positions, None, &orders);
     state.observe(now, scope, snapshot)?;
     state.save(persistence, scope, now).await?;
-    if release_verified_entry_reservation(persistence, scope, &mut state, &entry.trade_id, now)
-        .await?
+    if release_verified_entry_reservation(
+        venue,
+        persistence,
+        scope,
+        &mut state,
+        &entry.trade_id,
+        now,
+    )
+    .await?
     {
         tracker.account_reservation_id = None;
     } else if let Some(reservation) = tracker.account_reservation_id.as_deref() {
         persistence
-            .release_entry(&scope.account_guard_scope(&scope_id), reservation, now)
+            .release_entry(
+                &scope.account_guard_scope(&scope_id, venue.broker()),
+                reservation,
+                now,
+            )
             .await?;
         tracker.account_reservation_id = None;
     }

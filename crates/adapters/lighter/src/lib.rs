@@ -80,15 +80,27 @@ impl Network {
         }
     }
 
+    pub(crate) fn rest_base(self) -> String {
+        format!("https://{}/api/v1/", self.host())
+    }
+
+    pub(crate) fn stream_url(self) -> String {
+        format!("wss://{}/stream", self.host())
+    }
+
     pub async fn markets(self) -> Result<Vec<Perpetual>, Error> {
         let body = self.get("orderBookDetails").await?;
         self.decode_catalog(&body)
     }
 
     async fn get(self, path: &str) -> Result<Vec<u8>, Error> {
+        Self::get_at(&self.rest_base(), path).await
+    }
+
+    pub(crate) async fn get_at(base: &str, path: &str) -> Result<Vec<u8>, Error> {
         let client = http_client()?;
         let response = client
-            .get(format!("https://{}/api/v1/{path}", self.host()))
+            .get(format!("{base}{path}"))
             .send()
             .await
             .map_err(|_| transport("REST request failed"))?;
@@ -167,6 +179,14 @@ impl Perpetual {
     }
     pub fn quotes(&self) -> Quotes {
         Quotes::new(self.network, self.market_id)
+    }
+    #[cfg(feature = "testnet-signing")]
+    pub(crate) fn rest_base(&self) -> String {
+        self.network.rest_base()
+    }
+    #[cfg(feature = "testnet-signing")]
+    pub(crate) fn stream_url(&self) -> String {
+        self.network.stream_url()
     }
 }
 

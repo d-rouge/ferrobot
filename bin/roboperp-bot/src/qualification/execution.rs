@@ -276,7 +276,7 @@ pub(super) async fn place_and_verify_protection(
     position: &OpenPosition,
     protection: &ProtectionEvidence,
 ) -> Result<(), String> {
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
     let exposure = venue
         .position_size(&symbol)
         .await
@@ -453,8 +453,29 @@ async fn reconcile_protection_generation(
         .find(|entry| entry.trade_id == position.trade_id)
         .ok_or("protection generation requires a durable entry")?
         .clone();
-    let generation = position.protection_generation.unwrap_or(0);
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
+    let mut generation = position.protection_generation.unwrap_or(0);
+    if let Some(pending) = &entry.pending_protection {
+        generation = generation.max(pending.generation);
+    } else if generation <= entry.protection_generation {
+        let ids = ProtectionOrderIds {
+            stop: ClientOrderId::new(&entry.stop_client_order_id),
+            target: entry
+                .target_client_order_id
+                .as_ref()
+                .map(ClientOrderId::new),
+        };
+        if venue
+            .renewal_due(&ids, position.quantity)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            generation = entry
+                .protection_generation
+                .checked_add(1)
+                .ok_or("protection generation overflow")?;
+        }
+    }
     if generation <= entry.protection_generation && entry.retired_protection.is_empty() {
         return Ok(());
     }
@@ -487,10 +508,10 @@ async fn reconcile_protection_generation(
             );
             safety::ProtectionOrderGeneration {
                 generation,
-                stop: hyperliquid::client_order_id(&format!("{prefix}:stop")),
+                stop: venue.client_order_id(&format!("{prefix}:stop")),
                 target: position
                     .target
-                    .map(|_| hyperliquid::client_order_id(&format!("{prefix}:target"))),
+                    .map(|_| venue.client_order_id(&format!("{prefix}:target"))),
             }
         });
         protection.stop = ClientOrderId::new(&replacement.stop);
@@ -725,7 +746,7 @@ pub(super) async fn review_exchange_open(
     review_slippage: Option<f64>,
     tracker: &mut RunTracker,
 ) -> Result<PositionRiskDecision, String> {
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
     let protection = ProtectionEvidence::load(venue, &symbol, state, position).await?;
     let risk_config = state.runtime.risk_config();
     let slippage = review_slippage.unwrap_or(risk_config.slippage_bps);
@@ -912,7 +933,7 @@ async fn dispatch_exchange_reduction(
         quantity,
         emergency,
     } = order;
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
     let intent_id = safety::RiskIntent::deterministic_id(&position.trade_id, event_id);
     if state.safety.risk_intents.contains_key(&intent_id) {
         return Err("exchange reduction was already recorded for this observation".into());
@@ -934,7 +955,7 @@ async fn dispatch_exchange_reduction(
         fencing_epoch: scope.epoch,
         expires_at_ms: verified_at.saturating_add(LEASE_TTL_MS),
     });
-    let cloid = hyperliquid::client_order_id(&format!(
+    let cloid = venue.client_order_id(&format!(
         "{}:{}:{event_id}",
         scope.scope_id(),
         PerpetualRisk::CONTRACT.id
@@ -1175,8 +1196,10 @@ pub async fn maintain_exchange(
     capital: Decimal,
     entries_paused: bool,
 ) -> Result<serde_json::Value, String> {
+    let symbol = venue.scoped_symbol(scope)?;
     let now = clock.now_ms();
     persistence.authorize_exchange_mutation(scope, now).await?;
+    venue.recover_pending().await.map_err(|e| e.to_string())?;
     let checkpoint = persistence.load_checkpoint(scope, now).await?;
     let mut state = match checkpoint {
         Some(checkpoint) => {
@@ -1231,7 +1254,6 @@ pub async fn maintain_exchange(
     state
         .safety
         .set_entry_pause(entries_paused, entries_paused.then_some("controller_stop"));
-    let symbol = Symbol::from(scope.market);
     recover_exchange_entry(venue, persistence, clock, scope, &mut state, &symbol).await?;
     let mut exposure = venue
         .position_size(&symbol)
@@ -1391,6 +1413,7 @@ pub async fn maintain_exchange(
             && !state.safety.has_unresolved_action()
         {
             release_verified_entry_reservation(
+                venue,
                 persistence,
                 scope,
                 &mut state,
@@ -1444,6 +1467,7 @@ pub async fn maintain_exchange(
                 .await?;
             } else {
                 release_verified_entry_reservation(
+                    venue,
                     persistence,
                     scope,
                     &mut state,
@@ -1465,6 +1489,7 @@ pub async fn maintain_exchange(
             .collect();
         for trade_id in closed {
             release_verified_entry_reservation(
+                venue,
                 persistence,
                 scope,
                 &mut state,
@@ -1502,6 +1527,7 @@ pub async fn maintain_exchange(
 }
 
 pub(super) async fn release_verified_entry_reservation(
+    venue: &dyn QualificationVenue,
     persistence: &dyn QualificationPersistence,
     scope: &QualificationScope<'_>,
     state: &mut LiveState,
@@ -1519,7 +1545,11 @@ pub(super) async fn release_verified_entry_reservation(
     };
     let scope_id = scope.scope_id();
     if persistence
-        .release_entry(&scope.account_guard_scope(&scope_id), &reservation, now)
+        .release_entry(
+            &scope.account_guard_scope(&scope_id, venue.broker()),
+            &reservation,
+            now,
+        )
         .await
         .is_err()
     {
@@ -1539,7 +1569,7 @@ pub(super) async fn emergency_close(
     position: &OpenPosition,
     tracker: &mut RunTracker,
 ) -> Result<Decimal, String> {
-    let symbol = Symbol::from(scope.market);
+    let symbol = venue.scoped_symbol(scope)?;
     let (quote, as_of) = venue
         .top_of_book_quote(&symbol, 500.0)
         .await
@@ -1693,7 +1723,7 @@ pub(super) async fn recover_exchange_entry(
         let scope_id = scope.scope_id();
         persistence
             .release_entry(
-                &scope.account_guard_scope(&scope_id),
+                &scope.account_guard_scope(&scope_id, venue.broker()),
                 &reservation_id(&scope_id, &id.0),
                 now,
             )

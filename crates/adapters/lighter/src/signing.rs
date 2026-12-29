@@ -111,6 +111,53 @@ impl SubmissionRecord {
         });
         port::reconcile(intent, scope, orders, trades)
     }
+
+    /// Prove that this reservation's nonce was never accepted and that no
+    /// matching order or fill appears in a complete account history. A higher
+    /// venue nextNonce cannot prove non-execution because acceptance and
+    /// execution are separate events.
+    pub fn proves_not_executed(
+        &self,
+        view: &crate::account::AccountView,
+        next_nonce: u64,
+    ) -> Result<bool, Error> {
+        if view.symbol.network != "testnet"
+            || view.symbol.product != "perp"
+            || view.account_index != self.account
+            || view.market_id != self.market_id
+        {
+            return Err(invalid("wrong Lighter non-execution view scope"));
+        }
+        if next_nonce < self.nonce {
+            return Err(protocol("Lighter nextNonce moved backwards"));
+        }
+        if next_nonce > self.nonce {
+            return Ok(false);
+        }
+        let Some(history) = &view.history else {
+            return Ok(false);
+        };
+        if !history.orders_exhausted
+            || !history.trades_exhausted
+            || !history.unresolved_orders.is_empty()
+        {
+            return Ok(false);
+        }
+        match self.operation {
+            Operation::Cancel { .. } | Operation::CancelMarket { .. } => Ok(true),
+            Operation::Ioc | Operation::Protect { .. } => {
+                let known_order = view
+                    .orders
+                    .values()
+                    .any(|order| order.client_index == Some(self.client_index));
+                let orphan_fill = view
+                    .fills
+                    .values()
+                    .any(|fill| !view.orders.contains_key(&fill.order_id));
+                Ok(!known_order && !orphan_fill)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,27 +166,32 @@ struct Counter {
     floor: u64,
 }
 
+fn parse_next_nonce(body: &[u8]) -> Result<u64, Error> {
+    #[derive(Deserialize)]
+    struct Reply {
+        code: u32,
+        nonce: u64,
+    }
+    let reply: Reply =
+        serde_json::from_slice(body).map_err(|_| protocol("invalid nextNonce response"))?;
+    if reply.code != 200 || reply.nonce > MAX_NONCE {
+        return Err(protocol("invalid Lighter nonce"));
+    }
+    Ok(reply.nonce)
+}
+
 impl Counter {
     fn sync(&mut self, body: &[u8]) -> Result<u64, Error> {
-        #[derive(Deserialize)]
-        struct Reply {
-            code: u32,
-            nonce: u64,
-        }
         self.next = None;
-        let reply: Reply =
-            serde_json::from_slice(body).map_err(|_| protocol("invalid nextNonce response"))?;
-        if reply.code != 200 || reply.nonce > MAX_NONCE {
-            return Err(protocol("invalid Lighter nonce"));
-        }
-        if reply.nonce < self.floor {
+        let nonce = parse_next_nonce(body)?;
+        if nonce < self.floor {
             return Err(Error::Ambiguous {
                 message: "nonce not advanced or stale; reconcile before signing".into(),
             });
         }
-        self.floor = reply.nonce;
-        self.next = Some(reply.nonce);
-        Ok(reply.nonce)
+        self.floor = nonce;
+        self.next = Some(nonce);
+        Ok(nonce)
     }
 
     fn reserve(&mut self) -> Result<u64, Error> {
@@ -179,15 +231,45 @@ impl TestnetSigner {
         })
     }
 
-    /// The only network operation on this type is a testnet GET.
-    pub async fn sync_nonce(&mut self) -> Result<u64, Error> {
-        self.counter.next = None;
+    async fn next_nonce_body_at(&self, rest_base: &str) -> Result<Vec<u8>, Error> {
         let path = format!(
             "nextNonce?account_index={}&api_key_index={}",
             self.account, self.api_key
         );
-        let body = Network::Testnet.get(&path).await?;
+        Network::get_at(rest_base, &path).await
+    }
+
+    /// The only network operation on this type is a testnet GET.
+    pub async fn sync_nonce(&mut self) -> Result<u64, Error> {
+        self.sync_nonce_at(&Network::Testnet.rest_base()).await
+    }
+
+    pub(crate) async fn sync_nonce_at(&mut self, rest_base: &str) -> Result<u64, Error> {
+        self.counter.next = None;
+        let body = self.next_nonce_body_at(rest_base).await?;
         self.counter.sync(&body)
+    }
+
+    /// Read the venue counter without releasing or advancing a local reservation.
+    pub async fn read_next_nonce(&self) -> Result<u64, Error> {
+        self.read_next_nonce_at(&Network::Testnet.rest_base()).await
+    }
+
+    pub(crate) async fn read_next_nonce_at(&self, rest_base: &str) -> Result<u64, Error> {
+        let body = self.next_nonce_body_at(rest_base).await?;
+        parse_next_nonce(&body)
+    }
+
+    /// Reopen a nonce only after durable evidence proved that the reserved
+    /// transaction was never accepted. A fresh `sync_nonce` is still required
+    /// before the next signature.
+    pub(crate) fn reopen_proven_nonce(&mut self, next_nonce: u64) -> Result<(), Error> {
+        if next_nonce > MAX_NONCE {
+            return Err(protocol("invalid Lighter nonce"));
+        }
+        self.counter.floor = next_nonce;
+        self.counter.next = None;
+        Ok(())
     }
 
     pub fn sign_ioc(
@@ -439,6 +521,18 @@ mod tests {
         assert!(counter.sync(br#"{"code":200,"nonce":8}"#).unwrap() > n);
         assert!(counter.sync(b"null").is_err());
         assert!(counter.reserve().is_err());
+        let mut signer = TestnetSigner::new(1, 0, &PublicKey::from_hex(
+            "0x7ce9271649b52e31bc17ceab41cb9a0c46d099a70be498ce9b645aae2f23b14c01cc34021f48d889",
+        ).unwrap().to_hex()).unwrap();
+        signer.counter.sync(br#"{"code":200,"nonce":7}"#).unwrap();
+        assert_eq!(signer.counter.reserve().unwrap(), 7);
+        assert!(signer.counter.sync(br#"{"code":200,"nonce":7}"#).is_err());
+        signer.reopen_proven_nonce(7).unwrap();
+        assert_eq!(
+            signer.counter.sync(br#"{"code":200,"nonce":7}"#).unwrap(),
+            7
+        );
+        assert_eq!(signer.counter.reserve().unwrap(), 7);
     }
 
     #[test]

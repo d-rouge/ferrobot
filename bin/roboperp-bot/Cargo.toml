@@ -41,3 +41,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 
 [lints]
 workspace = true
+
+[[example]]
+name = "lighter_testnet_guard"
+required-features = ["lighter-testnet"]

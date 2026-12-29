@@ -184,9 +184,12 @@ milliseconds. The bot's `lighter-testnet` feature supplies `TestnetJournal`.
 The client serializes writes. Use one owner per account and key slot.
 
 - Call `recover` before trading after a restart. Missing terminal evidence or
-  missing costs on an IOC preserve the pending attempt. Reconcile positions,
-  trade IDs and fees before recording settlement. A canceled order with
-  zero executed size gives `None` on lookup. Missing orders are ambiguous.
+  missing costs on an IOC preserve the pending attempt. A pending attempt is
+  released only when the venue `nextNonce` still equals the reserved nonce and
+  complete, exhausted order and trade history shows neither the client order
+  nor an orphan fill. A higher nonce proves nothing about execution. Reconcile
+  positions, trade IDs and fees before recording settlement. A canceled order
+  with zero executed size gives `None` on lookup. Missing orders are ambiguous.
 - Use unique canonical decimal client IDs from 1 through 2^48 − 1.
   Supply a fresh quote and sufficient top-level depth. The port carries no
   quote timestamp. The runtime must enforce freshness. `prepare_market`
@@ -194,28 +197,85 @@ The client serializes writes. Use one owner per account and key slot.
 - Read account-wide perpetual exposure from the REST account snapshot. The
   adapter derives used margin from equity less available balance, floored
   at zero. Available balance is also the current withdrawable estimate.
+  `net_transfers_between(start, end)` reads authenticated deposit, withdrawal
+  and L2 transfer history for the bound account, validates USDC asset scope,
+  paginates with cursor repetition checks and returns signed external flows.
   The bot's `reserve_entry_risk` checks the account identity before calling
   the common guard. Supply authoritative net transfers when required and
   check the decision and reservation before entry.
 - Each protection leg requires its own client ID. Start `monitor_protection`
   with the confirmed pair and a separate account feed. It can submit a
   cancellation after a full exit, a fresh check of the untouched sibling
-  and independent confirmation of a flat market. Supervise the future and
-  reconcile on any error or interruption. A partial exit requires a new
-  sizing decision. Reading protective fills never cancels orders.
+  and independent confirmation of a flat market. `supervise_protection`
+  (`roboperp-bot` re-exports it on `TestnetRuntime`) rebuilds the feed with
+  bounded restarts and returns explicit `Closed`, `PartialExit` or `Expired`
+  outcomes so the caller replaces protection instead of waiting forever.
+  `GuardedTestnet::supervise_checkpoint_protection` reconstructs the pair from
+  the durable checkpoint after restart. A partial exit requires a new sizing
+  decision. Reading protective fills never cancels orders.
 - Account-wide cancellation is unsupported. `cancel_all_orders(Some(symbol))`
   affects all working orders on that market. Funding queries cover at most
   ten pages of 100 payments and invert signed collateral changes.
 
-This interface is experimental and disabled by default. The matrix keeps
-`execution = false` pending end-to-end qualification. No CLI route starts the
-monitor or submits orders. See the [remaining work](../../../docs/LIGHTER-PLAN.md).
+## Guarded testnet CLI
+
+Build with `cargo build -p roboperp-bot --features lighter-testnet`.
+The explicit route is `--mode exchange --provider lighter --testnet`.
+Only use it with authorization for testnet writes. **Maintenance can place
+or cancel protections and reduce exposure even with entries disabled.**
+The default build rejects this route. There is no mainnet execution route.
+If set, `BROKER`, `LIGHTER_NETWORK` and `BOT_ID` must match `lighter`,
+`testnet` and the configured bot name respectively.
+
+The CLI runs `GuardedTestnet` under a MongoDB lease. It starts with entries
+paused, reconciles pending transactions and exposure, and waits five seconds
+between maintenance cycles. Ctrl+C stops the loop between cycles. Shutdown
+does not flatten the account. The [example](../../../bin/roboperp-bot/examples/lighter_testnet_guard.rs)
+runs one paused cycle. Use a single owner and a dedicated testnet account.
+
+Supply credentials through a private process environment. Keep secrets out
+of command lines, config files, logs and chat. Set `MONGODB_URI` and the
+following variables with the `ROBOPER_LIGHTER_` prefix.
+
+| Suffix | Value |
+| --- | --- |
+| `CONFIG` | Path to JSON with `bot_name`, `market`, positive `capital`, [`risk`](../../risk-engine/src/lib.rs) and [`portfolio_limits`](../../risk-engine/src/portfolio.rs) for entry |
+| `ACCOUNT`, `API_KEY_INDEX` | Canonical decimal account index and testnet API key slot |
+| `PUBLIC_KEY`, `PRIVATE_KEY` | Expected public key and process-local testnet API signing key |
+| `READ_TOKEN`, `READ_TOKEN_EXPIRES_AT_MS` | Read token and actual expiry in Unix milliseconds |
+| `JOURNAL` | Stable, exclusive local submission log path |
+| `SLIPPAGE_BPS`, `PROTECTION_LIFETIME_MS` | Optional integer overrides, default 10 and 1800000 |
+| `FORECAST` | Path to a trusted, continuously refreshed JSON observation for entries and open risk reviews |
+
+To request one entry, append **both** `--arm --signal FILE`. Supply a fresh
+serialized [RiskSignal](../../risk-engine/src/lib.rs) with a unique ID and
+the configured market. The CLI checks readiness again, submits through
+the shared risk and reservation path, disarms, and reconciles even on
+uncertain delivery. A successful entry returns to paused monitoring.
+There is no automatic signal replay or environment variable for arming.
+On failure inspect the journal and venue before restarting in maintenance
+mode. Renew credentials by restarting before token expiry.
+
+The forecast producer must atomically replace the file with a single object
+containing `network` (`testnet`), `market` (e.g. `BTC-PERP`), `mark_price`,
+`funding_rate` (signed fraction, positive when longs pay), `observed_at_ms`
+and `next_settlement_ms` (the next UTC hour). The observation must be at
+most 30 seconds old and no later than the review timestamp. Missing, stale
+or mismatched inputs fail the review. The CLI cannot authenticate the file's
+source. Maintain file permissions and verify the upstream feed independently.
+
+The loopback contract test in `execution::contract_tests` verifies the
+`ExecutionClient` surface offline (account state, precision, IOC fill
+lookup, protection lifecycle, scoped cancellation, position sync and
+emergency stop) without credentials. This interface is experimental and
+disabled by default. The matrix keeps `execution = false` pending authorized
+end-to-end qualification.
+See the [remaining work](../../../docs/LIGHTER-PLAN.md).
 
 ## Optional testnet signing and WebSocket submission
 
 The `testnet-signing` feature exposes `signing::TestnetSigner` in the
-adapter library. It is off by default. No bot mode loads a signing key
-or sends a transaction. The tests use public vectors and an ephemeral key generated in memory.
+adapter library. It is off by default. Only the explicitly enabled testnet route loads signing credentials in the bot. The tests use public vectors and an ephemeral key generated in memory.
 No account credentials or exchange connection are required.
 
 ```sh
@@ -269,8 +329,7 @@ reference chain ID is confined to the test.
 ## Testnet protections and cancellations
 
 These Rust library calls use the same testnet signer, nonce guard, private
-payload and one-shot submission as IOC orders. No bot CLI mode executes
-them. The [official WebSocket example](https://github.com/elliottech/lighter-python/blob/main/examples/orders/create_modify_cancel_order_ws.py)
+payload and one-shot submission as IOC orders. The [official WebSocket example](https://github.com/elliottech/lighter-python/blob/main/examples/orders/create_modify_cancel_order_ws.py)
 illustrates the cancellation transport. The local tests cover the pinned
 Rust codec and simulated account messages. Live trigger states and scoped
 cancellation still need confirmation on an authorized testnet account.
@@ -309,8 +368,7 @@ Keep the updated reader when replaying files containing management events.
 ## Durable testnet recovery
 
 Enable `roboperp-bot/lighter-testnet` to use
-`roboperp_bot::lighter_testnet::TestnetJournal` from Rust. This feature
-adds no CLI execution mode. Keep a single private, stable log path per
+`roboperp_bot::lighter_testnet::TestnetJournal` from Rust. Keep a single private, stable log path per
 testnet account across all API keys and restarts. Use an existing local
 directory with file locking and directory sync support. Protect this
 directory against deletion and modification. The file contains order
@@ -331,11 +389,16 @@ and signed payloads.
    index, side and reduce-only flag with complete quantity coverage records
    settlement. A canceled IOC may have partial fills.
 4. If the order stays absent, fills disagree or history is incomplete,
-   leave the attempt pending and investigate with the venue. There is no
-   automatic override or retry. A reservation can survive even if expiry or
-   cancellation interrupted the operation before the first write.
-   Settlement here records order evidence only. Fee accounting, position
-   reconciliation and ongoing protection monitoring remain separate requirements.
+   leave the attempt pending and investigate with the venue. `reconcile`
+   never infers cancellation from absence. `release_unexecuted(view,
+   next_nonce)` (and `recover`, which reads `nextNonce` itself) releases an
+   attempt only when the venue counter still equals the reserved nonce and
+   complete history contains neither the client order nor an orphan fill;
+   the proof permits that nonce and client ID to be reserved again. A higher
+   counter, incomplete history, an acknowledged attempt or any conflicting
+   evidence preserves the reservation. Settlement here records order evidence
+   only. Fee accounting, position reconciliation and ongoing protection
+   monitoring remain separate requirements.
 
 Run the recovery tests offline with
 `cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet`.

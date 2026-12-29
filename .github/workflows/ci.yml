@@ -21,4 +21,5 @@ jobs:
       - run: cargo clippy -p lighter --features testnet-signing --all-targets -- -D warnings
       - run: cargo test -p lighter --features testnet-signing
       - run: cargo clippy -p roboperp-bot --features lighter-testnet --all-targets -- -D warnings
-      - run: cargo test -p roboperp-bot --features lighter-testnet --lib lighter_testnet
+      - run: cargo test -p roboperp-bot --features lighter-testnet --lib --bin roboperp-bot
+      - run: cargo test -p roboperp-bot --features lighter-testnet --test it lighter_cli

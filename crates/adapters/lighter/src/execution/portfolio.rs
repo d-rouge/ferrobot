@@ -40,11 +40,9 @@ pub(super) struct Portfolio {
 }
 
 impl Portfolio {
-    pub async fn read(account: u64, market: &Perpetual) -> Result<Self, Error> {
+    pub async fn read_at(account: u64, market: &Perpetual, rest_base: &str) -> Result<Self, Error> {
         let at = Timestamp(now()?);
-        let body = Network::Testnet
-            .get(&format!("account?by=index&value={account}"))
-            .await?;
+        let body = Network::get_at(rest_base, &format!("account?by=index&value={account}")).await?;
         Self::decode(&body, account, market, at)
     }
 

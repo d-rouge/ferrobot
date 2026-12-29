@@ -1,11 +1,16 @@
-//! Testnet-only submission and recovery. No bot mode enables live execution.
+//! Testnet-only submission and recovery. Mainnet execution is unavailable.
+pub mod cli;
+mod guarded;
+mod runtime;
 use domain::Decimal;
 use exchange_port::ExchangeError as Error;
+pub use guarded::GuardedTestnet;
 use journal::submission_log::SubmissionLog;
 use lighter::{
     account::AccountView,
     signing::{ManagementOutcome, Operation, SignedTransaction, Submission, SubmissionRecord},
 };
+pub use runtime::{RiskInputs, TestnetRuntime};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, path::Path};
 
@@ -53,6 +58,10 @@ enum Event {
         filled: Decimal,
         trade_ids: Vec<u64>,
     },
+    Released {
+        hash: String,
+        next_nonce: u64,
+    },
 }
 
 #[derive(Default)]
@@ -88,6 +97,23 @@ impl State {
             other => {
                 let pending = self.pending.as_ref().ok_or_else(conflict)?;
                 match other {
+                    Event::Released { hash, next_nonce }
+                        if hash == pending.hash
+                            && !self.acknowledged
+                            && next_nonce == pending.nonce =>
+                    {
+                        let nonce = (pending.account, pending.api_key_index, pending.nonce);
+                        let creating = matches!(
+                            pending.operation,
+                            Operation::Ioc | Operation::Protect { .. }
+                        );
+                        let client = (pending.account, pending.client_index);
+                        self.nonces.remove(&nonce);
+                        if creating {
+                            self.clients.remove(&client);
+                        }
+                        self.pending = None;
+                    }
                     Event::Acknowledged { hash } if hash == pending.hash && !self.acknowledged => {
                         self.acknowledged = true
                     }
@@ -233,6 +259,29 @@ impl TestnetJournal {
         Ok(Some(outcome))
     }
 
+    /// Release a reservation only when the venue nonce still equals the
+    /// reserved nonce and complete history proves no matching execution. This
+    /// permits retrying the same intent after an attempted transaction that
+    /// never reached the sequencer, without weakening ambiguity handling.
+    pub fn release_unexecuted(
+        &mut self,
+        view: &AccountView,
+        next_nonce: u64,
+    ) -> Result<bool, Error> {
+        if self.failed {
+            return Err(uncertain());
+        }
+        let Some(record) = self.pending() else {
+            return Ok(false);
+        };
+        if !record.proves_not_executed(view, next_nonce)? {
+            return Ok(false);
+        }
+        let hash = record.hash.clone();
+        self.record(Event::Released { hash, next_nonce })?;
+        Ok(true)
+    }
+
     /// Returns the terminal venue order ID only after all fills agree.
     /// Absence, active orders and incomplete history preserve the reservation.
     pub fn reconcile(&mut self, view: &AccountView) -> Result<Option<u64>, Error> {
@@ -269,6 +318,9 @@ impl lighter::execution::SubmissionJournal for TestnetJournal {
             Some(_) => Ok(self.reconcile_management(view)?.is_some()),
             None => Ok(false),
         }
+    }
+    fn release_unexecuted(&mut self, view: &AccountView, next_nonce: u64) -> Result<bool, Error> {
+        TestnetJournal::release_unexecuted(self, view, next_nonce)
     }
 }
 
@@ -409,6 +461,75 @@ mod tests {
             .write_all(b"{")
             .unwrap();
         assert!(TestnetJournal::open(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_rejects_release_with_a_different_nonce() {
+        let mut state = State::default();
+        let record = intent();
+        state.apply(Event::Reserved(record.clone())).unwrap();
+        for next_nonce in [record.nonce - 1, record.nonce + 1] {
+            assert!(state
+                .apply(Event::Released {
+                    hash: record.hash.clone(),
+                    next_nonce,
+                })
+                .is_err());
+            assert!(state.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn unexecuted_release_requires_complete_history_and_unused_nonce() {
+        use lighter::account::History;
+        let path = std::env::temp_dir().join(format!(
+            "lighter-release-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let mut journal = TestnetJournal::open(&path).unwrap();
+        let mut record = intent();
+        record.client_index = (1_u64 << 48) - 1;
+        journal.record(Event::Reserved(record.clone())).unwrap();
+        let mut account = view();
+        assert!(!journal.release_unexecuted(&account, record.nonce).unwrap());
+        assert!(journal.pending().is_some());
+        account.history = Some(History {
+            order_pages: 1,
+            trade_pages: 1,
+            orders_exhausted: true,
+            trades_exhausted: true,
+            unresolved_orders: Default::default(),
+        });
+        assert!(!journal
+            .release_unexecuted(&account, record.nonce + 1)
+            .unwrap());
+        assert!(journal.release_unexecuted(&account, record.nonce).unwrap());
+        assert!(journal.pending().is_none());
+        // The proof permits the same nonce and client ID to be reserved again.
+        journal.record(Event::Reserved(record.clone())).unwrap();
+        journal
+            .record(Event::Acknowledged {
+                hash: record.hash.clone(),
+            })
+            .unwrap();
+        assert!(journal.release_unexecuted(&account, record.nonce).is_err());
+        assert!(journal.pending().is_some());
+        drop(journal);
+        let mut journal = TestnetJournal::open(&path).unwrap();
+        assert!(journal.pending().is_some());
+        let mut account = view();
+        account.history = Some(History {
+            order_pages: 1,
+            trade_pages: 1,
+            orders_exhausted: true,
+            trades_exhausted: true,
+            unresolved_orders: Default::default(),
+        });
+        account.account_index += 1;
+        assert!(journal.release_unexecuted(&account, record.nonce).is_err());
+        drop(journal);
         fs::remove_file(path).unwrap();
     }
 
