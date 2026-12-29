@@ -1898,6 +1898,7 @@ pub(super) async fn reconcile_exchange_exits(
                     &domain::model::ClientOrderFill {
                         client_order_id: fill.client_order_id,
                         order_ids: vec![fill.order_id],
+                        fill_ids: vec![fill.tid],
                         price: fill.price,
                         quantity: fill.size,
                         fee: fill.fee,
@@ -2058,6 +2059,7 @@ mod tests {
         domain::model::ClientOrderFill {
             client_order_id: ClientOrderId::new("0x1"),
             order_ids: vec![1],
+            fill_ids: Vec::new(),
             price: Decimal::ONE,
             quantity: Decimal::ONE,
             fee: Decimal::ZERO,

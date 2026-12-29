@@ -285,6 +285,8 @@ pub struct FillTotals {
 /// Fill totals resolved by `client_order_id`, across venue order ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientOrderFill {
+    /// Individual trade IDs contributing to this aggregate, when supplied by the venue.
+    pub fill_ids: Vec<u64>,
     pub client_order_id: ClientOrderId,
     pub order_ids: Vec<u64>,
     pub price: Decimal,

@@ -1968,6 +1968,7 @@ impl ExecutionClient for HyperliquidAdapter {
                 .ok_or_else(|| overflow("realized pnl"))
         })?;
         Ok(Some(ClientOrderFill {
+            fill_ids: matching.iter().map(|fill| fill.tid).collect(),
             client_order_id,
             order_ids,
             price: notional

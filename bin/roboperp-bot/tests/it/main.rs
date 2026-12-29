@@ -2903,6 +2903,7 @@ mod qualification_mocks {
             state.fills.insert(
                 client_order_id.0.clone(),
                 domain::model::ClientOrderFill {
+                    fill_ids: Vec::new(),
                     client_order_id: client_order_id.clone(),
                     order_ids: vec![order_id],
                     price,

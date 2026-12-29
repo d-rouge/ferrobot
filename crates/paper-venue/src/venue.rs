@@ -1083,6 +1083,7 @@ impl ExecutionClient for PaperVenue {
         let state = self.lock();
         if let Some((_, fill)) = state.exit_fills.get(&client_order_id.0) {
             return Ok(Some(ClientOrderFill {
+                fill_ids: Vec::new(),
                 client_order_id,
                 order_ids: vec![fill.order_id],
                 price: fill.price,
@@ -1117,6 +1118,7 @@ impl ExecutionClient for PaperVenue {
             0.0
         };
         Ok(Some(ClientOrderFill {
+            fill_ids: Vec::new(),
             client_order_id,
             order_ids,
             price: to_decimal(price),

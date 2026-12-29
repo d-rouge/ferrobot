@@ -487,6 +487,7 @@ impl ExecutionClient for MockExchange {
         };
 
         Ok(Some(ClientOrderFill {
+            fill_ids: Vec::new(),
             client_order_id,
             order_ids,
             price,
