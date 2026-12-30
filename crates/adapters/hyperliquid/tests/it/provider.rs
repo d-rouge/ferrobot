@@ -532,3 +532,42 @@ async fn history_never_returns_a_candle_still_forming_on_an_in_sync_venue() {
         "a still-forming candle was returned as closed"
     );
 }
+
+#[tokio::test]
+async fn impossible_fill_quantities_require_reconciliation() {
+    let server = MockServer::start(false).await;
+    server.set_l2_book(json!({
+        "coin": "BTC",
+        "time": now_ms(),
+        "levels": [
+            [{ "px": "100.0", "sz": "5", "n": 1 }],
+            [{ "px": "100.5", "sz": "5", "n": 1 }]
+        ]
+    }));
+    let provider = btc_adapter(&server);
+    for (filled, valid) in [("0", false), ("0.02", false), ("0.005", true)] {
+        server
+            .set_order_status_override(Some(json!({
+                "type": "order",
+                "data": { "statuses": [
+                    { "filled": { "totalSz": filled, "avgPx": "100.5", "oid": 1 } }
+                ] }
+            })))
+            .await;
+        let result = provider
+            .trade(
+                Intent::Open(Direction::Long),
+                Decimal::new(1, 2),
+                ClientOrderId::new("0x0123456789abcdef0123456789abcdef"),
+            )
+            .await;
+        if valid {
+            assert_eq!(result.unwrap().fill.quantity, Decimal::new(5, 3));
+        } else {
+            assert!(
+                matches!(result, Err(exchange_port::ExchangeError::Ambiguous { .. })),
+                "{filled}: {result:?}"
+            );
+        }
+    }
+}

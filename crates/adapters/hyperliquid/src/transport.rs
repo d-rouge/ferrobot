@@ -507,6 +507,8 @@ impl HyperliquidConnection {
         let raw_http = reqwest::Client::builder()
             .timeout(config.request_timeout)
             .connect_timeout(config.connect_timeout)
+            // A redirect must never carry a signed action to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ExchangeError::Transport {
                 message: format!("unable to build the HTTP fallback client: {error}"),
@@ -786,15 +788,22 @@ impl HyperliquidConnection {
                     }
                     Err(error) => {
                         record_failure(&self.inner, &error);
-                        // Preserve both causes instead of replacing the WS one;
-                        // keep the HTTP classification when the socket was
-                        // never connected.
-                        return Err(if matches!(last, TransportError::NotConnected) {
-                            error
-                        } else {
-                            TransportError::Network {
-                                message: format!("websocket: {last}; http: {error}"),
+                        // Preserve both causes and the HTTP classification.
+                        // The body of a 4xx stays intact because it is parsed.
+                        return Err(match error {
+                            error if matches!(last, TransportError::NotConnected) => error,
+                            TransportError::Http { status, body }
+                                if status == 429 || status >= 500 =>
+                            {
+                                TransportError::Http {
+                                    status,
+                                    body: format!("{body}; websocket: {last}"),
+                                }
                             }
+                            error @ TransportError::Http { .. } => error,
+                            error => TransportError::Network {
+                                message: format!("websocket: {last}; http: {error}"),
+                            },
                         });
                     }
                 }
@@ -851,9 +860,15 @@ impl HyperliquidConnection {
                     Ok(PostResponsePayload::Error(message)) => {
                         let error = classify_message(&message);
                         record_failure(&self.inner, &error);
-                        if error.is_retryable() {
-                            // A server-side failure after a queued action is
-                            // still an unknown outcome; never blind-resend.
+                        let refused = matches!(
+                            error,
+                            TransportError::Http { status, .. }
+                                if status != 429 && (400..500).contains(&status)
+                        );
+                        if !refused {
+                            // Only a 4xx proves that the venue refused a queued
+                            // action. Anything else is an unknown outcome;
+                            // never blind-resend.
                             force_reconnect(&self.inner);
                             return Err(TransportError::Ambiguous {
                                 message: format!(
@@ -1506,6 +1521,8 @@ async fn supervisor_loop(
         // supervisor owns its lifetime and can rebuild it from scratch.
         let socket = WebSocket::new(url.clone());
         let (handle, stream) = socket.split();
+        // This socket satisfies every reconnect requested before it exists.
+        force.borrow_and_update();
         // A new socket generation invalidates requests queued against the old
         // one; `post_ws` uses this to classify late timeouts as ambiguous.
         inner.generation.fetch_add(1, Ordering::SeqCst);
@@ -1861,6 +1878,23 @@ fn looks_transient(message: &str) -> bool {
 }
 
 fn parse_http_status(message: &str) -> Option<u16> {
+    // Socket `post` errors carry a bare status line, for example
+    // `500 Internal Server Error`. Require the matching reason phrase so that
+    // a venue message starting with a number is not mistaken for a status.
+    if let Some((code, reason)) = message.split_once(' ') {
+        let status = code
+            .parse()
+            .ok()
+            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+            .filter(|status| {
+                status
+                    .canonical_reason()
+                    .is_some_and(|expected| reason.starts_with(expected))
+            });
+        if let Some(status) = status {
+            return Some(status.as_u16());
+        }
+    }
     let marker = message.find("HTTP ")?;
     let rest = message.get(marker + 5..)?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -2111,8 +2145,83 @@ mod tests {
         assert_eq!(unwrap_info(bare), json!([1, 2, 3]));
     }
 
+    fn offline(base: &str) -> HyperliquidConnection {
+        HyperliquidConnection::connect(
+            Chain::Testnet,
+            Address::default(),
+            None,
+            Endpoints::new(
+                base.parse().unwrap(),
+                "ws://127.0.0.1:1/ws".parse().unwrap(),
+            ),
+            ConnectionConfig {
+                reconnect_base_delay: Duration::from_millis(100),
+                ..ConnectionConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_requested_during_a_rebuild_is_not_repeated() {
+        let connection = offline("http://127.0.0.1:1");
+        let inner = &connection.inner;
+        let until = |ready: fn(&Inner) -> bool| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready(inner) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        until(|inner| lock(&inner.handle).is_some()).await;
+        connection.force_reconnect();
+        until(|inner| lock(&inner.handle).is_none()).await;
+        connection.force_reconnect();
+        until(|inner| lock(&inner.handle).is_some()).await;
+        // Longer than another rebuild would need.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(inner.generation.load(Ordering::SeqCst), 2);
+        assert!(lock(&inner.handle).is_some());
+    }
+
+    #[tokio::test]
+    async fn requests_are_not_forwarded_by_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = other.local_addr().unwrap();
+        let connection = offline(&format!("http://{}", origin.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let body = json!({"type": "allMids"});
+        tokio::select! {
+            result = connection.info_http(&body) => assert!(matches!(
+                result,
+                Err(TransportError::Http { status: 307, .. })
+            )),
+            _ = other.accept() => panic!("the request followed a redirect"),
+        }
+    }
+
     #[test]
     fn http_status_is_extracted_from_library_messages() {
+        assert_eq!(parse_http_status("500 Internal Server Error"), Some(500));
+        assert_eq!(
+            parse_http_status("422 Unprocessable Entity: bad order"),
+            Some(422)
+        );
+        for text in ["500", "500 is not a valid size", "42900 Too Many Requests"] {
+            assert_eq!(parse_http_status(text), None, "{text}");
+        }
         assert_eq!(
             parse_http_status("[open_orders] HTTP 503 Service Unavailable body=x"),
             Some(503)

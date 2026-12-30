@@ -170,6 +170,14 @@ pub trait Provider: MarketDataStream {
         let fill = client
             .execute_ioc(&details.symbol, side, &quote, quantity, reduce_only, id)
             .await?;
+        if fill.quantity <= Decimal::ZERO || fill.quantity > quantity {
+            return Err(ExchangeError::Ambiguous {
+                message: format!(
+                    "order {} acknowledged with an impossible quantity {}; reconcile before retry",
+                    fill.order_id, fill.quantity
+                ),
+            });
+        }
         let slippage_bps =
             slippage_bps(side, &quote, &fill).map_err(|_| ExchangeError::Ambiguous {
                 message: format!(

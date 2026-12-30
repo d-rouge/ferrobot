@@ -30,6 +30,12 @@ pub fn select(mode: &str, args: &[String]) -> Result<Route, &'static str> {
     if count("--provider") > 1 || args.iter().any(|arg| arg.starts_with("--provider=")) {
         return Err("use a single --provider NAME");
     }
+    if count("--mode") > 1
+        || args.iter().any(|arg| arg.starts_with("--mode="))
+        || (count("--mode") == 1 && crate::flag_value(args, "--mode").is_none())
+    {
+        return Err("use a single --mode NAME");
+    }
     let named = crate::flag_value(args, "--provider");
     if count("--provider") == 1 && named.is_none() {
         return Err("missing provider name");
@@ -39,7 +45,7 @@ pub fn select(mode: &str, args: &[String]) -> Result<Route, &'static str> {
         ("paper", Some("lighter")) => Route::Paper(Some(PaperSource::Lighter)),
         #[cfg(feature = "lighter-testnet")]
         ("exchange", Some("lighter")) if count("--testnet") == 1 => Route::LighterTestnet,
-        ("exchange", None) => Route::Hyperliquid,
+        ("exchange", None | Some("hyperliquid")) => Route::Hyperliquid,
         (_, None) => Route::Local,
         _ => return Err("unsupported provider for this mode"),
     };
@@ -105,6 +111,15 @@ mod tests {
         };
         assert_eq!(choose("paper", ""), Ok(Route::Paper(None)));
         assert_eq!(choose("exchange", ""), Ok(Route::Hyperliquid));
+        assert_eq!(
+            choose("exchange", "--provider hyperliquid"),
+            Ok(Route::Hyperliquid)
+        );
+        assert!(choose("paper", "--provider hyperliquid").is_err());
+        assert_eq!(choose("replay", "--mode replay"), Ok(Route::Local));
+        for args in ["--mode", "--mode=exchange", "--mode replay --mode exchange"] {
+            assert!(choose("replay", args).is_err(), "{args}");
+        }
         assert_eq!(
             choose("paper", "--provider lighter --auto"),
             Ok(Route::Paper(Some(PaperSource::Lighter)))

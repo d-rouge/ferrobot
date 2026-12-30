@@ -76,7 +76,9 @@ fn print_help() {
     println!("  layers  Verify dependency layering");
     println!("  corpus  Run the hostile-input sweep corpus");
     #[cfg(target_os = "linux")]
-    println!("  mcp     Check the MCP inventory and synthetic catalog (fails until production complete)");
+    println!(
+        "  mcp     Check the MCP inventory and synthetic catalog (fails until production complete)"
+    );
     println!("  ci      Run workspace checks, adapter contracts, corpus and parity");
     println!("  help    Show this help");
 }

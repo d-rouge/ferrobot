@@ -11,12 +11,69 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use tokio::sync::{mpsc, watch};
 
-use super::{interval_ms, invalid, stream::now, transport, Error, Perpetual};
+use super::{interval_ms, invalid, stream::now, transport, Error, Perpetual, Quotes};
 
 type Quote = (MarketQuote, Timestamp);
+
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+const CANDLE_ATTEMPTS: usize = 6;
+const CANDLE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Keep the latest observation until the last reader is dropped. A retryable
+/// failure is published and followed by a new connection, so an outage makes
+/// the book unavailable without ending the session.
+async fn publish(
+    mut stream: Quotes,
+    sender: watch::Sender<Option<Result<Quote, Error>>>,
+    base: Duration,
+) {
+    let mut delay = base;
+    loop {
+        let result = tokio::select! {
+            _ = sender.closed() => return,
+            result = stream.read_with_reset(|| { sender.send_replace(None); }) => result,
+        };
+        let failure = result.as_ref().err().map(Error::is_retryable);
+        if sender.send(Some(result)).is_err() {
+            return;
+        }
+        match failure {
+            None => delay = base,
+            Some(false) => return,
+            Some(true) => {
+                tokio::select! {
+                    _ = sender.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                delay = delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+            }
+        }
+    }
+}
+
+/// Fetch one closed bar, allowing for late publication and short outages.
+/// `None` ends the stream: a missing bar is never skipped.
+async fn closed_bar<F: Future<Output = Result<Vec<Candle>, Error>>>(
+    mut fetch: impl FnMut() -> F,
+    mut delay: Duration,
+) -> Option<Candle> {
+    for attempt in 0..CANDLE_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2);
+        }
+        match fetch().await {
+            Ok(mut bars) => return bars.pop(),
+            Err(error) if error.is_retryable() => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
 /// A single market and ledger for the lifetime of the paper session.
 pub struct LighterPaper {
@@ -48,20 +105,10 @@ impl Perpetual {
         {
             return Err(invalid("paper settings conflict with Lighter instrument"));
         }
-        let mut stream = self.quotes();
+        let stream = self.quotes();
         let connections = stream.connections.clone();
         let (sender, quotes) = watch::channel(None);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _=sender.closed()=>break,
-                    result=stream.read_with_reset(||{sender.send_replace(None);})=>{
-                        let failed=result.is_err();
-                        if sender.send(Some(result)).is_err()||failed{break}
-                    }
-                }
-            }
-        });
+        tokio::spawn(publish(stream, sender, RECONNECT_DELAY));
         Ok(LighterPaper {
             market: self,
             account,
@@ -85,7 +132,7 @@ impl LighterPaper {
     pub fn latest_quote(&self) -> Result<Option<Quote>, Error> {
         match &*self.quotes.borrow() {
             Some(Ok((q, ts))) if self.fresh(*ts) => Ok(Some((q.clone(), *ts))),
-            Some(Err(e)) => Err(e.clone()),
+            Some(Err(e)) if !e.is_retryable() => Err(e.clone()),
             _ => Ok(None),
         }
     }
@@ -144,11 +191,13 @@ impl Provider for LighterPaper {
     }
     async fn quote(&self) -> Result<Quote, Error> {
         let mut rx = self.quotes.clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last = None;
+        let fresh = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx.borrow_and_update().clone() {
                     Some(Ok((q, ts))) if self.fresh(ts) => return Ok((q, ts)),
-                    Some(Err(e)) => return Err(e),
+                    Some(Err(e)) if !e.is_retryable() => return Err(e),
+                    Some(Err(e)) => last = Some(e),
                     _ => {}
                 }
                 rx.changed()
@@ -156,8 +205,8 @@ impl Provider for LighterPaper {
                     .map_err(|_| transport("quote stream ended"))?;
             }
         })
-        .await
-        .map_err(|_| transport("no fresh Lighter quote"))?
+        .await;
+        fresh.unwrap_or_else(|_| Err(last.unwrap_or_else(|| transport("no fresh Lighter quote"))))
     }
     async fn history(
         &self,
@@ -190,10 +239,12 @@ impl MarketDataStream for LighterPaper {
                     _=tx.closed()=>break,
                     _=tokio::time::sleep(Duration::from_millis((end+1000).saturating_sub(clock)))=>{}
                 }
-                let Ok(mut bars) = market.history(tf.clone(), 1, Timestamp(end)).await else {
-                    break;
+                let fetch = || market.history(tf.clone(), 1, Timestamp(end));
+                let bar = tokio::select! {
+                    _ = tx.closed() => break,
+                    bar = closed_bar(fetch, CANDLE_RETRY_DELAY) => bar,
                 };
-                let Some(bar) = bars.pop() else { break };
+                let Some(bar) = bar else { break };
                 if tx.send(bar).await.is_err() {
                     break;
                 }
@@ -216,5 +267,108 @@ impl exchange_port::PaperFeed for LighterPaper {
 
     async fn settlement_at(&self, at: Timestamp) -> Result<Decimal, Error> {
         LighterPaper::settlement_at(self, at).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use domain::model::PriceSource;
+    use futures::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn refuse(listener: &TcpListener, status: &str) {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let _ = tcp.read(&mut [0_u8; 4096]).await.unwrap();
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tcp.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quotes_resume_after_a_retryable_failure_and_stop_on_a_fatal_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (sender, mut quotes) = watch::channel(None);
+        let task = tokio::spawn(publish(
+            Quotes::at(url, 0),
+            sender,
+            Duration::from_millis(1),
+        ));
+
+        refuse(&listener, "429 Too Many Requests").await;
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the stream must reconnect")
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        ws.send(Message::text(json!({"type":"connected"}).to_string()))
+            .await
+            .unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws.send(Message::text(
+            json!({"type":"subscribed/order_book","channel":"order_book:0","timestamp":now().unwrap(),
+                "order_book":{"code":0,"nonce":7,"begin_nonce":0,
+                    "bids":[{"price":"99","size":"3"}],"asks":[{"price":"101","size":"1"}]}})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        quotes
+            .wait_for(
+                |value| matches!(value, Some(Ok((quote, _))) if quote.bid == Decimal::from(99)),
+            )
+            .await
+            .unwrap();
+
+        drop(ws);
+        refuse(&listener, "403 Forbidden").await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a fatal error ends the stream")
+            .unwrap();
+        assert!(matches!(
+            &*quotes.borrow(),
+            Some(Err(Error::Http4xx { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_late_bar_is_retried_but_never_replaced() {
+        let bar = Candle {
+            symbol: Symbol::new("BTC-PERP", "testnet", "perp"),
+            timeframe: Timeframe("5m".into()),
+            open_time: Timestamp(0),
+            close_time: Timestamp(299_999),
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ONE,
+            source: PriceSource("lighter".into()),
+            observed_at: Timestamp(300_000),
+        };
+        let run = |replies: Vec<Result<Vec<Candle>, Error>>| async move {
+            let mut replies = replies.into_iter();
+            closed_bar(
+                || std::future::ready(replies.next().unwrap_or_else(|| Err(transport("down")))),
+                Duration::ZERO,
+            )
+            .await
+        };
+        let late = || Err(super::super::protocol("missing closed Lighter candles"));
+        assert_eq!(
+            run(vec![late(), late(), Ok(vec![bar.clone()])]).await,
+            Some(bar.clone())
+        );
+        assert!(run(vec![Err(invalid("fatal")), Ok(vec![bar])])
+            .await
+            .is_none());
+        assert!(run(Vec::new()).await.is_none());
     }
 }

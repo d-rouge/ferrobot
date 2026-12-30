@@ -217,7 +217,8 @@ impl HyperliquidAdapter {
             }
         };
         // Time-range info replies are capped per page; continue from the last
-        // timestamp and de-duplicate by hash until a short page arrives.
+        // timestamp and drop repeated entries until a short page arrives. One
+        // transaction hash can carry several movements, so it is not a key.
         let mut updates: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut cursor = start;
@@ -233,17 +234,12 @@ impl HyperliquidAdapter {
             for update in page {
                 let time = ledger_time(&update)?;
                 last_time = last_time.max(time);
-                let key = update
-                    .get("hash")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| update.to_string());
-                if seen.insert(key) {
+                if seen.insert(update.to_string()) {
                     updates.push(update);
                     added += 1;
                 }
             }
-            if page_len < LEDGER_PAGE_LIMIT {
+            if page_len < INFO_PAGE_LIMIT {
                 break;
             }
             if added == 0 {
@@ -273,7 +269,7 @@ impl HyperliquidAdapter {
             .await
             .map_err(TransportError::into_exchange_error)?;
         Ok(status.is_some_and(|update| {
-            update.order.coin == symbol.market && terminal_without_fills(&update)
+            update.order.coin == self.market && terminal_without_fills(&update)
         }))
     }
 
@@ -834,9 +830,9 @@ impl HyperliquidAdapter {
     ) -> Result<Vec<OrderResponseStatus>, ExchangeError> {
         match self.submit(Action::Order(batch)).await? {
             OkResponse::Order { statuses } => Ok(statuses),
-            other => Err(ExchangeError::MalformedInput {
-                message: format!("unexpected Hyperliquid order response: {other:?}"),
-            }),
+            other => Err(ambiguous(format!(
+                "unexpected Hyperliquid order response: {other:?}"
+            ))),
         }
     }
 
@@ -1121,7 +1117,7 @@ impl HyperliquidAdapter {
                 .await
                 .map_err(TransportError::into_exchange_error)?;
             // A saturated response cannot certify coverage.
-            if updates.len() < 500 {
+            if updates.len() < INFO_PAGE_LIMIT {
                 history.funding_pages = 1;
                 history.funding = updates
                     .into_iter()
@@ -1268,6 +1264,13 @@ fn invalid(message: impl Into<String>) -> ExchangeError {
     }
 }
 
+/// A submitted write without a definitive outcome. Reconcile, never resend.
+fn ambiguous(message: impl Into<String>) -> ExchangeError {
+    ExchangeError::Ambiguous {
+        message: message.into(),
+    }
+}
+
 // A cancellation ends the residual order. It does not erase prior executions.
 fn terminal_without_fills(update: &hypersdk::hypercore::OrderUpdate<BasicOrder>) -> bool {
     update.order.orig_sz > Decimal::ZERO
@@ -1325,7 +1328,7 @@ fn parse_ledger_decimal(value: &Value) -> Option<Decimal> {
 /// Smallest page size documented for Hyperliquid time-range info replies
 /// (observed caps are larger). Any page at least this long may be truncated,
 /// so the next page is requested; only a shorter page ends the window.
-const LEDGER_PAGE_LIMIT: usize = 500;
+const INFO_PAGE_LIMIT: usize = 500;
 
 /// Which ledger the adapter's reported account equity is drawn from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1815,17 +1818,18 @@ impl ExecutionClient for HyperliquidAdapter {
                 fee: None,
                 realized_pnl: None,
             }),
-            Some(OrderResponseStatus::Resting { oid, .. }) => Err(invalid(format!(
+            // Without a fill or a refusal the order may still execute.
+            Some(OrderResponseStatus::Resting { oid, .. }) => Err(ambiguous(format!(
                 "Hyperliquid IOC order {oid} rested instead of filling"
             ))),
             Some(OrderResponseStatus::Error(reason)) => Err(TransportError::Venue {
                 message: reason.clone(),
             }
             .into_exchange_error()),
-            Some(other) => Err(invalid(format!(
+            Some(other) => Err(ambiguous(format!(
                 "Hyperliquid order was not filled: {other:?}"
             ))),
-            None => Err(invalid("Hyperliquid returned no order status")),
+            None => Err(ambiguous("Hyperliquid returned no order status")),
         }
     }
 
@@ -2064,46 +2068,55 @@ impl ExecutionClient for HyperliquidAdapter {
             })
             .await?;
 
-        if statuses.len() != legs {
-            return Err(ExchangeError::Protocol {
-                message: format!(
-                    "protection batch returned {} statuses for {legs} orders (stop {stop_id})",
-                    statuses.len()
-                ),
-            });
-        }
-        let mut executed = Vec::new();
-        for (index, status) in statuses.iter().enumerate() {
-            let leg = if index == 0 { "stop" } else { "target" };
-            match status {
+        let refusal = statuses
+            .iter()
+            .enumerate()
+            .find_map(|(index, status)| match status {
                 OrderResponseStatus::Error(reason) => {
-                    return Err(TransportError::Venue {
-                        message: format!(
-                            "protection {leg} leg rejected: {reason} (stop {stop_id})"
-                        ),
-                    }
-                    .into_exchange_error())
+                    let leg = if index == 0 { "stop" } else { "target" };
+                    Some(format!(
+                        "protection {leg} leg rejected: {reason} (stop {stop_id})"
+                    ))
                 }
-                OrderResponseStatus::Filled { .. } => executed.push(leg),
-                OrderResponseStatus::Resting { .. }
-                | OrderResponseStatus::WaitingForTrigger
-                | OrderResponseStatus::WaitingForFill
-                | OrderResponseStatus::Success => {}
-            }
-        }
-        if !executed.is_empty() {
-            let position = self.position_size(symbol).await?;
-            return Err(ExchangeError::Ambiguous {
-                message: format!(
-                    "protection leg(s) {executed:?} executed immediately; position={position}; reconcile stop {stop_id}"
-                ),
+                _ => None,
             });
+        if let Some(message) = refusal {
+            // A refusal is definitive only if no other leg can be resting.
+            return Err(if statuses.iter().all(OrderResponseStatus::is_err) {
+                TransportError::Venue { message }.into_exchange_error()
+            } else {
+                ambiguous(message)
+            });
+        }
+        if statuses.len() != legs {
+            return Err(ambiguous(format!(
+                "protection batch returned {} statuses for {legs} orders (stop {stop_id})",
+                statuses.len()
+            )));
+        }
+        // The orders are live from here on: a failed read leaves them unverified.
+        let unverified = |error: ExchangeError| {
+            ambiguous(format!(
+                "protection submitted but unverified: {error} (stop {stop_id})"
+            ))
+        };
+        let executed: Vec<_> = statuses
+            .iter()
+            .zip(["stop", "target"])
+            .filter(|(status, _)| matches!(status, OrderResponseStatus::Filled { .. }))
+            .map(|(_, leg)| leg)
+            .collect();
+        if !executed.is_empty() {
+            let position = self.position_size(symbol).await.map_err(unverified)?;
+            return Err(ambiguous(format!(
+                "protection leg(s) {executed:?} executed immediately; position={position}; reconcile stop {stop_id}"
+            )));
         }
 
         // Verify that each requested trigger is resting.
         let mut visible = false;
         for _ in 0..10 {
-            let open = self.open_orders(symbol).await?;
+            let open = self.open_orders(symbol).await.map_err(unverified)?;
             let resting = |price, id: &ClientOrderId| {
                 open.iter().any(|order| {
                     order.client_order_id == *id
@@ -2123,9 +2136,9 @@ impl ExecutionClient for HyperliquidAdapter {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         if !visible {
-            return Err(ExchangeError::Ambiguous {
-                message: format!("protection accepted but not visible yet (stop {stop_id})"),
-            });
+            return Err(ambiguous(format!(
+                "protection accepted but not visible yet (stop {stop_id})"
+            )));
         }
 
         Ok(ProtectionOrderIds {
@@ -2193,19 +2206,39 @@ impl ExecutionClient for HyperliquidAdapter {
         if self.spot.is_some() {
             return Ok(Vec::new());
         }
-        let updates = self
-            .connection
-            .user_funding(self.connection.account(), start_time.0, end_time.0)
-            .await
-            .map_err(TransportError::into_exchange_error)?;
-        Ok(updates
-            .into_iter()
-            .filter(|update| update.delta.coin == self.market)
-            .map(|update| FundingCharge {
-                charge_time: Timestamp(update.time),
-                amount: -update.delta.usdc,
-            })
-            .collect())
+        // The page limit covers every market on the account. Continue from the
+        // last timestamp until a short page arrives, dropping repeated rows.
+        let mut charges = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = start_time.0;
+        loop {
+            let page = self
+                .connection
+                .user_funding(self.connection.account(), cursor, end_time.0)
+                .await
+                .map_err(TransportError::into_exchange_error)?;
+            let full = page.len() >= INFO_PAGE_LIMIT;
+            let known = seen.len();
+            for update in page {
+                cursor = cursor.max(update.time);
+                if seen.insert((update.time, update.delta.coin.clone()))
+                    && update.delta.coin == self.market
+                {
+                    charges.push(FundingCharge {
+                        charge_time: Timestamp(update.time),
+                        amount: -update.delta.usdc,
+                    });
+                }
+            }
+            if !full {
+                return Ok(charges);
+            }
+            if seen.len() == known {
+                return Err(ExchangeError::Protocol {
+                    message: "funding history page cannot be advanced".into(),
+                });
+            }
+        }
     }
 
     async fn cancel_order(&self, symbol: &Symbol, order_id: &OrderId) -> Result<(), ExchangeError> {

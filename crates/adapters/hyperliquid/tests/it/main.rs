@@ -61,6 +61,9 @@ struct MockState {
     ledger_updates: std::sync::Mutex<Value>,
     abstraction: std::sync::Mutex<Value>,
     hang_action: std::sync::Mutex<bool>,
+    /// Reply to every socket post of this type with a venue `error` payload.
+    post_error: std::sync::Mutex<Option<(&'static str, &'static str)>>,
+    funding_updates: std::sync::Mutex<Value>,
     http_status: AtomicU64,
     flood_bbo: std::sync::Mutex<usize>,
     http_requests: AtomicU64,
@@ -125,6 +128,8 @@ impl MockServer {
             ledger_updates: std::sync::Mutex::new(json!([])),
             abstraction: std::sync::Mutex::new(json!("disabled")),
             hang_action: std::sync::Mutex::new(false),
+            post_error: std::sync::Mutex::new(None),
+            funding_updates: std::sync::Mutex::new(json!([])),
             http_status: AtomicU64::new(200),
             flood_bbo: std::sync::Mutex::new(0),
             http_requests: AtomicU64::new(0),
@@ -217,6 +222,14 @@ impl MockServer {
 
     fn set_hang_action(&self, hang: bool) {
         *self.state.hang_action.lock().unwrap() = hang;
+    }
+
+    fn set_post_error(&self, error: Option<(&'static str, &'static str)>) {
+        *self.state.post_error.lock().unwrap() = error;
+    }
+
+    fn set_funding_updates(&self, updates: Value) {
+        *self.state.funding_updates.lock().unwrap() = updates;
     }
 
     fn set_http_status(&self, status: u64) {
@@ -421,6 +434,16 @@ async fn handle_client_message(
             state.posts.lock().await.push(message.clone());
             let id = message.get("id").and_then(Value::as_u64).unwrap_or(0);
             let request = message.get("request").cloned().unwrap_or(Value::Null);
+            let failure = *state.post_error.lock().unwrap();
+            if let Some((_, payload)) = failure
+                .filter(|(kind, _)| request.get("type").and_then(Value::as_str) == Some(*kind))
+            {
+                let reply = json!({
+                    "channel": "post",
+                    "data": { "id": id, "response": { "type": "error", "payload": payload } }
+                });
+                return write_text(socket, &reply.to_string()).await;
+            }
             match request.get("type").and_then(Value::as_str) {
                 Some("info") => {
                     let body = request.get("payload").cloned().unwrap_or(Value::Null);
@@ -526,7 +549,7 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
             }
         }
         Some("frontendOpenOrders") => json!(open_orders),
-        Some("userFunding") => json!([]),
+        Some("userFunding") => time_page(body, &state.funding_updates.lock().unwrap()),
         Some("userFillsByTime") => {
             state
                 .fills_override
@@ -638,30 +661,7 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
         ]),
         Some("predictedFundings") => state.predicted_fundings.lock().unwrap().clone(),
         Some("userNonFundingLedgerUpdates") => {
-            // Like the venue: inclusive time range, at most 500 entries per page.
-            let start = body.get("startTime").and_then(Value::as_u64).unwrap_or(0);
-            let end = body
-                .get("endTime")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::MAX);
-            let updates = state.ledger_updates.lock().unwrap().clone();
-            let page: Vec<Value> = updates
-                .as_array()
-                .map(|updates| {
-                    updates
-                        .iter()
-                        .filter(|update| {
-                            update
-                                .get("time")
-                                .and_then(Value::as_u64)
-                                .is_none_or(|time| (start..=end).contains(&time))
-                        })
-                        .take(500)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!(page)
+            time_page(body, &state.ledger_updates.lock().unwrap())
         }
         Some("spotMeta") => json!({
             "universe": [{"name":"@7","index":7,"tokens":[12,0]}],
@@ -702,6 +702,29 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
         }),
         _ => json!({}),
     }
+}
+
+/// Like the venue: inclusive time range, at most 500 entries per page.
+fn time_page(body: &Value, updates: &Value) -> Value {
+    let start = body.get("startTime").and_then(Value::as_u64).unwrap_or(0);
+    let end = body
+        .get("endTime")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::MAX);
+    let page: Vec<Value> = updates
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|update| {
+            update
+                .get("time")
+                .and_then(Value::as_u64)
+                .is_none_or(|time| (start..=end).contains(&time))
+        })
+        .take(500)
+        .cloned()
+        .collect();
+    json!(page)
 }
 
 fn coin_for_asset(asset: u64) -> String {
@@ -2264,10 +2287,12 @@ async fn cancel_order_is_idempotent_and_verifies_the_venue() {
         .await
         .expect("cancel open order");
     assert!(server.state.open_orders.lock().await.is_empty());
-    assert!(adapter
-        .order_definitively_unfilled(&symbol, &id)
-        .await
-        .unwrap());
+    for symbol in [&symbol, &Symbol::new("BTC-PERP", "testnet", "perp")] {
+        assert!(adapter
+            .order_definitively_unfilled(symbol, &id)
+            .await
+            .unwrap());
+    }
     assert!(adapter
         .find_order_fills(id, Timestamp(0))
         .await
@@ -2450,7 +2475,23 @@ async fn partial_protection_responses_are_not_reported_as_success() {
                 || error.to_string().contains("stop"),
             "{error}"
         );
+        assert!(
+            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            "a leg may be live: {error:?}"
+        );
     }
+
+    // The venue refused the whole batch: nothing can be resting.
+    server
+        .set_order_status_override(Some(json!({
+            "type": "order",
+            "data": { "statuses": [{ "error": "invalid stop" }, { "error": "invalid target" }] }
+        })))
+        .await;
+    assert!(matches!(
+        run(&adapter, &symbol, stop, target).await,
+        Err(exchange_port::ExchangeError::InvalidOrder { .. })
+    ));
 
     server
         .set_order_status_override(Some(json!({
@@ -3284,6 +3325,16 @@ async fn net_transfers_sum_deposits_withdrawals_and_transfers_in_the_utc_window(
         Decimal::from(750)
     );
 
+    // One transaction can carry several distinct movements.
+    server.set_ledger_updates(json!([
+        {"time": 1000_u64, "hash": "0x1", "delta": {"type": "deposit", "usdc": "100.0"}},
+        {"time": 1000_u64, "hash": "0x1", "delta": {"type": "withdraw", "usdc": "40.0", "nonce": 1, "fee": "1.0"}}
+    ]));
+    assert_eq!(
+        adapter.net_transfers_between(1000, 5000).await.unwrap(),
+        Decimal::from(60)
+    );
+
     // Malformed, unknown or ambiguous USDC entries fail closed.
     for delta in [
         json!({"type": "mystery", "usdc": "10.0"}),
@@ -3294,4 +3345,132 @@ async fn net_transfers_sum_deposits_withdrawals_and_transfers_in_the_utc_window(
         server.set_ledger_updates(json!([{"time": 2000_u64, "hash": "0x2", "delta": delta}]));
         assert!(adapter.net_transfers_between(1000, 5000).await.is_err());
     }
+}
+
+fn btc_adapter(server: &MockServer) -> HyperliquidAdapter {
+    HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .expect("adapter")
+}
+
+async fn try_ioc(
+    adapter: &HyperliquidAdapter,
+) -> Result<domain::model::Fill, exchange_port::ExchangeError> {
+    adapter
+        .execute_ioc(
+            &Symbol::from("BTC"),
+            Direction::Long,
+            &test_quote(),
+            Decimal::new(1, 2),
+            false,
+            ClientOrderId::new("0x0123456789abcdef0123456789abcdef"),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn socket_status_lines_keep_writes_ambiguous_and_reads_recoverable() {
+    let server = MockServer::start(false).await;
+    let adapter = btc_adapter(&server);
+
+    // Observed on testnet: the payload is a bare HTTP status line.
+    for payload in ["500 Internal Server Error", "something unexpected"] {
+        server.set_post_error(Some(("action", payload)));
+        let error = try_ioc(&adapter).await.expect_err("the write failed");
+        assert!(
+            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            "{payload}: {error:?}"
+        );
+    }
+    server.set_post_error(Some(("action", "422 Unprocessable Entity: bad order")));
+    let error = try_ioc(&adapter).await.expect_err("the write was refused");
+    assert!(
+        matches!(error, exchange_port::ExchangeError::InvalidOrder { .. }),
+        "{error:?}"
+    );
+
+    let account = TEST_ACCOUNT.parse::<Address>().unwrap();
+    server.set_post_error(Some(("info", "500 Internal Server Error")));
+    adapter
+        .connection()
+        .clearinghouse_state(account)
+        .await
+        .expect("a failed socket read falls back to HTTP");
+    assert!(adapter.connection().health().http_fallbacks >= 1);
+
+    // Both paths fail: the HTTP class must survive.
+    server.set_http_status(429);
+    let error = adapter
+        .position_size(&Symbol::from("BTC"))
+        .await
+        .expect_err("both transports failed");
+    assert!(
+        matches!(error, exchange_port::ExchangeError::RateLimit { .. }),
+        "{error:?}"
+    );
+    server.set_http_status(400);
+    let error = adapter
+        .position_size(&Symbol::from("BTC"))
+        .await
+        .expect_err("both transports failed");
+    assert_eq!(error.message(), "rate limited");
+}
+
+#[tokio::test]
+async fn unclear_ioc_replies_require_reconciliation() {
+    let server = MockServer::start(false).await;
+    let adapter = btc_adapter(&server);
+    for reply in [
+        json!({ "type": "order", "data": { "statuses": [] } }),
+        json!({ "type": "order", "data": { "statuses": ["waitingForFill"] } }),
+        json!({ "type": "order", "data": { "statuses": [{ "resting": { "oid": 1 } }] } }),
+        json!({ "type": "default" }),
+    ] {
+        server.set_order_status_override(Some(reply.clone())).await;
+        let error = try_ioc(&adapter).await.expect_err("no definitive fill");
+        assert!(
+            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            "{reply}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn funding_charges_cover_every_page_or_fail() {
+    let server = MockServer::start(false).await;
+    let adapter = btc_adapter(&server);
+    let symbol = Symbol::from("BTC");
+    let row = |time: u64, coin: &str| {
+        json!({"time": time, "hash": "0x0", "delta": {
+            "type": "funding", "coin": coin, "usdc": "-1.0", "szi": "1.0", "fundingRate": "0.0001"
+        }})
+    };
+    // Rows of other markets consume the shared page limit.
+    let updates: Vec<Value> = (0..400_u64)
+        .flat_map(|hour| [row(1000 + hour, "BTC"), row(1000 + hour, "ETH")])
+        .collect();
+    server.set_funding_updates(json!(updates));
+    let charges = adapter
+        .funding_charges(&symbol, Timestamp(1000), Timestamp(5000))
+        .await
+        .unwrap();
+    assert_eq!(charges.len(), 400);
+    assert!(charges
+        .windows(2)
+        .all(|pair| pair[0].charge_time < pair[1].charge_time));
+
+    let stuck: Vec<Value> = (0..600)
+        .map(|index| row(1000, &format!("COIN{index}")))
+        .collect();
+    server.set_funding_updates(json!(stuck));
+    assert!(adapter
+        .funding_charges(&symbol, Timestamp(1000), Timestamp(5000))
+        .await
+        .is_err());
 }

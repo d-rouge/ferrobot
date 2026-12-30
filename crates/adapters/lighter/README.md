@@ -68,6 +68,10 @@ clock. Only `pause` and `next_wakeup` commands are accepted after startup.
 - During exposure the loop reviews fresh book observations at roughly
   one-second intervals. Watchdogs continue while REST calls are pending.
   The paper model still checks protective fills against closed 5m candles.
+- If the quote stream stays down, the session reports `lighter_book_unavailable`
+  and keeps reconnecting, waiting 5 to 60 seconds between rounds. New entries
+  and book reviews wait for a fresh book. An error that cannot be retried ends
+  the session.
 - The oldest missing settlement takes priority. Missing funding is reported
   and retried after a minute. It is never inferred as zero. A missing
   settlement can prevent accounting from becoming current on testnet.

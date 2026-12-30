@@ -688,7 +688,8 @@ owns the Lighter reservation format and persists the resulting evidence.
 
 4. For CLI integration register the mode in
    [providers.rs](bin/roboperp-bot/src/providers.rs). Paper without a provider
-   uses input events. Exchange without a provider retains Hyperliquid.
+   uses input events. Exchange without a provider, or with
+   `--provider hyperliquid`, uses Hyperliquid.
    Unknown explicit selections fail before authentication. Implement the
    provider factory, interval validation and input decoding for each paper
    source. Preserve its account namespace across restarts. A matrix entry
