@@ -193,7 +193,23 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     );
     let mut boundary = make(4, second.epoch);
     boundary.envelope.recorded_at_ms = 200;
-    audit.append(&second, &boundary).await.unwrap();
+    boundary.event = AuditEvent::ConnectionObserved {
+        snapshot: Some(Box::new(domain::model::ConnectionSnapshot {
+            as_of_ms: 200,
+            reconnects: 5,
+            ..Default::default()
+        })),
+        reconnects: 1,
+        http_fallbacks: 0,
+        skew_ms: None,
+        max_clock_skew_ms: 500,
+        skew_alarms: 0,
+    };
+    for _ in 0..2 {
+        audit.append(&second, &boundary).await.unwrap();
+    }
+    let filter = doc! {"botName":&bot,"event":"connection_observed","payload.snapshot.reconnects":5,"payload.reconnects":1};
+    assert_eq!(logs.count_documents(filter).await.unwrap(), 1);
     use domain::model::{
         FundingCharge, ReconciliationFill, Timestamp, VenueBoundary, VenueHistory,
     };

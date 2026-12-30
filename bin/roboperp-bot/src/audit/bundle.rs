@@ -86,6 +86,7 @@ pub struct AuditEvent {
     pub funding: Option<Decimal>,
     /// `venue_fill`, `trade_ohlc`, `unknown` or `None` when absent.
     pub exit_price_source: Option<String>,
+    pub exit_evidence: Option<journal::ExitEvidence>,
     pub trigger_candle: Option<AuditCandle>,
     pub funding_unavailable: bool,
     pub candle_unavailable: bool,
@@ -612,6 +613,7 @@ fn trade_dossier(
                 "funding": opt_dec(exit.funding),
                 "reason": reason_name(&exit.reason),
                 "exit_price_source": exit.exit_price_source,
+                "exit_evidence": exit.exit_evidence,
                 "has_trigger_candle": exit.trigger_candle.is_some(),
                 "funding_unavailable": exit.funding_unavailable,
                 "candle_unavailable": exit.candle_unavailable,

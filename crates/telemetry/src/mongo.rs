@@ -12,7 +12,7 @@ use mongodb::options::{
 };
 use mongodb::{Client, ClientSession, IndexModel};
 
-use crate::BotLogEntry;
+use crate::{BotDescription, BotLogEntry, ExecutionMode, Network};
 
 mod audit_store;
 pub use audit_store::{AuditAppend, AuditStore};
@@ -1112,7 +1112,11 @@ impl MongoStore {
             if field.is_empty() || field.starts_with('$') || field.contains('.') {
                 return Err(error("invalid runtime field name"));
             }
-            fields.insert(format!("runtime.{field}"), value);
+            if field == "connectionHealth" {
+                fields.insert(field, value);
+            } else {
+                fields.insert(format!("runtime.{field}"), value);
+            }
         }
         self.majority_collection::<Document>(BOTS)
             .update_one(doc! { "_id": bot_name }, doc! { "$set": fields })
@@ -1136,6 +1140,36 @@ impl MongoStore {
             .update_one(
                 doc! { "_id": bot_name },
                 doc! { "$set": { "runtime.portfolio": portfolio }, "$setOnInsert": { "name": bot_name } },
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    /// Update only controller metadata. Registration must never manufacture a
+    /// heartbeat, replace a safety snapshot or edit the operator's settings.
+    pub async fn publish_bot_description(
+        &self,
+        bot: &str,
+        network: Network,
+        mode: ExecutionMode,
+        description: &BotDescription,
+    ) -> Result<(), StoreError> {
+        if bot.is_empty() {
+            return Err(error("bot name is required"));
+        }
+        let description = mongodb::bson::to_document(description)
+            .map_err(|e| StoreError(format!("encode description: {e}")))?;
+        let mode = mongodb::bson::to_bson(&mode)
+            .map_err(|e| StoreError(format!("encode execution mode: {e}")))?;
+        self.majority_collection::<Document>(BOTS)
+            .update_one(
+                doc! { "_id": bot },
+                doc! { "$set": {
+                    "description": description,
+                    "network": network.as_str(),
+                    "capabilities.executionMode": mode,
+                }, "$setOnInsert": { "name": bot } },
             )
             .upsert(true)
             .await?;

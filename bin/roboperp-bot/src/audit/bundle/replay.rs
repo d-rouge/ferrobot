@@ -112,6 +112,92 @@ fn risk(v: &Value, version: &str, entry: bool, recorded: &Value) -> Result<(), I
     Ok(())
 }
 
+fn strategy_exit(row: &Record, record: &::audit::StrategyExitEvaluatedRecord) -> Result<(), Issue> {
+    use Issue::Missing;
+    if record.engine_version != crate::strategy_runtime::EXIT_REPLAY_VERSION {
+        return Err(Missing("unsupported_strategy_exit_version"));
+    }
+    let input: crate::strategy_runtime::ExitReplayInput =
+        serde_json::from_value(record.input.clone())
+            .map_err(|_| Missing("invalid_strategy_exit_input"))?;
+    if input.market != row.envelope.scope.market
+        || row.envelope.scope.mode != domain::trace::Mode::Paper
+        || row.envelope.trade_id.as_deref() != Some(input.trade_id.as_str())
+        || input.observed_at_ms > row.envelope.observed_at_ms
+    {
+        return Err(mismatch(
+            "strategy_exit_identity",
+            json!({"market":input.market,"trade_id":input.trade_id,"mode":row.envelope.scope.mode,"observed_at_ms":input.observed_at_ms}),
+            json!({"market":row.envelope.scope.market,"trade_id":row.envelope.trade_id,"mode":"paper","observed_at_ms_lte":row.envelope.observed_at_ms}),
+        ));
+    }
+    if input.observed_at_ms < 0
+        || input.interval_ms <= 0
+        || input.opened_at.0 > input.observed_at_ms as u64
+        || input.candles.len() < input.slow_period
+        || input.candles.last().is_none_or(|candle| {
+            candle.close_time
+                != input.observed_at_ms - input.observed_at_ms.rem_euclid(input.interval_ms)
+        })
+    {
+        return Err(Missing("strategy_exit_history_unavailable"));
+    }
+    let actual = input
+        .evaluate()
+        .map_err(|_| Missing("strategy_exit_replay_failed"))?;
+    let value =
+        serde_json::to_value(actual).map_err(|_| Missing("strategy_exit_encoding_failed"))?;
+    if value != record.decision {
+        return Err(mismatch(
+            "strategy_exit_decision",
+            record.decision.clone(),
+            value,
+        ));
+    }
+    Ok(())
+}
+
+fn strategy_exit_position(
+    input: &AuditInput,
+    record: &::audit::StrategyExitEvaluatedRecord,
+) -> Result<(), Issue> {
+    use Issue::Missing;
+    let replay: crate::strategy_runtime::ExitReplayInput =
+        serde_json::from_value(record.input.clone())
+            .map_err(|_| Missing("invalid_strategy_exit_input"))?;
+    let mut opens = input.events.iter().filter(|event| {
+        event.trade_id == replay.trade_id && event.kind.eq_ignore_ascii_case("OPEN")
+    });
+    let open = opens.next().ok_or(Missing("strategy_exit_open_missing"))?;
+    if opens.next().is_some() {
+        return Err(Missing("strategy_exit_open_ambiguous"));
+    }
+    let direction = match replay.direction {
+        domain::model::Direction::Long => "LONG",
+        domain::model::Direction::Short => "SHORT",
+    };
+    let expected_open =
+        i64::try_from(replay.opened_at.0).map_err(|_| Missing("strategy_exit_open_invalid"))?;
+    if open.market != replay.market
+        || !open.direction.eq_ignore_ascii_case(direction)
+        || open.timestamp != expected_open
+        || open.timestamp > replay.observed_at_ms
+        || input.events.iter().any(|event| {
+            event.trade_id == replay.trade_id
+                && event.kind.eq_ignore_ascii_case("CLOSE")
+                && event.timestamp < replay.observed_at_ms
+        })
+    {
+        return Err(mismatch(
+            "strategy_exit_position",
+            json!({"market":replay.market,"direction":direction,
+            "opened_at":expected_open,"observed_at_ms":replay.observed_at_ms}),
+            json!({"market":open.market,"direction":open.direction,"opened_at":open.timestamp}),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Candles<'a> {
     durations: BTreeSet<u64>,
@@ -192,6 +278,7 @@ pub(super) fn analyze(input: &AuditInput, covered: bool) -> (Vec<Value>, Value) 
     rows.sort_by_key(|r| r.envelope.seq);
     let mut chain = None;
     let mut steps = Results::default();
+    let mut entry_steps = 0usize;
     let mut reviews = Results::default();
     let mut candles = Candles::default();
     for row in rows {
@@ -203,6 +290,7 @@ pub(super) fn analyze(input: &AuditInput, covered: bool) -> (Vec<Value>, Value) 
                 if !inside {
                     continue;
                 }
+                entry_steps = entry_steps.saturating_add(1);
                 let c = &r.step_input.candle;
                 if let Some(duration) = c.close_time.0.checked_sub(c.open_time.0) {
                     candles.durations.insert(duration);
@@ -222,6 +310,12 @@ pub(super) fn analyze(input: &AuditInput, covered: bool) -> (Vec<Value>, Value) 
                         .push(&e.record_id);
                 }
                 steps.record(row, result);
+            }
+            Event::StrategyExitEvaluated(r) if inside => {
+                steps.record(
+                    row,
+                    strategy_exit(row, r).and_then(|_| strategy_exit_position(input, r)),
+                );
             }
             Event::CandleObserved(c) if inside && c.market.0 == e.scope.market => candles
                 .observed
@@ -248,7 +342,7 @@ pub(super) fn analyze(input: &AuditInput, covered: bool) -> (Vec<Value>, Value) 
         }
     }
     let c01 = candles.finish(input, covered);
-    let (c02, strategy) = steps.finish("C02", "Strategy conformance", covered);
+    let (c02, strategy) = steps.finish("C02", "Strategy conformance", covered && entry_steps > 0);
     let (c03, risk) = reviews.finish("C03", "Risk conformance", covered);
     let checks = vec![c01, c02, c03];
     let state =
@@ -264,4 +358,83 @@ pub(super) fn analyze(input: &AuditInput, covered: bool) -> (Vec<Value>, Value) 
         checks,
         json!({"status":status,"strategy":strategy,"risk":risk}),
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::strategy_runtime::{ExitReplayInput, EXIT_REPLAY_VERSION};
+    use domain::model::{Direction, Timestamp};
+    use domain::trace::Mode;
+
+    #[test]
+    fn crossover_replay_distinguishes_matching_divergent_and_unavailable_decisions() {
+        let start = 1_800_000_000_000i64;
+        let candles = [95.0, 100.0, 94.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, close)| {
+                let open_time = start + index as i64 * 300_000;
+                strategies::Candle {
+                    open_time,
+                    close_time: open_time + 300_000,
+                    open: close,
+                    high: close + 1.0,
+                    low: close - 1.0,
+                    close,
+                    volume: None,
+                }
+            })
+            .collect();
+        let input = ExitReplayInput {
+            fast_period: 1,
+            slow_period: 2,
+            interval_ms: 300_000,
+            trade_id: "trade".into(),
+            market: "BTC".into(),
+            direction: Direction::Long,
+            opened_at: Timestamp(start as u64),
+            observed_at_ms: start + 900_000,
+            candles,
+        };
+        let mut evaluation = ::audit::StrategyExitEvaluatedRecord {
+            engine_version: EXIT_REPLAY_VERSION.into(),
+            input: serde_json::to_value(&input).unwrap(),
+            decision: serde_json::to_value(input.evaluate().unwrap()).unwrap(),
+        };
+        let scope = ::audit::AuditScope {
+            bot: "bot".into(),
+            account_ref: "account".into(),
+            network: "testnet".into(),
+            mode: Mode::Paper,
+            market: "BTC".into(),
+        };
+        let mut row = ::audit::AuditRecord::new(
+            scope,
+            1,
+            start + 900_000,
+            start + 900_000,
+            1,
+            Event::StrategyExitEvaluated(Box::new(evaluation.clone())),
+        );
+        row.envelope.trade_id = Some("trade".into());
+        assert!(strategy_exit(&row, &evaluation).is_ok());
+        let mut wrong_scope = row.clone();
+        wrong_scope.envelope.scope.market = "ETH".into();
+        assert!(matches!(
+            strategy_exit(&wrong_scope, &evaluation),
+            Err(Issue::Mismatch(..))
+        ));
+        evaluation.decision = Value::Null;
+        assert!(matches!(
+            strategy_exit(&row, &evaluation),
+            Err(Issue::Mismatch(..))
+        ));
+        evaluation.engine_version = "unknown".into();
+        assert!(matches!(
+            strategy_exit(&row, &evaluation),
+            Err(Issue::Missing(_))
+        ));
+    }
 }

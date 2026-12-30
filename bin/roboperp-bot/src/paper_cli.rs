@@ -151,6 +151,7 @@ fn settings_snapshot(config: &PaperRuntimeConfig) -> serde_json::Value {
             "minOrderValueUsd": config.paper.min_order_value_usd,
         },
         "entryIntervalMs": config.entry_interval_ms,
+        "strategyExit": config.strategy_exit,
         "schedule": {
             "watchdogIntervalMs": config.schedule.watchdog_interval_ms,
             "fundingLeadMs": config.schedule.funding_lead_ms,
@@ -167,6 +168,74 @@ async fn run_async(
     let mut provider: Option<Arc<dyn exchange_port::PaperFeed>> = None;
     let mut live_result = Ok(());
     let state_path = flag_value(args, "--state").map(PathBuf::from);
+    #[cfg(target_os = "linux")]
+    let demo = {
+        let count = |flag: &str| args.iter().filter(|arg| arg.as_str() == flag).count();
+        let socket_count = count("--mcp-demo-socket");
+        let instance_count = count("--mcp-demo-instance");
+        let peer_count = count("--mcp-demo-gateway-uid");
+        let group_count = count("--mcp-demo-socket-gid");
+        if socket_count > 1
+            || instance_count > 1
+            || peer_count > 1
+            || group_count > 1
+            || args.iter().any(|arg| {
+                arg.starts_with("--mcp-demo-")
+                    && arg != "--mcp-demo-socket"
+                    && arg != "--mcp-demo-instance"
+                    && arg != "--mcp-demo-gateway-uid"
+                    && arg != "--mcp-demo-socket-gid"
+            })
+        {
+            return Err("invalid MCP demo configuration".into());
+        }
+        match (socket_count, instance_count, peer_count, group_count) {
+            (0, 0, 0, 0) => None,
+            (1, 1, 0, 0) | (1, 1, 1, 1)
+                if source.is_none()
+                    && !automatic
+                    && state_path.is_none()
+                    && std::env::var_os("MONGODB_URI").is_none()
+                    && std::env::var_os("ROBOPER_AUDIT_DIR").is_none() =>
+            {
+                let socket =
+                    flag_value(args, "--mcp-demo-socket").ok_or("missing MCP demo socket")?;
+                let instance =
+                    flag_value(args, "--mcp-demo-instance").ok_or("missing MCP demo instance")?;
+                if socket.starts_with("--") || instance.starts_with("--") {
+                    return Err("invalid MCP demo configuration".into());
+                }
+                let instance = control_contract::OpaqueId::new(instance)?;
+                let socket = PathBuf::from(socket);
+                if !socket.is_absolute() {
+                    return Err("invalid MCP demo socket".into());
+                }
+                let peer = if peer_count == 1 {
+                    let uid = flag_value(args, "--mcp-demo-gateway-uid")
+                        .ok_or("missing MCP demo UID")?
+                        .parse::<u32>()
+                        .map_err(|_| "invalid MCP demo UID")?;
+                    let gid = flag_value(args, "--mcp-demo-socket-gid")
+                        .ok_or("missing MCP demo GID")?
+                        .parse::<u32>()
+                        .map_err(|_| "invalid MCP demo GID")?;
+                    Some((uid, gid))
+                } else {
+                    None
+                };
+                Some((socket, instance, peer))
+            }
+            _ => {
+                return Err(
+                    "MCP demo requires offline paper without persistent state or audit".into(),
+                )
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    if args.iter().any(|arg| arg.starts_with("--mcp-demo-")) {
+        return Err("MCP demo requires Linux".into());
+    }
     let listen_addr = flag_value(args, "--listen").unwrap_or_else(|| {
         std::env::var("ROBOPER_CONTROLLER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
     });
@@ -194,6 +263,10 @@ async fn run_async(
     let mut session: Option<PaperSession> = None;
     let mut router: Option<Arc<ControllerRouter>> = None;
     let mut controller_server: Option<ControllerServer> = None;
+    #[cfg(target_os = "linux")]
+    let mut demo_listener: Option<roboperp_bot::control::ipc::Listener> = None;
+    #[cfg(target_os = "linux")]
+    let mut demo_attempted = false;
     loop {
         let idle_wakeup = match (advance_while_idle, &session, clock.now()) {
             (true, Some(session), Some(now_ms)) => {
@@ -243,6 +316,10 @@ async fn run_async(
         };
         let response = match event {
             PaperEvent::Start(start) => {
+                #[cfg(target_os = "linux")]
+                if demo.is_some() && demo_attempted {
+                    return Err("MCP demo permits only one paper start".into());
+                }
                 let (mut config, strategy) = start.build()?;
                 if let Some(source) = source {
                     config.account = format!("{}:{}", source.name(), config.account);
@@ -263,13 +340,13 @@ async fn run_async(
                 if let (Some(source), Some(fields)) = (source, settings.as_object_mut()) {
                     fields.insert("provider".into(), source.name().into());
                 }
+                let store = match std::env::var("MONGODB_URI") {
+                    Ok(uri) => telemetry::MongoStore::connect(&uri).await.ok(),
+                    Err(_) => None,
+                };
                 let audit = if std::env::var_os("ROBOPER_AUDIT_DIR").is_some()
                     || std::env::var_os("MONGODB_URI").is_some()
                 {
-                    let store = match std::env::var("MONGODB_URI") {
-                        Ok(uri) => telemetry::MongoStore::connect(&uri).await.ok(),
-                        Err(_) => None,
-                    };
                     let key = roboperp_bot::recorder::scope(
                         &config.bot_name,
                         &config.network,
@@ -278,29 +355,89 @@ async fn run_async(
                         domain::trace::Mode::Paper,
                     );
                     Some(roboperp_bot::recorder::Recorder::start(
-                        key, &settings, store,
+                        key,
+                        &settings,
+                        store.clone(),
                     )?)
                 } else {
                     None
                 };
                 let loaded = Arc::new(loaded.with_audit(audit.clone()));
                 let scope = loaded.scope_id();
-                let controller = Arc::new(
+                let controller =
                     ControllerRouter::new(&config.bot_name, settings, None, Some(loaded.clone()))
-                        .with_audit(audit),
-                );
+                        .with_audit(audit);
+                // Offline replays may use arbitrary network labels. Never guess a venue network.
+                let network = match config.network.to_ascii_lowercase().as_str() {
+                    "testnet" => Some(telemetry::Network::Testnet),
+                    "mainnet" => Some(telemetry::Network::Mainnet),
+                    _ => None,
+                };
+                let controller = Arc::new(match network {
+                    Some(network) => {
+                        controller
+                            .with_description(
+                                network,
+                                telemetry::OperationContext::Perpetual,
+                                &config.market,
+                                store.as_ref(),
+                            )
+                            .await
+                    }
+                    None => controller,
+                });
+
                 controller.update_effective_state(paper_effective_state(&loaded));
+                #[cfg(target_os = "linux")]
+                let demo_status = if let Some((path, instance, peer)) = &demo {
+                    demo_attempted = true;
+                    let service = roboperp_bot::control::ControlService::new(controller.clone());
+                    let listener = match peer {
+                        Some((uid, gid)) => roboperp_bot::control::ipc::listen_isolated_demo(
+                            path,
+                            instance.clone(),
+                            service,
+                            *uid,
+                            *gid,
+                        ),
+                        None => roboperp_bot::control::ipc::listen(path, instance.clone(), service),
+                    };
+                    match listener {
+                        Ok(listener) => {
+                            let generation = listener.generation().as_str().to_owned();
+                            demo_listener = Some(listener);
+                            Some(serde_json::json!({"status":"available","generation":generation}))
+                        }
+                        Err(_) => {
+                            eprintln!("synthetic MCP control listener unavailable");
+                            Some(serde_json::json!({"status":"unavailable"}))
+                        }
+                    }
+                } else {
+                    None
+                };
                 let server = spawn_controller_server(&listen_addr, controller.clone())?;
                 let controller_url = server.local_url();
                 eprintln!("controller HTTP listening on {controller_url}");
                 controller_server = Some(server);
                 router = Some(controller);
                 session = Some(PaperSession::new(loaded, strategy, &mut clock));
-                serde_json::json!({
+                let started = serde_json::json!({
                     "event": "started",
                     "scopeId": scope,
                     "controller": controller_url,
-                })
+                });
+                #[cfg(target_os = "linux")]
+                let started = if let Some(status) = demo_status {
+                    let mut started = started;
+                    if let Some(fields) = started.as_object_mut() {
+                        fields.insert("mcpDemo".into(), status);
+                    }
+                    started
+                } else {
+                    started
+                };
+                started
             }
             event => {
                 let session = session
@@ -340,6 +477,10 @@ async fn run_async(
             .await;
             break;
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(listener) = demo_listener {
+        listener.shutdown().await;
     }
     if let Some(session) = &session {
         session.shutdown(persist).await?;

@@ -9,3 +9,7 @@ plan/
 /datasets/
 /reports/
 /audit-spool/
+
+/.env
+/.env.*
+!/.env.example

@@ -64,6 +64,56 @@ fn sample_quote() -> MarketQuote {
     }
 }
 
+/// Inputs for the execution suite. Prices and quantity must be suitable for
+/// the isolated account and market under test. The quote is a snapshot, so a
+/// live venue also needs a runner that refreshes it between actions.
+#[derive(Debug, Clone)]
+pub struct ExecutionContractConfig {
+    pub quote: MarketQuote,
+    pub quantity: Decimal,
+    pub stop: Decimal,
+    pub target: Decimal,
+    pub second_stop: Decimal,
+    pub second_target: Decimal,
+    pub expect_position_tpsl: bool,
+    /// Earliest time to search for the suite's fills.
+    pub fill_start: Timestamp,
+}
+
+impl Default for ExecutionContractConfig {
+    fn default() -> Self {
+        Self {
+            quote: sample_quote(),
+            quantity: Decimal::new(1, 1),
+            stop: Decimal::from(95),
+            target: Decimal::from(105),
+            second_stop: Decimal::from(94),
+            second_target: Decimal::from(106),
+            expect_position_tpsl: true,
+            fill_start: Timestamp(0),
+        }
+    }
+}
+
+impl ExecutionContractConfig {
+    fn validate(&self) -> Result<(), ContractTestError> {
+        check(
+            self.quantity > Decimal::ZERO
+                && self.quote.bid > Decimal::ZERO
+                && self.quote.ask >= self.quote.bid
+                && self.quote.bid_size >= self.quantity
+                && self.quote.ask_size >= self.quantity
+                && self.second_stop > Decimal::ZERO
+                && self.stop > Decimal::ZERO
+                && self.stop < self.quote.bid
+                && self.second_stop < self.quote.bid
+                && self.target > self.quote.ask
+                && self.second_target > self.quote.ask,
+            "invalid contract quantity, quote or protection prices",
+        )
+    }
+}
+
 /// Offline provider-v1 dataset. Map these normalized records to the adapter's
 /// native fixture format. The 5m history ends at HISTORY_END (exclusive).
 pub const HISTORY_END: Timestamp = Timestamp(1_710_000_000_000);
@@ -252,12 +302,70 @@ where
     C: ExecutionClient + ?Sized,
     S: MarketDataStream + ?Sized,
 {
+    run_execution_contract_with_config(client, stream, symbol, &ExecutionContractConfig::default())
+        .await
+}
+
+/// Run the suite with explicit market inputs on an isolated simulator or an
+/// authorized testnet account. This function submits and cancels orders.
+pub async fn run_execution_contract_with_config<C, S>(
+    client: &C,
+    stream: &S,
+    symbol: Symbol,
+    config: &ExecutionContractConfig,
+) -> Result<(), ContractTestError>
+where
+    C: ExecutionClient + ?Sized,
+    S: MarketDataStream + ?Sized,
+{
+    config.validate()?;
     test_auth_and_account_state(client, &symbol).await?;
     test_instrument_precision(client, &symbol).await?;
-    test_client_order_id_association(client, &symbol).await?;
-    test_order_lifecycle(client, &symbol).await?;
-    test_market_order_and_position_sync(client, &symbol).await?;
-    test_emergency_stop(client, &symbol).await?;
+    let info = client
+        .get_instrument_info(&symbol)
+        .await
+        .map_err(|e| exchange_err("get_instrument_info", e))?;
+    let quantity = round_down(config.quantity, info.step_size)
+        .map_err(|e| ContractTestError(format!("quantity precision: {e}")))?;
+    let notional = config
+        .quantity
+        .checked_mul(config.quote.bid)
+        .ok_or("contract notional overflow")?;
+    check(
+        quantity == config.quantity
+            && quantity >= info.min_order_size
+            && notional >= info.min_order_value_usd,
+        "contract quantity does not satisfy instrument limits",
+    )?;
+    for price in [
+        config.stop,
+        config.target,
+        config.second_stop,
+        config.second_target,
+    ] {
+        check(
+            round_down(price, info.tick_size)
+                .map_err(|e| ContractTestError(format!("price precision: {e}")))?
+                == price,
+            "contract trigger price does not match instrument precision",
+        )?;
+    }
+    let position = client
+        .position_size(&symbol)
+        .await
+        .map_err(|e| exchange_err("position_size preflight", e))?;
+    let orders = client
+        .open_orders(&symbol)
+        .await
+        .map_err(|e| exchange_err("open_orders preflight", e))?;
+    check(
+        position == Decimal::ZERO && orders.is_empty(),
+        "contract suite requires a flat market without open orders",
+    )?;
+    test_client_order_id_association(client, &symbol, config).await?;
+    test_order_lifecycle(client, &symbol, config, info.size_decimals).await?;
+    test_market_order_and_position_sync(client, &symbol, config).await?;
+    test_emergency_stop(client, &symbol, config, info.size_decimals).await?;
     test_market_data_subscription(stream, &symbol).await?;
     Ok(())
 }
@@ -326,17 +434,18 @@ where
 async fn test_client_order_id_association<C>(
     client: &C,
     symbol: &Symbol,
+    config: &ExecutionContractConfig,
 ) -> Result<(), ContractTestError>
 where
     C: ExecutionClient + ?Sized,
 {
-    let quote = sample_quote();
-    let qty = Decimal::new(1, 2); // 0.01
+    let quote = &config.quote;
+    let qty = config.quantity;
     let cid = ClientOrderId::new("contract-entry");
-    let start = Timestamp(0);
+    let start = config.fill_start;
 
     let entry = client
-        .execute_ioc(symbol, Direction::Long, &quote, qty, false, cid.clone())
+        .execute_ioc(symbol, Direction::Long, quote, qty, false, cid.clone())
         .await
         .map_err(|e| exchange_err("execute_ioc(entry)", e))?;
 
@@ -370,7 +479,7 @@ where
         .execute_ioc(
             symbol,
             Direction::Short,
-            &quote,
+            quote,
             qty,
             true,
             ClientOrderId::new("contract-exit"),
@@ -392,13 +501,18 @@ where
 /// verified active and cancelled. The execution surface is IOC + native
 /// protection, so the "limit order" here is the stop/target resting order
 /// placed by `place_protection` (`ARCHITECTURE.md` §3, S1).
-async fn test_order_lifecycle<C>(client: &C, symbol: &Symbol) -> Result<(), ContractTestError>
+async fn test_order_lifecycle<C>(
+    client: &C,
+    symbol: &Symbol,
+    config: &ExecutionContractConfig,
+    size_decimals: u8,
+) -> Result<(), ContractTestError>
 where
     C: ExecutionClient + ?Sized,
 {
-    let qty = Decimal::new(1, 2);
-    let stop = Decimal::new(95, 0);
-    let target = Decimal::new(105, 0);
+    let qty = config.quantity;
+    let stop = config.stop;
+    let target = config.target;
     let ids = [
         ClientOrderId::new("contract-stop"),
         ClientOrderId::new("contract-target"),
@@ -411,7 +525,7 @@ where
             qty,
             stop,
             target,
-            3,
+            size_decimals,
             "contract-trade",
             Some(ids.clone()),
         )
@@ -431,7 +545,9 @@ where
         "expected at least a stop and a target order",
     )?;
     check(
-        orders.iter().all(|o| o.is_trigger && o.is_position_tpsl),
+        orders
+            .iter()
+            .all(|o| o.is_trigger && o.is_position_tpsl == config.expect_position_tpsl),
         "protective orders must be trigger/TPSL orders",
     )?;
 
@@ -471,12 +587,13 @@ where
     Ok(())
 }
 
-/// Contract test 5 (market order and position sync): a minimum-size IOC
+/// Contract test 5 (market order and position sync): an IOC of the configured size
 /// reflects in `get_positions()`, and a `reduce_only` close returns the
 /// account to flat.
 async fn test_market_order_and_position_sync<C>(
     client: &C,
     symbol: &Symbol,
+    config: &ExecutionContractConfig,
 ) -> Result<(), ContractTestError>
 where
     C: ExecutionClient + ?Sized,
@@ -485,14 +602,14 @@ where
         .get_instrument_info(symbol)
         .await
         .map_err(|e| exchange_err("get_instrument_info", e))?;
-    let quote = sample_quote();
-    let qty = info.min_order_size;
+    let quote = &config.quote;
+    let qty = config.quantity;
 
     client
         .execute_ioc(
             symbol,
             Direction::Long,
-            &quote,
+            quote,
             qty,
             false,
             ClientOrderId::new("contract-sync-entry"),
@@ -515,7 +632,7 @@ where
         .execute_ioc(
             symbol,
             Direction::Short,
-            &quote,
+            quote,
             qty,
             true,
             ClientOrderId::new("contract-sync-exit"),
@@ -536,19 +653,24 @@ where
 
 /// Contract test 6 (emergency stop): `cancel_all_orders()` removes every open
 /// order.
-async fn test_emergency_stop<C>(client: &C, symbol: &Symbol) -> Result<(), ContractTestError>
+async fn test_emergency_stop<C>(
+    client: &C,
+    symbol: &Symbol,
+    config: &ExecutionContractConfig,
+    size_decimals: u8,
+) -> Result<(), ContractTestError>
 where
     C: ExecutionClient + ?Sized,
 {
-    let qty = Decimal::new(1, 2);
+    let qty = config.quantity;
     client
         .place_protection(
             symbol,
             Direction::Long,
             qty,
-            Decimal::new(95, 0),
-            Decimal::new(105, 0),
-            3,
+            config.stop,
+            config.target,
+            size_decimals,
             "contract-a",
             None,
         )
@@ -559,9 +681,9 @@ where
             symbol,
             Direction::Long,
             qty,
-            Decimal::new(94, 0),
-            Decimal::new(106, 0),
-            3,
+            config.second_stop,
+            config.second_target,
+            size_decimals,
             "contract-b",
             None,
         )

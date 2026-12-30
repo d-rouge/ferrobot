@@ -68,7 +68,7 @@ impl RiskExit {
 }
 
 /// A strategy's request to close a specific open position at a candle close.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StrategyExit {
     pub trade_id: String,
     pub market: String,
@@ -520,4 +520,40 @@ pub struct VenueHistory {
     pub funding_from_ms: i64,
     pub funding_pages: u32,
     pub funding: Vec<FundingCharge>,
+}
+
+/// Public transport diagnostics never carry venue messages, URLs or response bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionFailure {
+    NotConnected,
+    Disconnected,
+    Ambiguous,
+    Busy,
+    Timeout,
+    Network,
+    Http,
+    Venue,
+    Malformed,
+    Signing,
+    Shutdown,
+}
+
+/// Cumulative counters for a single exchange connection session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionSnapshot {
+    pub as_of_ms: i64,
+    pub connected: bool,
+    pub connects: u64,
+    pub disconnects: u64,
+    pub reconnects: u64,
+    pub requests_sent: u64,
+    pub requests_failed: u64,
+    pub retries: u64,
+    pub http_fallbacks: u64,
+    pub throttled: u64,
+    pub pending_requests: u64,
+
+    pub last_error: Option<ConnectionFailure>,
 }

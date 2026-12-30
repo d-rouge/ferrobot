@@ -7,6 +7,7 @@
 
 mod audit;
 mod backtest;
+mod control;
 mod dataset_feed;
 mod historical;
 mod recorder;
@@ -54,6 +55,52 @@ fn lighter_cli_rejects_conflicting_deployment_before_loading_credentials() {
             .unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(name));
+    }
+}
+
+#[test]
+fn exchange_instance_rejects_scope_mismatches_before_loading_credentials() {
+    let example =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/exchange.example.json");
+    let run = |extra: &[(&str, &str)]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
+            .env_clear()
+            .env("BOT_ID", "testnet-bot")
+            .env("BROKER", "hyperliquid")
+            .env("HYPERLIQUID_NETWORK", "testnet")
+            .envs(extra.iter().copied())
+            .args(["--mode", "exchange", "--start-paused", "--config"])
+            .arg(&example)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for (name, value) in [
+        ("BOT_ID", "other"),
+        ("BROKER", "unsupported"),
+        ("HYPERLIQUID_NETWORK", "mainnet"),
+    ] {
+        let error = run(&[(name, value)]);
+        assert!(error.contains(name), "{error}");
+    }
+    let missing = run(&[]);
+    assert!(missing.contains("ROBOPER_HYPERLIQUID_ACCOUNT"), "{missing}");
+
+    // No key or external connection is involved in these file-source checks.
+    let path = std::env::temp_dir().join(format!("instance-line-{}", std::process::id()));
+    std::fs::write(&path, "test-only-marker\r\n").unwrap();
+    let file = ("ROBOPER_HYPERLIQUID_ACCOUNT_FILE", path.to_str().unwrap());
+    let loaded = run(&[file]);
+    assert!(loaded.contains("ROBOPER_HYPERLIQUID_SECRET"), "{loaded}");
+    let conflict = run(&[file, ("ROBOPER_HYPERLIQUID_ACCOUNT", "test-only-marker")]);
+    assert!(conflict.contains("set only one"));
+    std::fs::write(&path, "test-only-marker\nsecond-line").unwrap();
+    let invalid = run(&[file]);
+    std::fs::remove_file(path).unwrap();
+    assert!(invalid.contains("single nonempty line"));
+    for error in [loaded, conflict, invalid] {
+        assert!(!error.contains("test-only-marker"));
     }
 }
 
@@ -536,6 +583,7 @@ fn journal_event(trade_id: &str, opened_at: i64) -> JournalEvent {
         realized_pnl: None,
         funding: Some(Decimal::ZERO),
         exit_price_source: None,
+        exit_evidence: None,
         trigger_candle: None,
         position: Some(OpenPosition {
             trade_id: trade_id.into(),
@@ -571,6 +619,7 @@ fn closed_trade(trade_id: &str, close_price: i64) -> Vec<JournalEvent> {
         balance: Decimal::from(1000) + pnl,
         reason: ExitReason::Target,
         exit_price_source: Some(journal::ExitPriceSource::VenueFill),
+        exit_evidence: None,
         trigger_candle: None,
         position: None,
         ..open.clone()
@@ -798,6 +847,7 @@ fn close_with_funding(open: &JournalEvent, close_at: i64, funding: Decimal) -> J
         reason: ExitReason::Target,
         funding: Some(funding),
         exit_price_source: Some(journal::ExitPriceSource::VenueFill),
+        exit_evidence: None,
         trigger_candle: None,
         position: None,
         ..open.clone()
@@ -1795,19 +1845,38 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         .update_bot_settings_guarded(&settings_bot, &original, &replacement, now + 2)
         .await
         .unwrap());
+    let runtime = serde_json::json!({"entriesAllowed":true,"connectionHealth":domain::model::ConnectionSnapshot{as_of_ms:now, reconnects:3,..Default::default()}});
     store
-        .publish_runtime_state(
-            &settings_bot,
-            &serde_json::json!({"entriesAllowed": true}),
-            now + 3,
-        )
+        .publish_runtime_state(&settings_bot, &runtime, now + 3)
         .await
         .unwrap();
+    let router = roboperp_bot::controller_http::ControllerRouter::new(
+        &settings_bot,
+        replacement.clone(),
+        None,
+        None,
+    )
+    .with_description(
+        Network::Testnet,
+        OperationContext::Perpetual,
+        "BTC",
+        Some(&store),
+    )
+    .await;
+    router.update_effective_state(runtime.clone());
+    let (_, health) = router.handle("GET", "/health", None, now + 4).await;
+    assert_eq!(health["connectionHealth"], runtime["connectionHealth"]);
     let document = store
         .load_bot_document(&settings_bot)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(document["connectionHealth"], health["connectionHealth"]);
+    assert_eq!(document["description"], health["description"]);
+    assert_eq!(document["description"], description);
+    assert_eq!(document["capabilities"]["executionMode"], "paper");
+    assert_eq!(document["network"], "testnet");
+    assert_eq!(document["settings"], replacement);
     assert_eq!(
         document["settings"]["risk"]["riskPerTrade"],
         serde_json::json!(0.01)
@@ -1979,6 +2048,26 @@ fn paper_runtime_config() -> PaperRuntimeConfig {
     }
 }
 
+#[test]
+fn paper_runtime_rejects_invalid_strategy_exit_on_start_and_restore() {
+    let base = paper_runtime_config();
+    let snapshot = PaperRuntime::new(base.clone()).unwrap().to_json().unwrap();
+    let mut configured = base;
+    configured.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 3,
+        slow_period: 2,
+        interval_ms: ENTRY_INTERVAL,
+    });
+    assert!(matches!(
+        PaperRuntime::new(configured.clone()),
+        Err(error) if error.contains("Invalid EMA crossover parameters")
+    ));
+    assert!(matches!(
+        PaperRuntime::from_json(configured, &snapshot),
+        Err(error) if error.contains("Invalid EMA crossover parameters")
+    ));
+}
+
 fn paper_quote(bid: i64, ask: i64) -> MarketQuote {
     MarketQuote {
         bid: Decimal::from(bid),
@@ -2031,6 +2120,346 @@ async fn open_paper_trade(runtime: &PaperRuntime) -> PaperActionOutcome {
         .await
         .unwrap();
     result.outcome
+}
+
+fn feed_strategy_exit_warmup(runtime: &PaperRuntime) {
+    for index in 0..2 {
+        let open = PAPER_ENTRY_CLOSE - (2 - index) * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.0,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hostile_paper_signal_extreme_candle_times_return_errors() {
+    let runtime = PaperRuntime::new(paper_runtime_config()).unwrap();
+    for (open, close) in [(i64::MIN, i64::MAX), (i64::MIN, 0)] {
+        let mut signal = paper_signal(PAPER_ENTRY_OPEN, PAPER_ENTRY_CLOSE);
+        signal.candle_open_time = open;
+        signal.candle_close_time = close;
+        assert!(runtime
+            .on_signal("hostile", &signal, &paper_quote(99, 100), i64::MAX, None)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn configured_strategy_exit_blocks_entries_until_its_history_is_ready() {
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config).unwrap();
+    assert!(matches!(open_paper_trade(&runtime).await,
+        PaperActionOutcome::Blocked { reason } if reason == "strategy_exit_warmup"));
+    assert!(runtime.position().is_none());
+    feed_strategy_exit_warmup(&runtime);
+    let result = runtime
+        .on_signal(
+            "entry-after-warmup",
+            &paper_signal(PAPER_ENTRY_OPEN, PAPER_ENTRY_CLOSE),
+            &paper_quote(99, 100),
+            PAPER_ENTRY_CLOSE,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.outcome,
+        PaperActionOutcome::EntryFilled { .. }
+    ));
+}
+
+#[tokio::test]
+async fn paper_strategy_exit_is_journaled_and_deduplicated_after_restart() {
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config.clone()).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    assert!(matches!(
+        open_paper_trade(&runtime).await,
+        PaperActionOutcome::EntryFilled { .. }
+    ));
+    runtime.set_entries_paused(true, Some("manual"));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+    let at = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    let quote = paper_quote(94, 95);
+    let action = runtime
+        .on_book("strategy-exit", &quote, at, None)
+        .await
+        .unwrap();
+    let PaperActionOutcome::StrategyClose {
+        ref fill,
+        ref journal_event_id,
+    } = action.outcome
+    else {
+        panic!("expected strategy close, got {:?}", action.outcome);
+    };
+    let journal = runtime.journal_events();
+    let event = journal
+        .iter()
+        .find(|event| &event.event_id == journal_event_id)
+        .unwrap();
+    assert_eq!(event.reason, ExitReason::Strategy);
+    assert_eq!(event.price, fill.price);
+    assert_eq!(event.quantity, fill.quantity);
+    assert!(event.trigger_candle.is_none());
+    assert_eq!(
+        event.exit_evidence.as_ref().unwrap().strategy_candle_close,
+        Some(Timestamp(at as u64))
+    );
+    assert!(runtime.position().is_none());
+    let restored = PaperRuntime::from_json(config, &runtime.to_json().unwrap()).unwrap();
+    assert_eq!(
+        restored
+            .on_book("strategy-exit", &quote, at, None)
+            .await
+            .unwrap(),
+        action
+    );
+    assert_eq!(restored.journal_events(), journal);
+}
+
+#[tokio::test]
+async fn strategy_exit_waits_for_a_book_observed_after_the_decision_data() {
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    assert!(matches!(
+        open_paper_trade(&runtime).await,
+        PaperActionOutcome::EntryFilled { .. }
+    ));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        let close = open + PROTECTION_INTERVAL;
+        let received = if index == 2 { close + 1_000 } else { close };
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: close,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                received,
+            )
+            .unwrap();
+    }
+    let close = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    let stale = runtime
+        .on_book("older-book", &paper_quote(94, 95), close, None)
+        .await
+        .unwrap();
+    assert!(matches!(stale.outcome, PaperActionOutcome::Hold));
+    assert!(runtime.position().is_some());
+    let fresh = runtime
+        .on_book("fresh-book", &paper_quote(94, 95), close + 1_000, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fresh.outcome,
+        PaperActionOutcome::StrategyClose { .. }
+    ));
+}
+
+#[tokio::test]
+async fn partial_paper_strategy_exit_resumes_from_journal_after_restart() {
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config.clone()).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    assert!(matches!(
+        open_paper_trade(&runtime).await,
+        PaperActionOutcome::EntryFilled { .. }
+    ));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+    let at = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    let mut thin_quote = paper_quote(94, 95);
+    thin_quote.bid_size = Decimal::new(4, 1);
+    let first = runtime
+        .on_book("strategy-partial", &thin_quote, at, None)
+        .await
+        .unwrap();
+    let PaperActionOutcome::StrategyReduce {
+        residual_quantity,
+        ref fill,
+        ..
+    } = first.outcome
+    else {
+        panic!("expected partial strategy exit, got {:?}", first.outcome);
+    };
+    assert_eq!(fill.quantity + residual_quantity, Decimal::ONE);
+    let snapshot = runtime.to_json().unwrap();
+    let mut corrupted: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    corrupted["pending_strategy_exit"]["last_fill"]["fee"] = serde_json::json!("99");
+    assert!(PaperRuntime::from_json(config.clone(), &corrupted.to_string()).is_err());
+    let restored = PaperRuntime::from_json(config, &snapshot).unwrap();
+    assert_eq!(
+        restored
+            .on_book("strategy-partial", &thin_quote, at, None)
+            .await
+            .unwrap(),
+        first
+    );
+    let closed = restored
+        .on_book("strategy-resume", &paper_quote(94, 95), at + 1, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed.outcome, PaperActionOutcome::StrategyClose { .. }),
+        "{:?}",
+        closed.outcome
+    );
+    assert!(restored.position().is_none());
+    assert_eq!(
+        restored
+            .journal_events()
+            .iter()
+            .filter(|event| event.reason == ExitReason::Strategy)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn protective_stop_precedes_a_pending_paper_strategy_exit_after_restart() {
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config.clone()).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    assert!(matches!(
+        open_paper_trade(&runtime).await,
+        PaperActionOutcome::EntryFilled { .. }
+    ));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+    let at = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    let mut thin_quote = paper_quote(94, 95);
+    thin_quote.bid_size = Decimal::new(4, 1);
+    assert!(matches!(
+        runtime
+            .on_book("strategy-partial", &thin_quote, at, None)
+            .await
+            .unwrap()
+            .outcome,
+        PaperActionOutcome::StrategyReduce { .. }
+    ));
+    let restored = PaperRuntime::from_json(config.clone(), &runtime.to_json().unwrap()).unwrap();
+    let stop_at = at + PROTECTION_INTERVAL;
+    restored
+        .feed_candle(
+            "5m",
+            Candle {
+                open_time: at,
+                close_time: stop_at,
+                open: 94.0,
+                high: 95.0,
+                low: 89.0,
+                close: 90.0,
+            },
+            stop_at,
+        )
+        .unwrap();
+    let stopped = restored
+        .on_book("stop-first", &paper_quote(89, 90), stop_at, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            stopped.outcome,
+            PaperActionOutcome::ProtectiveSettled { .. }
+        ),
+        "{:?}",
+        stopped.outcome
+    );
+    assert!(restored.position().is_none());
+    assert_eq!(
+        restored.journal_events().last().unwrap().reason,
+        ExitReason::Stop
+    );
+    assert!(PaperRuntime::from_json(config, &restored.to_json().unwrap()).is_ok());
 }
 
 #[tokio::test]
@@ -2099,6 +2528,15 @@ async fn paper_funding_payment_reduces_risk_and_dedupes_after_restart() {
         Some(journal::ExitPriceSource::VenueFill)
     );
     assert!(risk_event.trigger_candle.is_none());
+    let evidence = risk_event.exit_evidence.as_ref().unwrap();
+    assert_eq!(evidence.quote_source, domain::trace::QuoteSource::Book);
+    assert_eq!(evidence.order_ids, vec![fill.order_id]);
+    assert!(evidence.fill_ids.is_empty());
+    assert_eq!(
+        risk_event.quote_timestamp,
+        Timestamp(PAPER_ENTRY_CLOSE as u64)
+    );
+    assert!(evidence.funding_complete_through >= risk_event.timestamp);
     // The durable settled payment was recorded once at its actual time.
     assert_eq!(runtime.persisted_risk().funding.len(), 1);
 
@@ -2168,12 +2606,19 @@ async fn paper_waits_for_late_funding_after_a_book_review_and_restart() {
 
     let checkpoint = runtime.to_json().unwrap();
     let restored = PaperRuntime::from_json(config.clone(), &checkpoint).unwrap();
+    assert_eq!(
+        restored
+            .missing_funding_hour(book_time + 3_600_000)
+            .unwrap(),
+        Some(settlement)
+    );
     restored
         .feed_funding_entry(FundingRateEntry {
             time: settlement_reported_at,
             rate: Decimal::new(5, 2),
         })
         .unwrap();
+    assert_eq!(restored.missing_funding_hour(book_time).unwrap(), None);
     let settled_time = book_time + 10;
     let result = restored
         .on_funding_settled("funding", settled_time, None)
@@ -2247,6 +2692,43 @@ async fn paper_keeps_a_protective_fill_when_funding_arrives_after_the_trade_clos
     ));
     assert!(runtime.position().is_none());
     assert!(runtime.persisted_risk().funding.is_empty());
+    let events = runtime.journal_events();
+    let exit = events.last().unwrap();
+    assert!(
+        exit.exit_evidence
+            .as_ref()
+            .unwrap()
+            .funding_complete_through
+            < exit.timestamp
+    );
+    let documents = telemetry::AuditDocuments {
+        risk_states: vec![
+            serde_json::json!({"_id": runtime.scope_id(), "state": runtime.persisted_risk()}),
+        ],
+        ..Default::default()
+    };
+    let date = chrono::DateTime::from_timestamp_millis(PAPER_BASE)
+        .unwrap()
+        .date_naive();
+    let audit = roboperp_bot::audit::build_input(
+        &documents,
+        "paperbot",
+        Some("testnet"),
+        Some("paper"),
+        &date.to_string(),
+        PAPER_BASE,
+        exit_at + 1,
+        exit_at + 1,
+    )
+    .unwrap();
+    let recorded = audit
+        .events
+        .iter()
+        .find(|event| event.event_id == exit.event_id)
+        .unwrap();
+    assert!(recorded.funding_unavailable);
+    assert!(!recorded.candle_unavailable);
+    assert_eq!(recorded.exit_evidence, exit.exit_evidence);
     assert_eq!(
         runtime.next_wakeup(exit_at).unwrap().trigger,
         RiskTrigger::FundingCheck
@@ -2398,6 +2880,14 @@ async fn paper_protective_fill_at_decision_time_journals_ohlc_evidence() {
         Some(journal::ExitPriceSource::TradeOhlc)
     );
     assert!(close.trigger_candle.is_some());
+    let evidence = close.exit_evidence.as_ref().unwrap();
+    assert!(evidence.candle_available);
+    assert_eq!(evidence.client_order_id, fill.client_order_id);
+    assert_eq!(evidence.order_ids, vec![fill.order_id]);
+    assert_eq!(evidence.fill_ids.len(), 1);
+    assert!(journal_event_id.ends_with(&format!(":{}", evidence.fill_ids[0])));
+    let saved: serde_json::Value = serde_json::from_str(&runtime.to_json().unwrap()).unwrap();
+    assert_eq!(saved["entry_intents"][&close.trade_id]["state"], "closed");
     assert!(runtime.position().is_none());
 }
 
@@ -2519,6 +3009,40 @@ async fn paper_pause_blocks_entries_but_not_protection() {
         PaperActionOutcome::ProtectiveSettled { .. }
     ));
     assert!(runtime.position().is_none());
+}
+
+#[tokio::test]
+async fn paper_intent_links_the_authoritative_fee_to_the_open_across_restart() {
+    let mut config = paper_runtime_config();
+    config.paper.fee_bps = 4.5;
+    config.risk.fee_bps = config.paper.fee_bps;
+    let runtime = PaperRuntime::new(config.clone()).unwrap();
+    let PaperActionOutcome::EntryFilled { trade_id, fill, .. } = open_paper_trade(&runtime).await
+    else {
+        panic!("expected paper fill");
+    };
+    assert!(fill.fee > Decimal::ZERO);
+    let restored = PaperRuntime::from_json(config.clone(), &runtime.to_json().unwrap()).unwrap();
+    let events = restored.journal_events();
+    let open = events.first().unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&restored.to_json().unwrap()).unwrap();
+    let intent: safety::EntryIntent =
+        serde_json::from_value(saved["entry_intents"][&trade_id].clone()).unwrap();
+    assert_eq!(intent.journal_event_id.as_ref(), Some(&open.event_id));
+    assert_eq!(intent.exchange_order_id, Some(fill.order_id));
+    assert_eq!(intent.filled_price, Some(open.price));
+    assert_eq!(intent.filled_quantity, Some(open.quantity));
+    assert_eq!(intent.filled_fee, Some(open.fee));
+    assert_eq!(open.fee, fill.fee);
+    assert_eq!(intent.state, safety::IntentState::Protected);
+
+    saved["entry_intents"][&trade_id]["filled_fee"] = serde_json::json!("0");
+    assert!(PaperRuntime::from_json(config.clone(), &saved.to_string()).is_err());
+    saved.as_object_mut().unwrap().remove("entry_intents");
+    let legacy = PaperRuntime::from_json(config, &saved.to_string()).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&legacy.to_json().unwrap()).unwrap();
+    assert!(saved.get("entry_intents").is_none());
+    assert_eq!(legacy.journal_events(), events);
 }
 
 #[tokio::test]
@@ -3593,6 +4117,25 @@ mod qualification_mocks {
         );
         assert_eq!(risk.quantity + stop.quantity, open.quantity);
         assert_eq!(stop.fee, Decimal::new(1, 2));
+        let intent = recovered
+            .safety
+            .intents
+            .values()
+            .find(|i| i.trade_id == open.trade_id)
+            .unwrap();
+        assert_eq!(intent.journal_event_id.as_ref(), Some(&open.event_id));
+        assert_eq!(intent.filled_fee, Some(open.fee));
+        let evidence = stop.exit_evidence.as_ref().unwrap();
+        assert_eq!(
+            evidence.quote_source,
+            domain::trace::QuoteSource::FillDerived
+        );
+        assert_eq!(evidence.fill_ids, vec![55]);
+        assert!(!evidence.candle_available);
+        assert_eq!(
+            risk.exit_evidence.as_ref().unwrap().quote_source,
+            domain::trace::QuoteSource::Book
+        );
         assert_eq!(
             recovered.risk.last_closed_at,
             Some(Timestamp((at_risk + 50) as u64))

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use domain::Decimal;
 use market_data::dataset::Range;
 use risk_engine::{RiskConfig, RiskSchedule};
-use roboperp_bot::paper_runtime::PaperRuntime;
+use roboperp_bot::paper_runtime::{PaperRuntime, PaperStrategyExitConfig};
 use roboperp_bot::paper_session::{
     DatasetWindow, EventClock, PaperSession, PaperStart, PaperStrategySettings, PaperVenueSettings,
     QuoteSettings,
@@ -56,6 +56,8 @@ struct Job {
     anchor: Option<domain::strategy::StrategyAnchor>,
     entry_interval_ms: i64,
     strategy: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strategy_exit: Option<PaperStrategyExitConfig>,
     quotes: QuoteSettings,
     risk: RiskConfig,
     schedule: RiskSchedule,
@@ -118,6 +120,7 @@ impl Job {
             max_data_age_ms: self.max_data_age_ms,
             entry_interval_ms: self.entry_interval_ms,
             strategy: ema,
+            strategy_exit: self.strategy_exit,
             risk: self.risk,
             paper,
             schedule: self.schedule,
@@ -195,8 +198,17 @@ async fn simulate(
             .ok_or("invalid assumptions")?
             .insert("substitutes".into(), json!(regime_router::SUBSTITUTES));
     }
-    let inputs = json!({"network":job.network,"strategy":job.strategy,"entry_interval_ms":job.entry_interval_ms,
+    let mut inputs = json!({"network":job.network,"strategy":job.strategy,"entry_interval_ms":job.entry_interval_ms,
         "requires":job.requires,"requested_quotes":job.quotes,"size_decimals":job.size_decimals,"tick_size":job.tick_size});
+    let fill_model = if let Some(exit) = &job.strategy_exit {
+        inputs
+            .as_object_mut()
+            .ok_or("invalid experiment inputs")?
+            .insert("strategy_exit".into(), json!(exit));
+        "paper/protected-ioc/ema-crossover-exit/v1"
+    } else {
+        "paper/protected-ioc/static/full-exit/v1"
+    };
     let settings = job.quotes;
     let mut clock = EventClock::default();
     let session = job.session(&mut clock)?;
@@ -263,7 +275,7 @@ async fn simulate(
     let spec = json!({"engine_version":version,"activation":activation,"inputs":inputs,"assumptions":assumptions,
         "seed_capital":risk.seed_capital,"risk_policy":risk.policy_version,"dataset_sha256":hash,"source":source,
         "range":range,"scoring":scoring,"profile":profile,"exploratory":exploratory,"instrument":replay.hyperliquid,
-        "ordering":replay.result.ordering,"quote_model":replay.model,"fill_model":"paper/protected-ioc/static/full-exit/v1",
+        "ordering":replay.result.ordering,"quote_model":replay.model,"fill_model":fill_model,
         "mark_model":"observed-5m-close-or-newer-book-mid/v1","data_quality":"continuous/basic",
         "funding_model":if replay.hyperliquid.is_some(){"hourly-oracle"}else{funding},
         "seeds":[],"gates":[]});

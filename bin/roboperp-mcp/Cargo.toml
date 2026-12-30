@@ -1,0 +1,35 @@
+[package]
+name = "roboperp-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local MCP gateway"
+
+[dependencies]
+control-contract = { path = "../../crates/control-contract" }
+control-socket = { path = "../../crates/control-socket" }
+domain = { workspace = true }
+serde_json.workspace = true
+chrono.workspace = true
+serde.workspace = true
+schemars = "1.2.3"
+sha2.workspace = true
+hex = "0.4"
+getrandom = "0.4"
+rmcp = { version = "=3.17.1", default-features = false, features = ["server"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "sync", "time"] }
+
+[dev-dependencies]
+jsonschema = "0.28"
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

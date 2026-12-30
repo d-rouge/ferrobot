@@ -97,6 +97,13 @@ impl Plan {
         if let Some((strategy, settings)) = strategy {
             require(strategy.trend_duration_ms(), settings.trend_history_bars)?;
         }
+        if let Some(exit) = &config.strategy_exit {
+            let depth = exit
+                .slow_period
+                .checked_add(1)
+                .ok_or("invalid strategy exit history")?;
+            require(exit.interval_ms, depth)?;
+        }
         Ok(Self {
             frames,
             entry,

@@ -41,6 +41,242 @@ fn read(dir: &std::path::Path) -> Vec<AuditRecord> {
 }
 
 #[tokio::test]
+async fn strategy_exit_records_replayable_decision_inputs() {
+    let (dir, key) = fixture("strategy-exit-gap");
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    open_paper_trade(&runtime).await;
+    let rec = Recorder::spawn(
+        key,
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let runtime = runtime.with_audit(Some(rec.clone()));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+    let at = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    assert!(matches!(
+        runtime
+            .on_book("exit", &paper_quote(94, 95), at, None)
+            .await
+            .unwrap()
+            .outcome,
+        PaperActionOutcome::StrategyClose { .. }
+    ));
+    rec.shutdown().await;
+    let rows = read(&dir);
+    assert!(rows.iter().any(
+        |row| matches!(&row.event, AuditEvent::StrategyExitEvaluated(evaluation)
+        if evaluation.engine_version == "paper-ema-crossover-exit/v1"
+            && evaluation.input["observed_at_ms"] == json!(at)
+            && evaluation.input["candles"].as_array().is_some_and(|bars| bars.len() == 5)
+            && evaluation.decision["candle_closed_at"] == json!(at))
+    ));
+    assert!(!rows.iter().any(|row| matches!(&row.event, AuditEvent::AuditGap(gap) if gap.reason == "strategy_exit_replay_unavailable")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn strategy_exit_records_no_signal_once_for_an_unchanged_candle() {
+    let (dir, key) = fixture("exit-no-signal");
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    open_paper_trade(&runtime).await;
+    let rec = Recorder::spawn(
+        key,
+        &json!({}),
+        None,
+        dir.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let runtime = runtime.with_audit(Some(rec.clone()));
+    let at = PAPER_ENTRY_CLOSE + PROTECTION_INTERVAL;
+    runtime
+        .feed_candle(
+            "5m",
+            Candle {
+                open_time: PAPER_ENTRY_CLOSE,
+                close_time: at,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+            },
+            at,
+        )
+        .unwrap();
+    runtime
+        .on_book("first", &paper_quote(99, 100), at, None)
+        .await
+        .unwrap();
+    runtime
+        .on_book("second", &paper_quote(99, 100), at + 1, None)
+        .await
+        .unwrap();
+    rec.shutdown().await;
+    let rows = read(&dir);
+    let evaluations: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.event {
+            AuditEvent::StrategyExitEvaluated(evaluation) => Some(evaluation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evaluations.len(), 1);
+    assert!(evaluations.first().unwrap().decision.is_null());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn strategy_exit_reemits_original_evaluation_after_restart() {
+    let (dir1, key1) = fixture("exit-gap-first");
+    let (dir2, key2) = fixture("exit-gap-resume");
+    let (dir3, key3) = fixture("exit-gap-legacy");
+    let mut config = paper_runtime_config();
+    config.strategy_exit = Some(roboperp_bot::paper_runtime::PaperStrategyExitConfig {
+        fast_period: 1,
+        slow_period: 2,
+        interval_ms: PROTECTION_INTERVAL,
+    });
+    let runtime = PaperRuntime::new(config.clone()).unwrap();
+    feed_strategy_exit_warmup(&runtime);
+    open_paper_trade(&runtime).await;
+    let first = Recorder::spawn(
+        key1,
+        &json!({}),
+        None,
+        dir1.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let runtime = runtime.with_audit(Some(first.clone()));
+    for (index, price) in [95.0, 100.0, 94.0].into_iter().enumerate() {
+        let open = PAPER_ENTRY_CLOSE + index as i64 * PROTECTION_INTERVAL;
+        runtime
+            .feed_candle(
+                "5m",
+                Candle {
+                    open_time: open,
+                    close_time: open + PROTECTION_INTERVAL,
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price,
+                },
+                open + PROTECTION_INTERVAL,
+            )
+            .unwrap();
+    }
+    let at = PAPER_ENTRY_CLOSE + 3 * PROTECTION_INTERVAL;
+    let mut thin = paper_quote(94, 95);
+    thin.bid_size = Decimal::new(4, 1);
+    assert!(matches!(
+        runtime
+            .on_book("partial", &thin, at, None)
+            .await
+            .unwrap()
+            .outcome,
+        PaperActionOutcome::StrategyReduce { .. }
+    ));
+    let snapshot = runtime.to_json().unwrap();
+    assert!(snapshot.contains("paper-ema-crossover-exit/v1"));
+    first.shutdown().await;
+    let second = Recorder::spawn(
+        key2,
+        &json!({}),
+        None,
+        dir2.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let restored = PaperRuntime::from_json(config.clone(), &snapshot)
+        .unwrap()
+        .with_audit(Some(second.clone()));
+    assert!(matches!(
+        restored
+            .on_book("resume", &paper_quote(94, 95), at + 1, None)
+            .await
+            .unwrap()
+            .outcome,
+        PaperActionOutcome::StrategyClose { .. }
+    ));
+    second.shutdown().await;
+    let rows = read(&dir2);
+    assert!(rows.iter().any(
+        |row| matches!(&row.event, AuditEvent::StrategyExitEvaluated(evaluation)
+        if evaluation.input["observed_at_ms"] == json!(at)
+            && evaluation.decision["candle_closed_at"] == json!(at)
+            && row.envelope.observed_at_ms == at + 1)
+    ));
+    assert!(!rows.iter().any(|row| matches!(&row.event, AuditEvent::AuditGap(gap) if gap.reason == "strategy_exit_replay_unavailable")));
+    let mut legacy: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    legacy["pending_strategy_exit"]
+        .as_object_mut()
+        .unwrap()
+        .remove("evaluation");
+    let third = Recorder::spawn(
+        key3,
+        &json!({}),
+        None,
+        dir3.clone(),
+        SpoolConfig::default(),
+        Arc::new(Fixed(NOW)),
+    )
+    .unwrap();
+    let legacy = PaperRuntime::from_json(config, &legacy.to_string())
+        .unwrap()
+        .with_audit(Some(third.clone()));
+    assert!(matches!(
+        legacy
+            .on_book("legacy-resume", &paper_quote(94, 95), at + 1, None)
+            .await
+            .unwrap()
+            .outcome,
+        PaperActionOutcome::StrategyClose { .. }
+    ));
+    third.shutdown().await;
+    assert!(read(&dir3).iter().any(|row| matches!(&row.event, AuditEvent::AuditGap(gap) if gap.reason == "strategy_exit_replay_unavailable")));
+    fs::remove_dir_all(dir1).unwrap();
+    fs::remove_dir_all(dir2).unwrap();
+    fs::remove_dir_all(dir3).unwrap();
+}
+
+#[tokio::test]
 async fn offline_commands_are_ordered_and_redacted_before_spooling() {
     let (dir, key) = fixture("commands");
     let settings = json!({"risk":{"leverage":2},"token":"private-token"});

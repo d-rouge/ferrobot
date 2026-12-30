@@ -159,6 +159,7 @@ fn all_events() -> Vec<AuditEvent> {
     vec![
         startup("0.1.0"),
         AuditEvent::ConnectionObserved {
+            snapshot: None,
             reconnects: 1,
             http_fallbacks: 2,
             skew_ms: Some(-12),
@@ -179,6 +180,11 @@ fn all_events() -> Vec<AuditEvent> {
             volume: Decimal::ZERO,
         }),
         AuditEvent::StrategyEvaluated(Box::new(strategy_record())),
+        AuditEvent::StrategyExitEvaluated(Box::new(audit::StrategyExitEvaluatedRecord {
+            engine_version: "paper-ema-crossover-exit/v1".into(),
+            input: json!({"market":"BTC"}),
+            decision: serde_json::Value::Null,
+        })),
         AuditEvent::EntryReviewed(EntryReviewedRecord {
             input: json!({"signal": "signal-1"}),
             assessment: json!({"decision": "allowed"}),

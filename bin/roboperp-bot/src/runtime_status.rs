@@ -12,6 +12,11 @@ use telemetry::MongoStore;
 
 use crate::risk_runtime::RiskRuntime;
 
+pub(crate) const EXCHANGE_FRESHNESS: RuntimeConfig = RuntimeConfig {
+    max_heartbeat_age_ms: 15_000,
+    max_reconciliation_age_ms: 30_000,
+};
+
 #[derive(Clone)]
 pub struct RuntimeStatusInput<'a> {
     pub runtime: &'a RiskRuntime,
@@ -82,10 +87,15 @@ pub fn build_effective_state(input: &RuntimeStatusInput<'_>) -> Result<serde_jso
             "snapshot": record.snapshot,
         })
     });
-    let entries_allowed = readiness.is_ready() && !daily_latched;
-    let reason = readiness
-        .reason()
-        .or_else(|| daily_latched.then_some("daily_loss_limit"));
+    let readiness = if readiness.is_ready() && daily_latched {
+        safety::Readiness::NotReady {
+            reason: "daily_loss_limit".into(),
+        }
+    } else {
+        readiness
+    };
+    let entries_allowed = readiness.is_ready();
+    let reason = readiness.reason();
     let readiness_json = serde_json::to_value(&readiness)
         .map_err(|error| format!("serialize readiness: {error}"))?;
     Ok(serde_json::json!({

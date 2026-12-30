@@ -273,13 +273,7 @@ impl HyperliquidAdapter {
             .await
             .map_err(TransportError::into_exchange_error)?;
         Ok(status.is_some_and(|update| {
-            update.order.coin == symbol.market
-                && update.order.orig_sz > Decimal::ZERO
-                && update.order.orig_sz == update.order.sz
-                && !matches!(
-                    update.status,
-                    OrderStatus::Open | OrderStatus::Triggered | OrderStatus::Filled
-                )
+            update.order.coin == symbol.market && terminal_without_fills(&update)
         }))
     }
 
@@ -1021,6 +1015,33 @@ impl HyperliquidAdapter {
         })
     }
 
+    // A canceled order may have aged out of orderStatus. Use the same
+    // quantity checks for historical orders, even if fills omit the cloid.
+    async fn fill_order_status(
+        &self,
+        oid: Option<u64>,
+        cloid: Cloid,
+    ) -> Result<Option<hypersdk::hypercore::OrderUpdate<BasicOrder>>, ExchangeError> {
+        let account = self.connection.account();
+        let status = match oid {
+            Some(id) => self.connection.order_status_by_oid(account, id).await,
+            None => self.connection.order_status_by_cloid(account, cloid).await,
+        }
+        .map_err(TransportError::into_exchange_error)?;
+        if status.is_some() {
+            return Ok(status);
+        }
+        let history = self
+            .connection
+            .historical_orders(account)
+            .await
+            .map_err(TransportError::into_exchange_error)?;
+        Ok(history.into_iter().find(|update| match oid {
+            Some(id) => update.order.oid == id,
+            None => update.order.cloid == Some(cloid),
+        }))
+    }
+
     async fn fills_since(&self, start_time: u64) -> Result<Vec<VenueFill>, ExchangeError> {
         Ok(self.fill_pages(start_time, now_ms()).await?.0)
     }
@@ -1245,6 +1266,45 @@ fn invalid(message: impl Into<String>) -> ExchangeError {
     ExchangeError::InvalidOrder {
         message: message.into(),
     }
+}
+
+// A cancellation ends the residual order. It does not erase prior executions.
+fn terminal_without_fills(update: &hypersdk::hypercore::OrderUpdate<BasicOrder>) -> bool {
+    update.order.orig_sz > Decimal::ZERO
+        && update.order.orig_sz == update.order.sz
+        && !matches!(
+            update.status,
+            OrderStatus::Open | OrderStatus::Triggered | OrderStatus::Filled
+        )
+}
+
+fn check_indexed_quantity(
+    update: &hypersdk::hypercore::OrderUpdate<BasicOrder>,
+    quantity: Decimal,
+) -> Result<(), ExchangeError> {
+    let order = &update.order;
+    if quantity > order.orig_sz || order.sz < Decimal::ZERO || order.sz > order.orig_sz {
+        return Err(ExchangeError::Protocol {
+            message: format!("inconsistent order quantities for order {}", order.oid),
+        });
+    }
+    let expected = if matches!(update.status, OrderStatus::Filled) {
+        order.orig_sz
+    } else {
+        order
+            .orig_sz
+            .checked_sub(order.sz)
+            .ok_or_else(|| overflow("executed order quantity"))?
+    };
+    if matches!(update.status, OrderStatus::Open | OrderStatus::Triggered) || quantity < expected {
+        return Err(ExchangeError::Transport {
+            message: format!(
+                "order {} is not final or only {quantity}/{expected} is indexed",
+                order.oid
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn order_side(side: Side) -> OrderSide {
@@ -1781,46 +1841,22 @@ impl ExecutionClient for HyperliquidAdapter {
             .iter()
             .filter(|fill| fill.oid == order_id || fill.cloid == Some(cloid))
             .collect();
-        let status = self
-            .connection
-            .order_status_by_oid(self.connection.account(), order_id)
-            .await
-            .ok()
-            .flatten();
+        let status = self.fill_order_status(Some(order_id), cloid).await?;
 
         if matching.is_empty() {
-            return Err(match status.as_ref().map(|update| update.status) {
-                Some(OrderStatus::Filled) => ExchangeError::Transport {
-                    message: format!(
-                        "Hyperliquid reports order {order_id} filled but its fills are not indexed yet"
-                    ),
-                },
-                Some(status) if status.is_finished() => {
-                    invalid(format!("Hyperliquid order {order_id} has no fills"))
-                }
-                _ => ExchangeError::Transport {
-                    message: format!("Hyperliquid order {order_id} fills are not indexed yet"),
-                },
+            if status.as_ref().is_some_and(terminal_without_fills) {
+                return Err(invalid(format!(
+                    "Hyperliquid order {order_id} has no fills"
+                )));
+            }
+            return Err(ExchangeError::Transport {
+                message: format!("Hyperliquid order {order_id} fills are not indexed yet"),
             });
         }
 
         let (quantity, notional, fee) = aggregate_fees(&matching, self.spot.as_ref())?;
         if let Some(update) = &status {
-            let original = update.order.orig_sz;
-            if quantity > original {
-                return Err(ExchangeError::Protocol {
-                    message: format!(
-                        "indexed fills ({quantity}) exceed the order size ({original}) for {order_id}"
-                    ),
-                });
-            }
-            if matches!(update.status, OrderStatus::Filled) && quantity < original {
-                return Err(ExchangeError::Transport {
-                    message: format!(
-                        "order {order_id} is filled but only {quantity}/{original} is indexed"
-                    ),
-                });
-            }
+            check_indexed_quantity(update, quantity)?;
         }
         let price = notional
             .checked_div(quantity)
@@ -1841,11 +1877,7 @@ impl ExecutionClient for HyperliquidAdapter {
         const EVIDENCE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
         let cloid = parse_cloid(&client_order_id.0).map_err(TransportError::into_exchange_error)?;
         let fills = self.fills_since(start_time.0).await?;
-        let status = self
-            .connection
-            .order_status_by_cloid(self.connection.account(), cloid)
-            .await
-            .map_err(TransportError::into_exchange_error)?;
+        let status = self.fill_order_status(None, cloid).await?;
 
         let mut matching: Vec<&VenueFill> = fills
             .iter()
@@ -1870,92 +1902,21 @@ impl ExecutionClient for HyperliquidAdapter {
         }
 
         if matching.is_empty() {
-            match status.as_ref().map(|update| update.status) {
-                Some(OrderStatus::Filled) => {
-                    return Err(ExchangeError::Transport {
-                        message: format!(
-                            "Hyperliquid reports order {client_order_id} filled but its fills are not indexed yet"
-                        ),
-                    })
-                }
-                Some(OrderStatus::Open) | Some(OrderStatus::Triggered) => {
-                    return Err(ExchangeError::Transport {
-                        message: format!(
-                            "Hyperliquid order {client_order_id} is still live; fill evidence is not conclusive"
-                        ),
-                    })
-                }
-                Some(status) if status.is_finished() => return Ok(None),
-                Some(_) => {
-                    return Err(ExchangeError::Transport {
-                        message: format!(
-                            "Hyperliquid order {client_order_id} status is not final; fill evidence is not conclusive"
-                        ),
-                    })
-                }
-                None => {
-                    // Unknown cloid: consult order history before concluding
-                    // that the order never existed.
-                    let history = self
-                        .connection
-                        .historical_orders(self.connection.account())
-                        .await
-                        .map_err(TransportError::into_exchange_error)?;
-                    if let Some(update) = history
-                        .iter()
-                        .find(|update| update.order.cloid == Some(cloid))
-                    {
-                        return match update.status {
-                            OrderStatus::Filled | OrderStatus::Open | OrderStatus::Triggered => {
-                                Err(ExchangeError::Transport {
-                                    message: format!(
-                                        "Hyperliquid order {client_order_id} is not final; fill evidence is not conclusive"
-                                    ),
-                                })
-                            }
-                            _ => Ok(None),
-                        };
-                    }
-                    if now_ms().saturating_sub(start_time.0) <= EVIDENCE_WINDOW_MS {
-                        return Ok(None);
-                    }
-                    return Err(ExchangeError::Transport {
-                        message: format!(
-                            "order {client_order_id} is outside the retained history window; fill evidence is unavailable"
-                        ),
-                    });
-                }
-            }
+            return match &status {
+                Some(update) if terminal_without_fills(update) => Ok(None),
+                Some(_) => Err(ExchangeError::Transport {
+                    message: format!("order {client_order_id} is not final or its fills are not indexed yet"),
+                }),
+                None if now_ms().saturating_sub(start_time.0) <= EVIDENCE_WINDOW_MS => Ok(None),
+                None => Err(ExchangeError::Transport {
+                    message: format!("order {client_order_id} is outside the retained history window; fill evidence is unavailable"),
+                }),
+            };
         }
 
         let (quantity, notional, fee) = aggregate_fees(&matching, self.spot.as_ref())?;
         if let Some(update) = &status {
-            if quantity > update.order.orig_sz {
-                return Err(ExchangeError::Protocol {
-                    message: format!(
-                        "indexed fills ({quantity}) exceed the order size ({}) for {client_order_id}",
-                        update.order.orig_sz
-                    ),
-                });
-            }
-            let expected = if matches!(update.status, OrderStatus::Filled) {
-                update.order.orig_sz
-            } else {
-                update
-                    .order
-                    .orig_sz
-                    .checked_sub(update.order.sz)
-                    .ok_or_else(|| overflow("executed order quantity"))?
-            };
-            if matches!(update.status, OrderStatus::Open | OrderStatus::Triggered)
-                || quantity < expected
-            {
-                return Err(ExchangeError::Transport {
-                    message: format!(
-                        "order {client_order_id} is not final or only {quantity}/{expected} is indexed"
-                    ),
-                });
-            }
+            check_indexed_quantity(update, quantity)?;
         }
         let mut order_ids: Vec<u64> = Vec::new();
         for fill in &matching {

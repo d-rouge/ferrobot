@@ -1,6 +1,6 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
-Revisione del 26 dicembre 2026. D0–D11 sono complete. Rimane facoltativa l’automazione D12.
+Revisione del 27 dicembre 2026. D0–D12 sono complete. L’attivazione di D12 è facoltativa.
 
 ## 1. Obiettivo
 
@@ -309,10 +309,7 @@ Lo [storico](bin/roboperp-bot/src/audit/history.rs) confronta i bundle delle gio
 
 **PR-D11 · Agent completo. Fatto.** La [procedura](docs/audit/DAILY-AUDIT-AGENT.md) copre i quindici controlli e le sette sezioni del report. I [due esempi](fixtures/audit/README.md) verificano la precedenza del §5. Con dati incompleti e soli rilievi l’esito è `non_determinabile`. La divergenza della strategia, l’ingresso in pausa, la protezione tardiva e la perdita oltre budget determinano `non_conforme` anche con lacune. I test confrontano i report con le evidenze dei bundle.
 
-**PR-D12 · Automazione (opzionale).**
-
-- Esecuzione programmata dopo la chiusura del giorno UTC, con notifica all’operatore.
-- Stesse regole di sola lettura: nessuna azione correttiva automatica.
+**PR-D12 · Automazione (opzionale). Fatto.** Il [modello cron](docs/audit/daily.crontab) avvia `audit daily` alle 00:15 UTC per il giorno UTC appena concluso. Cron invia all’operatore il verdetto e i percorsi dei file oppure un avviso di errore. L’audit resta in sola lettura, senza azioni correttive. La [configurazione](README.md#optional-daily-audit-automation) richiede attivazione esplicita. Il report interpretativo resta affidato alla procedura D11.
 
 ### Dipendenze
 

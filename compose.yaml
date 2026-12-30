@@ -1,0 +1,60 @@
+x-bot: &bot
+  build: .
+  image: roboperp-bot:local
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: "no"
+
+services:
+  replay:
+    <<: *bot
+    network_mode: none
+    command: ["--mode", "replay"]
+
+  paper:
+    <<: *bot
+    profiles: [paper]
+    network_mode: none
+    stdin_open: true
+    command: ["--mode", "paper", "--clock", "event", "--state", "/var/lib/roboperp/paper.json"]
+    volumes:
+      - paper-state:/var/lib/roboperp
+
+  testnet:
+    <<: *bot
+    profiles: [testnet]
+    command: ["--mode", "exchange", "--config", "/run/secrets/config", "--start-paused", "--listen", "0.0.0.0:8080"]
+    environment:
+      BOT_ID: ${BOT_ID:-testnet-bot}
+      BROKER: hyperliquid
+      HYPERLIQUID_NETWORK: testnet
+      ROBOPER_HYPERLIQUID_ACCOUNT_FILE: /run/secrets/account
+      ROBOPER_HYPERLIQUID_SECRET_FILE: /run/secrets/agent_key
+      MONGODB_URI_FILE: /run/secrets/mongo_uri
+      ROBOPER_SIGNER_LOCK_DIR: /var/lib/roboperp-locks
+      ROBOPER_AUDIT_DIR: /var/lib/roboperp/audit-spool
+    secrets: [config, account, agent_key, mongo_uri]
+    ports:
+      - "127.0.0.1:${CONTROLLER_PORT:-8080}:8080"
+    volumes:
+      - exchange-state:/var/lib/roboperp
+      - signer-locks:/var/lib/roboperp-locks
+    stop_grace_period: 60s
+
+volumes:
+  paper-state:
+  exchange-state:
+  signer-locks:
+    name: roboperp-signer-locks
+
+secrets:
+  config:
+    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/exchange.json
+  account:
+    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/account
+  agent_key:
+    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/agent-key
+  mongo_uri:
+    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/mongo-uri

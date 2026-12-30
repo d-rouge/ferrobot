@@ -14,11 +14,17 @@ const REQUIRED_ATTRIBUTES: &[&str] = &[
     "clippy::unwrap_used",
     "clippy::expect_used",
     "clippy::panic",
+    "clippy::unreachable",
+    "clippy::todo",
+    "clippy::unimplemented",
+    "clippy::indexing_slicing",
 ];
 
 /// Names of every internal (workspace) crate, in dependency-key form.
 const MEMBERS: &[&str] = &[
     "domain",
+    "control-contract",
+    "control-socket",
     "audit",
     "exchange-port",
     "market-data",
@@ -33,6 +39,7 @@ const MEMBERS: &[&str] = &[
     "lighter",
     "mock-exchange",
     "roboperp-bot",
+    "roboperp-mcp",
 ];
 
 pub fn run_roots() -> Result<(), String> {
@@ -75,6 +82,7 @@ fn collect_roots() -> Result<Vec<PathBuf>, String> {
     push_lib_roots(Path::new("crates"), &mut out)?;
     push_lib_roots(Path::new("crates/adapters"), &mut out)?;
     push_main_roots(Path::new("bin"), &mut out)?;
+    push_lib_roots(Path::new("bin"), &mut out)?;
     push_main_roots(Path::new("xtask"), &mut out)?;
     Ok(out)
 }
@@ -158,7 +166,8 @@ pub(super) fn parse_internal_deps(manifest: &Path) -> Result<(String, Vec<String
 
 fn allowed(name: &str) -> Option<&'static [&'static str]> {
     let list: &'static [&'static str] = match name {
-        "domain" => [].as_slice(),
+        "domain" | "control-contract" | "control-socket" => [].as_slice(),
+        "roboperp-mcp" => ["control-contract", "control-socket", "domain"].as_slice(),
         "audit" => ["domain"].as_slice(),
         "exchange-port" => ["domain"].as_slice(),
         "market-data" => ["domain"].as_slice(),
@@ -172,6 +181,8 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
         "hyperliquid" | "lighter" => ["domain", "exchange-port"].as_slice(),
         "mock-exchange" => ["domain", "exchange-port"].as_slice(),
         "roboperp-bot" => [
+            "control-contract",
+            "control-socket",
             "audit",
             "domain",
             "exchange-port",

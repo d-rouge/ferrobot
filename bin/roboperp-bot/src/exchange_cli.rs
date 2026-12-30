@@ -19,7 +19,7 @@ use roboperp_bot::strategy_runtime::{
     evaluate_ema_atr, EmaAtrCache, EmaAtrEvaluation, MongoStrategyCheckpoints,
     StrategyExecutionSettings,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strategies::{EmaAtrParameters, EmaAtrPullback};
@@ -290,6 +290,21 @@ fn clock_skew_status(adapter: &HyperliquidAdapter) -> Value {
     })
 }
 
+// Mongo sets individual runtime fields. Explicitly replace the previous owner's
+// live and readiness evidence even when no new snapshot could be built.
+fn reconciliation_pending(now: i64) -> Value {
+    let reason = "exchange_reconciliation_pending";
+    json!({
+        "asOf": now,
+        "entriesAllowed": false,
+        "pauseReason": reason,
+        "live": {"online": false, "lastHeartbeatMs": null, "lease": null},
+        "readiness": {"state": "not_ready", "reason": reason},
+        "health": {"ready": false, "state": "NOT_READY", "reason": reason,
+                   "online": false, "verifiedExposure": null}
+    })
+}
+
 async fn publish(
     store: &MongoStore,
     controller: &ControllerRouter,
@@ -354,9 +369,6 @@ async fn serve_exchange(
                 return Ok(());
             }
             _ = watchdog.tick() => {
-                if let Some(rec)=&scope.audit {
-                    rec.connection_sample(adapter,&mut connection_sample);
-                }
                 if entry.rx.is_closed() {
                     entry = CandleFeed::subscribe(adapter, &symbol, &settings.strategy.entry_timeframe).await?;
                 }
@@ -439,7 +451,7 @@ async fn serve_exchange(
                     eprintln!("exchange reconciliation pending: {error}");
                 }
                 last_error = Some(error);
-                json!({"entriesAllowed": false, "health": {"ready": false, "state": "NOT_READY", "reason": "exchange_reconciliation_pending", "online": false}})
+                reconciliation_pending(clock.now_ms())
             }
         };
         if let Some(quantity) = status
@@ -448,11 +460,16 @@ async fn serve_exchange(
         {
             position_open = quantity != 0.0;
         }
-        let ready = status.get("entriesAllowed").and_then(Value::as_bool) == Some(true);
         let mut status = status;
         if controller.audit_blocked() {
             if let Some(fields) = status.as_object_mut() {
                 fields.insert("entriesAllowed".into(), json!(false));
+                fields.insert(
+                    "readiness".into(),
+                    json!({
+                        "state": "not_ready", "reason": roboperp_bot::recorder::UNAVAILABLE
+                    }),
+                );
                 fields.insert(
                     "pauseReason".into(),
                     json!(roboperp_bot::recorder::UNAVAILABLE),
@@ -467,11 +484,16 @@ async fn serve_exchange(
                 health.insert("reason".into(), json!(roboperp_bot::recorder::UNAVAILABLE));
             }
         }
+        let snapshot = adapter.connection().health().snapshot(clock.now_ms());
+        if let Some(rec) = &scope.audit {
+            rec.connection_sample(adapter, snapshot, &mut connection_sample);
+        }
         if let Some(fields) = status.as_object_mut() {
+            fields.insert("connectionHealth".into(), json!(snapshot));
             fields.insert("clockSkew".into(), clock_skew_status(adapter));
         }
         publish(store, controller, scope.bot, status, now).await?;
-        if ready && !controller.entry_paused() {
+        if controller.entries_allowed_at(clock.now_ms()) {
             let checkpoints = MongoStrategyCheckpoints {
                 store,
                 lease_id: &scope_id,
@@ -494,15 +516,20 @@ async fn serve_exchange(
                     if evaluation.readiness == Readiness::Ready {
                         last_evaluated = Some(close);
                     }
-                    if let Some(signal) = evaluation.signal.filter(|_| !controller.entry_paused()) {
+                    if let Some(signal) = evaluation
+                        .signal
+                        .filter(|_| controller.entries_allowed_at(clock.now_ms()))
+                    {
                         let mut tracker = RunTracker::default();
                         let entry = ExchangeEntry {
                             signal: &signal,
                             config: &active.risk,
                             capital: active.capital,
                             portfolio_limits: active.portfolio_limits,
-                            entries_paused: controller.entry_paused(),
-                            operator_paused: Some(&|| controller.entry_paused()),
+                            entries_paused: !controller.entries_allowed_at(clock.now_ms()),
+                            operator_paused: Some(&|| {
+                                !controller.entries_allowed_at(clock.now_ms())
+                            }),
                         };
                         if let Err(error) =
                             run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
@@ -517,6 +544,51 @@ async fn serve_exchange(
             }
         }
     }
+}
+
+/// Optional deployment constraints must agree with the actual adapter scope.
+fn validate_instance(settings: &Settings) -> Result<(), String> {
+    for (name, expected) in [
+        ("BOT_ID", settings.bot_name.as_str()),
+        ("BROKER", "hyperliquid"),
+        ("HYPERLIQUID_NETWORK", settings.network.as_str()),
+    ] {
+        if env::var_os(name).is_some_and(|value| value != expected) {
+            return Err(format!("{name} does not match the exchange configuration"));
+        }
+    }
+    if settings
+        .execution
+        .as_ref()
+        .is_some_and(|execution| execution.mode != ExecutionMode::Exchange)
+    {
+        return Err("exchange configuration requires exchange execution mode".into());
+    }
+    Ok(())
+}
+
+// File mounts keep credential values out of the Compose environment and argv.
+fn credential(name: &str) -> Result<SecretString, String> {
+    let path = env::var_os(format!("{name}_FILE"));
+    let mut value = match (env::var(name), path) {
+        (Ok(value), None) => value,
+        (Err(env::VarError::NotPresent), Some(path)) => {
+            fs::read_to_string(path).map_err(|_| format!("could not read {name}_FILE"))?
+        }
+        (Ok(_), Some(_)) => return Err(format!("set only one of {name} and {name}_FILE")),
+        _ => return Err(format!("{name} or {name}_FILE is required")),
+    };
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    let value = SecretString::new(value);
+    if value.expose_secret().trim().is_empty() || value.expose_secret().contains(['\r', '\n']) {
+        return Err(format!("{name} must be a single nonempty line"));
+    }
+    Ok(value)
 }
 
 async fn run_async(args: &[String]) -> Result<(), String> {
@@ -534,12 +606,12 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     {
         return Err("invalid exchange scope or capital".into());
     }
-    let account = env::var("ROBOPER_HYPERLIQUID_ACCOUNT")
-        .map_err(|_| "exchange account is required")?
+    validate_instance(&settings)?;
+    let account = credential("ROBOPER_HYPERLIQUID_ACCOUNT")?
+        .expose_secret()
         .to_ascii_lowercase();
-    let secret = SecretString::new(
-        env::var("ROBOPER_HYPERLIQUID_SECRET").map_err(|_| "exchange agent secret is required")?,
-    );
+    let secret = credential("ROBOPER_HYPERLIQUID_SECRET")?;
+    let mongo_uri = credential("MONGODB_URI")?;
     let adapter = HyperliquidAdapter::new(
         &account,
         secret,
@@ -556,10 +628,9 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|error| format!("exchange fee lookup failed: {error}"))?;
     validate_execution_costs(&settings.risk, adapter.slippage_bps(), fees)?;
-    let mongo =
-        MongoStore::connect(&env::var("MONGODB_URI").map_err(|_| "MongoDB URI is required")?)
-            .await
-            .map_err(|_| "could not connect to MongoDB")?;
+    let mongo = MongoStore::connect(mongo_uri.expose_secret())
+        .await
+        .map_err(|_| "could not connect to MongoDB")?;
     mongo
         .install_account_reservation_ttl()
         .await
@@ -615,7 +686,10 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             roboperp_bot::recorder::Recorder::start(audit_scope, &effective, Some(mongo.clone()))?;
         scope.audit = Some(audit.clone());
         let controller = Arc::new(
-            ControllerRouter::exchange(scope.bot, effective, mongo.clone()).with_audit(Some(audit)),
+            ControllerRouter::exchange(scope.bot, effective, mongo.clone())
+                .with_description(settings.network, telemetry::OperationContext::Perpetual, scope.market, Some(&mongo))
+                .await
+                .with_audit(Some(audit)),
         );
         if let Some(checkpoint) = mongo.load_checkpoint(&scope, SystemClock.now_ms()).await? {
             controller.restore_operator_pause(checkpoint.safety.entries_paused);
@@ -680,6 +754,22 @@ mod tests {
     use super::*;
     use domain::model::Timestamp;
     use domain::trace::PriceSource;
+
+    #[test]
+    fn failed_reconciliation_replaces_previous_live_and_readiness_fields() {
+        let pending = reconciliation_pending(100);
+        assert_eq!(pending.pointer("/entriesAllowed"), Some(&json!(false)));
+        assert_eq!(pending.pointer("/live/online"), Some(&json!(false)));
+        assert_eq!(pending.pointer("/live/lease"), Some(&Value::Null));
+        assert_eq!(
+            pending.pointer("/health/verifiedExposure"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            pending.pointer("/readiness/state"),
+            Some(&json!("not_ready"))
+        );
+    }
 
     fn settings_json(fee_bps: f64) -> Value {
         json!({

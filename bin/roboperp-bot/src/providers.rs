@@ -23,6 +23,9 @@ pub enum Route {
 }
 
 pub fn select(mode: &str, args: &[String]) -> Result<Route, &'static str> {
+    if mode != "paper" && args.iter().any(|arg| arg.starts_with("--mcp-demo-")) {
+        return Err("MCP demo is supported only in offline paper mode");
+    }
     let count = |key: &str| args.iter().filter(|arg| arg.as_str() == key).count();
     if count("--provider") > 1 || args.iter().any(|arg| arg.starts_with("--provider=")) {
         return Err("use a single --provider NAME");
@@ -124,6 +127,20 @@ mod tests {
         assert!(choose("exchange", "--provider lighter --testnet").is_err());
         for mode in ["exchange", "replay", "lab"] {
             assert!(choose(mode, "--provider lighter").is_err());
+        }
+        for mode in [
+            "exchange",
+            "replay",
+            "backtest",
+            "lab",
+            "risk-contract",
+            "risk-review",
+        ] {
+            assert!(choose(
+                mode,
+                "--mcp-demo-socket /tmp/control --mcp-demo-instance demo"
+            )
+            .is_err());
         }
     }
 }

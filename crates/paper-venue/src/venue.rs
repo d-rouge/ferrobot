@@ -178,13 +178,14 @@ struct PendingEntry {
     reserved_fee: Decimal,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingStrategyExit {
     trade_id: String,
     signal_id: String,
     order_id: u64,
     remaining: Decimal,
     fee: Decimal,
+    fill: Fill,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +336,91 @@ impl PaperVenue {
         })
     }
 
+    /// Restore a partial strategy exit after its fill has been committed to the
+    /// journal. The caller must supply the fill reconstructed from that journal;
+    /// the current ledger position must already be the recorded residual.
+    pub async fn restore_strategy_exit(
+        &self,
+        signal: &StrategyExit,
+        previous_fill: &Fill,
+    ) -> Result<(), ExchangeError> {
+        let invalid = || ExchangeError::InvalidOrder {
+            message: "invalid journaled strategy exit recovery".to_string(),
+        };
+        let attempt = ExitAttempt::try_from(signal)?;
+        let position = self.ledger.position().await.ok_or_else(invalid)?;
+        let fee = previous_fill
+            .fee
+            .filter(|fee| *fee >= Decimal::ZERO)
+            .ok_or_else(invalid)?;
+        let id = previous_fill.client_order_id.as_ref().ok_or_else(invalid)?;
+        let initial_id = signal.id();
+        let continuation_prefix = format!("{initial_id}:after:");
+        let valid_client_id = id.0 == initial_id
+            || id
+                .0
+                .strip_prefix(&continuation_prefix)
+                .is_some_and(|suffix| {
+                    suffix
+                        .parse::<u64>()
+                        .is_ok_and(|prior| prior > 0 && prior < previous_fill.order_id)
+                });
+        if attempt.trade_id != position.trade_id
+            || attempt.market != position.market
+            || attempt.market != self.config.market
+            || attempt.position_direction != position.direction
+            || position.opened_at < 0
+            || attempt.at_ms <= position.opened_at
+            || attempt.at_ms > self.ledger.now()
+            || !position.quantity.is_finite()
+            || position.quantity <= 0.0
+            || previous_fill.quantity <= Decimal::ZERO
+            || previous_fill.price <= Decimal::ZERO
+            || previous_fill.order_id == 0
+            || !valid_client_id
+        {
+            return Err(invalid());
+        }
+        let quantity = Decimal::try_from(position.quantity).map_err(|_| invalid())?;
+        let mut state = self.lock();
+        if previous_fill.order_id > state.next_order_id {
+            return Err(invalid());
+        }
+        let pending = PendingStrategyExit {
+            trade_id: position.trade_id,
+            signal_id: initial_id,
+            order_id: previous_fill.order_id,
+            remaining: quantity,
+            fee,
+            fill: previous_fill.clone(),
+        };
+        if let Some(existing) = &state.pending_strategy_exit {
+            if existing == &pending {
+                return Ok(());
+            }
+            let same_continuation = existing.trade_id == pending.trade_id
+                && existing.signal_id == pending.signal_id
+                && existing.order_id == pending.order_id
+                && existing.fill.client_order_id == pending.fill.client_order_id
+                && existing.fill.price == pending.fill.price
+                && existing.fill.quantity == pending.fill.quantity
+                && existing.fill.realized_pnl == pending.fill.realized_pnl
+                && quantity < existing.remaining;
+            let journaled_risk = existing.trade_id == pending.trade_id
+                && existing
+                    .signal_id
+                    .starts_with(&format!("{}:risk-exit:", pending.trade_id));
+            if !(same_continuation || journaled_risk) || quantity > existing.remaining {
+                return Err(invalid());
+            }
+        }
+        state.pending_strategy_exit = Some(pending);
+        state
+            .exit_fills
+            .insert(id.0.clone(), (attempt, previous_fill.clone()));
+        Ok(())
+    }
+
     /// Simulate a risk decision against the closing side of the book. Each
     /// action is idempotent and a preceding protective trigger has priority.
     pub async fn execute_risk_exit(
@@ -459,11 +545,14 @@ impl PaperVenue {
                 pending.trade_id == position.trade_id
                     && pending.signal_id == signal_id
                     && pending.order_id == previous_id
-                    && pending.remaining == quantity
+                    && pending.remaining >= quantity
             }) {
                 return Err(invalid(
                     "strategy exit continuation does not match the recorded residual",
                 ));
+            }
+            if let Some(pending) = state.pending_strategy_exit.as_mut() {
+                pending.remaining = quantity;
             }
         }
         let order_id = state
@@ -545,6 +634,7 @@ impl PaperVenue {
             order_id,
             remaining,
             fee,
+            fill: result.clone(),
         });
         fill.realized_pnl = Some(realized_pnl.as_f64());
         state.synthetic_fills.insert(order_id, fill);
@@ -1060,6 +1150,18 @@ impl ExecutionClient for PaperVenue {
         _start_time: Timestamp,
     ) -> Result<FillTotals, ExchangeError> {
         let state = self.lock();
+        if let Some((_, fill)) = state
+            .exit_fills
+            .values()
+            .find(|(_, fill)| fill.order_id == order_id)
+        {
+            return Ok(FillTotals {
+                order_id,
+                price: fill.price,
+                quantity: fill.quantity,
+                fee: fill.fee.unwrap_or_default(),
+            });
+        }
         let fill = state
             .synthetic_fills
             .get(&order_id)
@@ -1904,6 +2006,177 @@ mod tests {
                 .unwrap(),
             continuation
         );
+    }
+
+    #[tokio::test]
+    async fn journaled_partial_strategy_exit_can_resume_after_venue_restart() {
+        let (ledger, signal, quote) = exit_fixture(Some(99.0));
+        let original = PaperVenue::new(config(), ledger.clone());
+        let PaperExitOutcome::StrategyFill(first) = original
+            .execute_strategy_exit(&signal, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a strategy fill");
+        };
+        ledger.position.lock().unwrap().as_mut().unwrap().quantity = 1.0;
+        let restarted = PaperVenue::with_order_sequence(config(), ledger.clone(), first.order_id);
+        let mut unrelated = signal.clone();
+        unrelated.trade_id = "other".into();
+        assert!(restarted
+            .restore_strategy_exit(&unrelated, &first)
+            .await
+            .is_err());
+        restarted
+            .restore_strategy_exit(&signal, &first)
+            .await
+            .unwrap();
+        let client_id = first.client_order_id.clone().unwrap();
+        let recovered = restarted
+            .find_order_fills(client_id.clone(), Timestamp(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.order_ids, vec![first.order_id]);
+        assert_eq!(recovered.price, first.price);
+        assert_eq!(recovered.quantity, first.quantity);
+        let totals = restarted
+            .order_fills(first.order_id, client_id, Timestamp(0))
+            .await
+            .unwrap();
+        assert_eq!(totals.price, first.price);
+        assert_eq!(totals.quantity, first.quantity);
+        assert_eq!(Some(totals.fee), first.fee);
+        restarted
+            .restore_strategy_exit(&signal, &first)
+            .await
+            .unwrap();
+        let mut conflicting = first.clone();
+        conflicting.fee = Some(Decimal::from(1_000));
+        assert!(restarted
+            .restore_strategy_exit(&signal, &conflicting)
+            .await
+            .is_err());
+        let PaperExitOutcome::StrategyFill(rest) = restarted
+            .continue_strategy_exit(&signal, first.order_id, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the residual fill");
+        };
+        assert_eq!(rest.quantity, Decimal::ONE);
+        assert!(rest.order_id > first.order_id);
+    }
+
+    #[tokio::test]
+    async fn recovered_strategy_exit_yields_to_a_protective_fill() {
+        let (ledger, signal, quote) = exit_fixture(Some(99.0));
+        let original = PaperVenue::new(config(), ledger);
+        let PaperExitOutcome::StrategyFill(first) = original
+            .execute_strategy_exit(&signal, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a strategy fill");
+        };
+        let (restored_ledger, _, _) = exit_fixture(Some(94.0));
+        restored_ledger
+            .position
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .quantity = 1.0;
+        let restarted = PaperVenue::with_order_sequence(config(), restored_ledger, first.order_id);
+        restarted
+            .restore_strategy_exit(&signal, &first)
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .continue_strategy_exit(&signal, first.order_id, &quote)
+                .await
+                .unwrap(),
+            PaperExitOutcome::ProtectionPending
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_exit_continues_only_the_ledger_residual_after_another_reduction() {
+        let (ledger, signal, quote) = exit_fixture(Some(99.0));
+        let venue = PaperVenue::new(config(), ledger.clone());
+        let PaperExitOutcome::StrategyFill(first) =
+            venue.execute_strategy_exit(&signal, &quote).await.unwrap()
+        else {
+            panic!("expected a strategy fill");
+        };
+        ledger.position.lock().unwrap().as_mut().unwrap().quantity = 0.75;
+        let PaperExitOutcome::StrategyFill(rest) = venue
+            .continue_strategy_exit(&signal, first.order_id, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a residual fill");
+        };
+        assert_eq!(rest.quantity, Decimal::new(75, 2));
+    }
+
+    #[tokio::test]
+    async fn journal_fee_is_authoritative_when_recovering_after_another_reduction() {
+        let (ledger, signal, quote) = exit_fixture(Some(99.0));
+        let venue = PaperVenue::new(config(), ledger.clone());
+        let PaperExitOutcome::StrategyFill(mut first) =
+            venue.execute_strategy_exit(&signal, &quote).await.unwrap()
+        else {
+            panic!("expected a strategy fill");
+        };
+        ledger.position.lock().unwrap().as_mut().unwrap().quantity = 0.75;
+        first.fee = Some(Decimal::new(1, 3));
+        venue.restore_strategy_exit(&signal, &first).await.unwrap();
+        let PaperExitOutcome::StrategyFill(rest) = venue
+            .continue_strategy_exit(&signal, first.order_id, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the current residual");
+        };
+        assert_eq!(rest.quantity, Decimal::new(75, 2));
+    }
+
+    #[tokio::test]
+    async fn journaled_risk_reduction_can_precede_strategy_exit_recovery() {
+        let (ledger, signal, quote) = exit_fixture(Some(99.0));
+        let venue = PaperVenue::new(config(), ledger.clone());
+        let PaperExitOutcome::StrategyFill(first) =
+            venue.execute_strategy_exit(&signal, &quote).await.unwrap()
+        else {
+            panic!("expected a strategy fill");
+        };
+        ledger.position.lock().unwrap().as_mut().unwrap().quantity = 1.0;
+        let risk = RiskExit {
+            decision_id: "guard".into(),
+            trade_id: signal.trade_id.clone(),
+            market: signal.market.clone(),
+            position_direction: signal.position_direction,
+            decided_at_ms: signal.candle_closed_at.0 as i64,
+            quantity: Decimal::new(25, 2),
+        };
+        assert!(matches!(
+            venue.execute_risk_exit(&risk, &quote).await.unwrap(),
+            PaperRiskExitOutcome::Fill(_)
+        ));
+        // Until that risk fill reaches the ledger, recovery cannot overwrite it.
+        assert!(venue.restore_strategy_exit(&signal, &first).await.is_err());
+        ledger.position.lock().unwrap().as_mut().unwrap().quantity = 0.75;
+        venue.restore_strategy_exit(&signal, &first).await.unwrap();
+        let PaperExitOutcome::StrategyFill(rest) = venue
+            .continue_strategy_exit(&signal, first.order_id, &quote)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the current residual");
+        };
+        assert_eq!(rest.quantity, Decimal::new(75, 2));
     }
 
     #[tokio::test]

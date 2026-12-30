@@ -1,5 +1,24 @@
 # Registro dei confronti · BTCUSDT a 15 minuti
 
+## Fase 11 · Scenario Lighter Standard senza commissioni · 26 dicembre 2026
+
+**Confronto buy and hold a costo zero.** Dal 01/02/2024 al 21/12/2026 UTC, il long passivo 1× sullo stesso perpetual Binance BTCUSDT passa da 42.560,50 a 45.026,70 USDT per BTC. Rendimento cumulato +5,79%, CAGR +1,97%, drawdown massimo −67,21% alle chiusure di 15 minuti. Capitale finale simulato 10.579,46 USDT su 10.000. Funding escluso. Il prezzo del perpetual può differire dallo spot.
+
+**EMA 12/48 long e short è prima per rendimento cumulato recente tra le configurazioni con almeno due ingressi al giorno in media.** Se la frequenza desiderata è compresa fra uno e due ingressi, prevale EMA 24/96. Con il punteggio storico 30/70 e una soglia di almeno un ingresso al giorno prevale invece la rottura del canale a 96 barre.
+
+[Classifica delle 489 configurazioni con almeno un ingresso al giorno in media](BTCUSDT-15m-F11.csv). Ricalcolate le 216 configurazioni della fase 8 e le 900 della matrice di fase 9 con segnali a 15m. Tra le 489 ammesse, 155 sono in utile a costo zero. Il bot NestJS su 5m è escluso. Il test usa i prezzi Binance BTCUSDT dal 01/02/2024 al 21/12/2026. Non sono esecuzioni su Lighter.
+
+| Regola long/short | Trade | Media/giorno | Netto a costo zero | DD | 1 pb per lato | 2 pb per lato | Punteggio 30/70 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| EMA 12/48 | 2.697 | 2,56 | +200,27% | −23,91% | +73,96% | +2,90% | +30,68% |
+| EMA 24/96 | 1.746 | 1,65 | +182,51% | −34,07% | +97,09% | +39,39% | +28,90% |
+| Rottura 96 | 1.094 | 1,04 | +86,73% | −30,59% | +50,11% | +20,67% | +37,45% |
+
+- **Regole.** Long se la candela apre sotto o sulla EMA veloce e chiude sopra, con EMA veloce sopra la lenta. Short speculare. Esecuzione all’apertura successiva, stop all’1%, obiettivo al 2% oppure uscita quando le medie cambiano ordine. Dopo stop o target si richiede la disattivazione del segnale prima del rientro. Rottura 96 entra oltre il massimo o minimo delle precedenti 96 barre ed esce alla rottura opposta su 48 barre, stop 0,5%, nessun TP fisso.
+- **Rischio.** Come nelle fasi 8 e 9, overnight, massimo 10 ingressi UTC, 1× di esposizione massima iniziale, rischio massimo previsto 1% e chiusura alla soglia giornaliera del 5%. Gli stress addebitano un costo proporzionale su entrambi i lati, anche sui limiti, ricalcolando le quantità. Un punto base equivale a 0,01%. La [tabella ufficiale Lighter Core](https://docs.lighter.xyz/trading/trading-fees) indica zero commissioni su ordini ordinari Standard, latenza taker 300 ms e costo di 1 pb per TWAP, ordini avanzati e RFQ. Non è stata verificata la classificazione effettiva delle singole protezioni. Funding, latenza, spread e coda reali non osservati. Gli stress sono ipotesi.
+- **Copertura e trasferimenti.** EMA 12/48 ha registrato 1.321 long e 1.376 short, massimo 8 ingressi, 867 giorni con almeno due ingressi, 19 senza ingressi e 527 giorni positivi su 1.055. Profit factor 1,10. Su 10.000 USDT, applicando la regola di prelievo della fase 8, il test a costo zero trasferisce 11.198,88 USDT in 51 giornate e conserva 10.000 USDT. A 1 pb per lato trasferisce 5.749,13 in 26 giornate, con residuo 9.899,91. I rendimenti della tabella sono senza prelievi.
+- **Verifiche.** La EMA 12/48 bidirezionale sarebbe risultata prima anche selezionando per rendimento a costo zero fino al 31/12/2025 con almeno due ingressi medi nel periodo (+114,68%). Ripartendo da liquidità nel 2026 rende +40,21%. Dal 29/10/2022 al 31/01/2024 perde il 7,28%. Il punteggio pesa i CAGR di questo periodo e del successivo al 30% e 70%. Le finestre si riavviano separatamente. Un secondo calcolo ha verificato ingressi, quantità, saldi per trade e saldi giornalieri del candidato 12/48. Storico già esplorato. Nessuna qualifica per il trading reale.
+
 ## Fase 10 · EMA ATR Pullback con leva massima 3×
 
 [24 simulazioni](BTCUSDT-EMA-ATR.csv) · [270 operazioni simulate nei 30 giorni con limite 10](BTCUSDT-EMA-ATR-30g.csv). Le date del registro indicano aperture delle barre UTC. Fee, slippage, netto e DD nel CSV sono frazioni. Non sono dati esportati dal bot.

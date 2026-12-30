@@ -493,6 +493,7 @@ async fn run_body(
         realized_pnl: None,
         funding: Some(Decimal::ZERO),
         exit_price_source: None,
+        exit_evidence: None,
         trigger_candle: None,
         position: Some(OpenPosition {
             trade_id: trade_id.clone(),
@@ -691,6 +692,15 @@ async fn run_body(
         realized_pnl: Some(realized),
         funding: Some(Decimal::ZERO),
         exit_price_source: Some(ExitPriceSource::VenueFill),
+        exit_evidence: Some(journal::ExitEvidence {
+            quote_source: domain::trace::QuoteSource::Book,
+            client_order_id: Some(close.client_order_id.0.clone()),
+            order_ids: close.order_ids.clone(),
+            fill_ids: close.fill_ids.clone(),
+            candle_available: false,
+            strategy_candle_close: None,
+            funding_complete_through: runtime.persisted_state().funding_complete_through,
+        }),
         trigger_candle: None,
         position: None,
     };

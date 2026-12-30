@@ -55,8 +55,10 @@ fn storage_error(error: StoreError) -> StrategyError {
 }
 
 mod ema_atr;
+mod exit_replay;
 pub(crate) use ema_atr::{configuration_hash, entry_evaluation};
 pub use ema_atr::{
     ema_content_hash, evaluate_ema_atr, EmaAtrCache, EmaAtrEvaluation, LocalCheckpoints,
     LocalStrategyState, StrategyExecutionSettings, ENGINE_VERSION as EMA_ENGINE_VERSION,
 };
+pub(crate) use exit_replay::{ExitReplayInput, EXIT_REPLAY_VERSION};

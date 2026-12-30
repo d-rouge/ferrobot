@@ -23,3 +23,20 @@ jobs:
       - run: cargo clippy -p roboperp-bot --features lighter-testnet --all-targets -- -D warnings
       - run: cargo test -p roboperp-bot --features lighter-testnet --lib --bin roboperp-bot
       - run: cargo test -p roboperp-bot --features lighter-testnet --test it lighter_cli
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose --env-file .env.example --profile '*' config --quiet
+      - run: docker compose build replay
+      - name: Compare offline container replay with the checked-in trace
+        run: |
+          docker compose run --rm --no-deps -T replay > "$RUNNER_TEMP/replay.ndjson"
+          cmp traces/v1/roboperp.ndjson "$RUNNER_TEMP/replay.ndjson"
+      - name: Resume a paper position from the Compose volume
+        run: |
+          head -n 3 deploy/paper.example.ndjson | docker compose run --rm --no-deps -T paper > "$RUNNER_TEMP/open.ndjson"
+          grep -q '"outcome":"entry_filled"' "$RUNNER_TEMP/open.ndjson"
+          sed -n '1p;4,$p' deploy/paper.example.ndjson | docker compose run --rm --no-deps -T paper > "$RUNNER_TEMP/close.ndjson"
+          grep -q '"outcome":"protective_settled"' "$RUNNER_TEMP/close.ndjson"

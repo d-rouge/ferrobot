@@ -207,6 +207,9 @@ impl PaperSession {
         if let Some((strategy, _)) = &self.strategy {
             frames.insert(timeframe_ms(strategy.trend_duration_ms()));
         }
+        if let Some(exit) = &config.strategy_exit {
+            frames.insert(timeframe_ms(exit.interval_ms));
+        }
         let required: Vec<_> = frames
             .into_iter()
             .map(|timeframe| Requirement {

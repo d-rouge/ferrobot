@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::paper_runtime::{
     DecisionActivation, Decisions, FundingRateEntry, PaperActionResult, PaperRuntime,
-    PaperRuntimeConfig, StrategyExecutionSettings,
+    PaperRuntimeConfig, PaperStrategyExitConfig, StrategyExecutionSettings,
 };
 use crate::risk_runtime::FundingForecast;
 
@@ -130,6 +130,8 @@ pub struct PaperStart {
     pub paper: PaperVenueSettings,
     pub schedule: RiskSchedule,
     pub strategy: Option<PaperStrategySettings>,
+    #[serde(default)]
+    pub strategy_exit: Option<PaperStrategyExitConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +229,7 @@ impl PaperStart {
             paper,
             schedule,
             strategy,
+            strategy_exit,
         } = self;
         let strategy = strategy
             .map(|settings| {
@@ -258,7 +261,7 @@ impl PaperStart {
             seed_capital,
             schedule,
             entry_interval_ms,
-            strategy_exit: None,
+            strategy_exit,
         };
         Ok((config, strategy))
     }

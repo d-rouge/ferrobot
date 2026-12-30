@@ -189,6 +189,16 @@ pub struct StrategyEvaluatedRecord {
     pub decision: Decision,
 }
 
+/// A replayable paper strategy-exit evaluation. `input` contains the exact
+/// bounded candle window, rule parameters, position and observation time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyExitEvaluatedRecord {
+    pub engine_version: String,
+    pub input: Value,
+    pub decision: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryReviewedRecord {
@@ -390,6 +400,8 @@ pub enum AuditEvent {
     CandleObserved(domain::trace::CandleSnapshot),
     /// Counts since the preceding sample in this adapter session.
     ConnectionObserved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<Box<domain::model::ConnectionSnapshot>>,
         reconnects: u64,
         http_fallbacks: u64,
         skew_ms: Option<i64>,
@@ -397,6 +409,7 @@ pub enum AuditEvent {
         skew_alarms: u64,
     },
     StrategyEvaluated(Box<StrategyEvaluatedRecord>),
+    StrategyExitEvaluated(Box<StrategyExitEvaluatedRecord>),
     EntryReviewed(EntryReviewedRecord),
     PortfolioReviewed(PortfolioReviewedRecord),
     ExitReviewed(ExitReviewedRecord),
@@ -426,6 +439,7 @@ impl AuditEvent {
             Self::CandleObserved(_) => "candle_observed",
             Self::ConnectionObserved { .. } => "connection_observed",
             Self::StrategyEvaluated(_) => "strategy_evaluated",
+            Self::StrategyExitEvaluated(_) => "strategy_exit_evaluated",
             Self::EntryReviewed(_) => "entry_reviewed",
             Self::PortfolioReviewed(_) => "portfolio_reviewed",
             Self::ExitReviewed(_) => "exit_reviewed",
@@ -486,6 +500,11 @@ impl AuditEvent {
                     valid_bounded(value, MAX_ID_BYTES, field)?;
                 }
                 valid_optional(&record.state_reference, MAX_ID_BYTES, "state_reference")
+            }
+            Self::StrategyExitEvaluated(record) => {
+                valid_bounded(&record.engine_version, MAX_SHORT_BYTES, "engine_version")?;
+                object_size_guard(&record.input, "input")?;
+                object_size_guard(&record.decision, "decision")
             }
             Self::EntryReviewed(record) => {
                 valid_bounded(&record.policy_version, MAX_ID_BYTES, "policy_version")?;

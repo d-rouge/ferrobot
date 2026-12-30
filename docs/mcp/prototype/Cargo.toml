@@ -1,0 +1,16 @@
+[package]
+name = "mcp-protocol-prototype"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+publish = false
+
+# Isolated M00 experiment; this is not the production gateway.
+[workspace]
+
+[dependencies]
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "client", "transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "sync", "time", "process"] }
+
+[dev-dependencies]
+serde_json = "1"

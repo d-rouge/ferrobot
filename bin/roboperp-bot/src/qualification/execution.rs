@@ -240,6 +240,7 @@ pub(super) fn record_exchange_open(
         realized_pnl: None,
         funding: Some(Decimal::ZERO),
         exit_price_source: None,
+        exit_evidence: None,
         trigger_candle: None,
         position: Some(position.clone()),
     };
@@ -1127,6 +1128,7 @@ fn apply_risk_fill(
         return Ok(());
     }
     let event = build_risk_journal_event(
+        state.runtime.persisted_state().funding_complete_through,
         last_event.balance,
         position,
         fill,
@@ -1517,10 +1519,7 @@ pub async fn maintain_exchange(
         runtime: &state.runtime,
         safety: &state.safety,
         now_ms: now,
-        safety_config: &RuntimeConfig {
-            max_heartbeat_age_ms: 15_000,
-            max_reconciliation_age_ms: 30_000,
-        },
+        safety_config: &crate::runtime_status::EXCHANGE_FRESHNESS,
         equity,
         portfolio_decision: None,
     })
@@ -1923,6 +1922,7 @@ pub(super) async fn reconcile_exchange_exits(
                     );
                 }
                 let event = build_risk_journal_event(
+                    state.runtime.persisted_state().funding_complete_through,
                     prior_balance,
                     &position,
                     &domain::model::ClientOrderFill {
@@ -1976,6 +1976,7 @@ pub(super) fn observation_time(
 
 #[allow(clippy::too_many_arguments)]
 fn build_risk_journal_event(
+    funding_complete_through: Timestamp,
     previous_balance: Decimal,
     position: &OpenPosition,
     fill: &domain::model::ClientOrderFill,
@@ -2075,6 +2076,18 @@ fn build_risk_journal_event(
         realized_pnl: Some(realized),
         funding: None,
         exit_price_source: Some(ExitPriceSource::VenueFill),
+        exit_evidence: Some(journal::ExitEvidence {
+            quote_source: match reason {
+                ExitReason::Stop | ExitReason::Target => domain::trace::QuoteSource::FillDerived,
+                _ => domain::trace::QuoteSource::Book,
+            },
+            client_order_id: Some(fill.client_order_id.0.clone()),
+            order_ids: fill.order_ids.clone(),
+            fill_ids: fill.fill_ids.clone(),
+            candle_available: false,
+            strategy_candle_close: None,
+            funding_complete_through,
+        }),
         trigger_candle: None,
         position: residual_position,
     })

@@ -396,6 +396,7 @@ fn extreme_journal_balance() -> Result<(), String> {
         realized_pnl: None,
         funding: None,
         exit_price_source: None,
+        exit_evidence: None,
         trigger_candle: None,
         position: Some(position),
     };
@@ -825,26 +826,43 @@ fn hostile_audit_inputs() -> Result<(), String> {
 
 // Only the real paper entrypoint builds its Tokio runtime. A library
 // call from a test runtime would hide disabled network I/O in the binary.
-fn hostile_paper_mongo_startup() -> Result<(), String> {
-    let output = std::process::Command::new("cargo")
-        .args([
-            "test",
-            "--locked",
-            "--offline",
-            "-p",
-            "roboperp-bot",
-            "--test",
-            "it",
-            "recorder::hostile_paper_mongo_startup_spools_without_driver_panics",
-            "--",
-            "--exact",
-        ])
+fn paper_regression(name: &str, library: bool) -> Result<(), String> {
+    let mut command = std::process::Command::new("cargo");
+    command.args(["test", "--locked", "--offline", "-p", "roboperp-bot"]);
+    if library {
+        command.arg("--lib");
+    } else {
+        command.args(["--test", "it"]);
+    }
+    let output = command
+        .args([name, "--", "--exact"])
         .output()
-        .map_err(|e| format!("paper startup regression: {e}"))?;
+        .map_err(|e| format!("paper regression {name}: {e}"))?;
     check(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "hostile_paper_mongo_startup",
-        "paper startup regression missing or failed",
+        name,
+        "paper regression missing or failed",
+    )
+}
+
+fn hostile_paper_mongo_startup() -> Result<(), String> {
+    paper_regression(
+        "recorder::hostile_paper_mongo_startup_spools_without_driver_panics",
+        false,
+    )
+}
+
+fn hostile_paper_signal_timestamps() -> Result<(), String> {
+    paper_regression(
+        "hostile_paper_signal_extreme_candle_times_return_errors",
+        false,
+    )
+}
+
+fn hostile_paper_protection_generation() -> Result<(), String> {
+    paper_regression(
+        "paper_runtime::tests::hostile_protection_generation_cannot_wrap",
+        true,
     )
 }
 
@@ -889,6 +907,14 @@ pub fn run() -> Result<usize, String> {
         ("invalid_primitive_inputs", invalid_primitive_inputs),
         ("hostile_audit_inputs", hostile_audit_inputs),
         ("hostile_paper_mongo_startup", hostile_paper_mongo_startup),
+        (
+            "hostile_paper_signal_timestamps",
+            hostile_paper_signal_timestamps,
+        ),
+        (
+            "hostile_paper_protection_generation",
+            hostile_paper_protection_generation,
+        ),
     ];
     for &(name, case) in cases {
         match catch_unwind(AssertUnwindSafe(case)) {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use domain::model::{
-    BookLevel, ClientOrderId, Direction, MarketQuote, Symbol, Timestamp,
+    BookLevel, ClientOrderId, Direction, MarketQuote, StrategyExit, Symbol, Timestamp,
     FUNDING_SETTLEMENT_OFFSET_MS,
 };
 use domain::quantity::quantity_tolerance;
@@ -28,12 +28,15 @@ use risk_engine::{
     RiskConfig, RiskDecision, RiskQuote, RiskSchedule, RiskSignal, RiskTrigger, RiskWakeup,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use strategies::{ExitPosition, StrategyExitRule};
 
 use crate::recorder::Order;
 use crate::risk_runtime::{FundingForecast, OpenRiskObservations, PersistedRiskState, RiskRuntime};
 pub use crate::strategy_runtime::StrategyExecutionSettings;
 use crate::strategy_runtime::{
-    evaluate_ema_atr, EmaAtrCache, LocalCheckpoints, LocalStrategyState,
+    evaluate_ema_atr, EmaAtrCache, ExitReplayInput, LocalCheckpoints, LocalStrategyState,
+    EXIT_REPLAY_VERSION,
 };
 
 mod decimal_str {
@@ -57,6 +60,25 @@ mod decimal_str {
 }
 
 const PROTECTION_INTERVAL_MS: i64 = 300_000;
+// Even the shortest JSON representation of a candle occupies more than 64 bytes.
+const MAX_EXIT_AUDIT_BARS: usize = ::audit::MAX_RECORD_BYTES / 64;
+
+fn strategy_exit_evaluation_record(
+    input: ExitReplayInput,
+    decision: &Option<StrategyExit>,
+) -> Result<Option<::audit::StrategyExitEvaluatedRecord>, String> {
+    if input.candles.len() > MAX_EXIT_AUDIT_BARS {
+        return Ok(None);
+    }
+    let record = ::audit::StrategyExitEvaluatedRecord {
+        engine_version: EXIT_REPLAY_VERSION.into(),
+        input: serde_json::to_value(input).map_err(|error| error.to_string())?,
+        decision: serde_json::to_value(decision).map_err(|error| error.to_string())?,
+    };
+    let fits = serde_json::to_vec(&record)
+        .is_ok_and(|bytes| bytes.len() <= ::audit::MAX_RECORD_BYTES.saturating_sub(8192));
+    Ok(fits.then_some(record))
+}
 
 /// Runtime configuration for the event-driven paper loop.
 #[derive(Debug, Clone)]
@@ -76,6 +98,13 @@ pub struct PaperRuntimeConfig {
 
 impl PaperRuntimeConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(exit) = &self.strategy_exit {
+            if exit.interval_ms % PROTECTION_INTERVAL_MS != 0 || exit.slow_period >= 500 {
+                return Err("invalid paper strategy exit interval or history depth".into());
+            }
+            strategies::EmaCrossoverExit::new(exit.fast_period, exit.slow_period, exit.interval_ms)
+                .map_err(|error| error.to_string())?;
+        }
         if self.bot_name.is_empty()
             || self.account.is_empty()
             || self.network.is_empty()
@@ -108,7 +137,8 @@ impl PaperRuntimeConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PaperStrategyExitConfig {
     pub fast_period: usize,
     pub slow_period: usize,
@@ -255,6 +285,14 @@ pub struct PaperFillRecord {
     pub trigger_candle: Option<CandleSnapshot>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingStrategyExit {
+    signal: StrategyExit,
+    last_fill: PaperFillRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evaluation: Option<::audit::StrategyExitEvaluatedRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum PaperActionOutcome {
@@ -280,6 +318,15 @@ pub enum PaperActionOutcome {
     },
     RiskClose {
         request_id: String,
+        fill: PaperFillRecord,
+        journal_event_id: String,
+    },
+    StrategyReduce {
+        residual_quantity: Decimal,
+        fill: PaperFillRecord,
+        journal_event_id: String,
+    },
+    StrategyClose {
         fill: PaperFillRecord,
         journal_event_id: String,
     },
@@ -328,7 +375,11 @@ pub(crate) struct Decisions {
 
 #[derive(Debug, Clone)]
 struct PaperLedgerState {
+    entry_intents: BTreeMap<String, safety::EntryIntent>,
     decisions: Option<Decisions>,
+    strategy_exit: Option<PendingStrategyExit>,
+    restore_strategy_exit: bool,
+    strategy_exit_audit_key: Option<String>,
     candles_by_timeframe: BTreeMap<String, Vec<PaperCandle>>,
     funding_rates: Vec<FundingRateEntry>,
     oracle_prices: Option<BTreeMap<i64, Decimal>>,
@@ -357,6 +408,30 @@ struct SharedState {
 
 struct SharedLedger {
     shared: Arc<Mutex<SharedState>>,
+}
+
+impl SharedState {
+    fn append_exit(&mut self, event: JournalEvent) -> Result<(), String> {
+        let trade = event.trade_id.clone();
+        let closed = event.event_type == EventType::Close;
+        let external_reduction = !closed && event.reason != ExitReason::Strategy;
+        let at = i64::try_from(event.timestamp.0).map_err(|_| "invalid paper exit timestamp")?;
+        self.runtime.append_event(event).map_err(|error| error.0)?;
+        if closed {
+            self.inner.strategy_exit = None;
+            self.inner.restore_strategy_exit = false;
+            if let Some(intent) = self.inner.entry_intents.get_mut(&trade) {
+                intent.state = safety::IntentState::Closed;
+                intent.updated_at_ms = at;
+            }
+        } else if external_reduction && self.inner.strategy_exit.is_some() {
+            // A risk or protective reduction may replace the venue's pending
+            // synthetic fill; reconstruct the strategy continuation against
+            // the new journaled residual before the next attempt.
+            self.inner.restore_strategy_exit = true;
+        }
+        Ok(())
+    }
 }
 
 impl SharedLedger {
@@ -509,10 +584,17 @@ impl PaperLedger for SharedLedger {
 /// restart). The risk runtime JSON is embedded verbatim.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedPaperRuntime {
+    /// Keyed by trade ID. Legacy snapshots retain their historical gaps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    entry_intents: BTreeMap<String, safety::EntryIntent>,
     #[serde(default)]
     last_order_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decisions: Option<Decisions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_strategy_exit: Option<PendingStrategyExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strategy_exit_config: Option<PaperStrategyExitConfig>,
     risk: PersistedRiskState,
     #[serde(default)]
     strategy: LocalStrategyState,
@@ -629,8 +711,11 @@ impl PaperRuntime {
         let last_order_id = self.venue.last_order_id();
         let state = self.lock();
         let persisted = PersistedPaperRuntime {
+            entry_intents: state.inner.entry_intents.clone(),
             last_order_id,
             decisions: state.inner.decisions.clone(),
+            pending_strategy_exit: state.inner.strategy_exit.clone(),
+            strategy_exit_config: self.config.strategy_exit.clone(),
             risk: state.runtime.persisted_state().clone(),
             strategy: self.strategy_store.snapshot().map_err(|error| error.0)?,
             candles_by_timeframe: state.inner.candles_by_timeframe.clone(),
@@ -659,6 +744,11 @@ impl PaperRuntime {
         config.validate()?;
         let persisted: PersistedPaperRuntime =
             serde_json::from_str(json).map_err(|error| error.to_string())?;
+        if persisted.pending_strategy_exit.is_some()
+            && persisted.strategy_exit_config != config.strategy_exit
+        {
+            return Err("pending paper strategy exit configuration changed".into());
+        }
         let runtime = RiskRuntime::restore(
             &config.bot_name,
             &config.network,
@@ -674,6 +764,132 @@ impl PaperRuntime {
             return Err("persisted paper runtime belongs to another account".into());
         }
         let risk = runtime.persisted_state();
+        if let Some(pending) = &persisted.pending_strategy_exit {
+            let exit_config = config
+                .strategy_exit
+                .as_ref()
+                .ok_or("missing strategy exit configuration")?;
+            let position = risk
+                .events
+                .last()
+                .and_then(|event| event.position.as_ref())
+                .ok_or("pending strategy exit has no open position")?;
+            let fill = &pending.last_fill;
+            let journaled = risk.events.iter().any(|event| {
+                event.trade_id == pending.signal.trade_id
+                    && event.market == pending.signal.market
+                    && event.direction == pending.signal.position_direction
+                    && event.reason == ExitReason::Strategy
+                    && event.event_type == EventType::Reduce
+                    && event.price == fill.price
+                    && event.quantity == fill.quantity
+                    && event.fee == fill.fee
+                    && event.timestamp.0 == fill.filled_at_ms as u64
+                    && event.exit_evidence.as_ref().is_some_and(|evidence| {
+                        evidence.order_ids.contains(&fill.order_id)
+                            && evidence.client_order_id == fill.client_order_id
+                            && evidence.strategy_candle_close
+                                == Some(pending.signal.candle_closed_at)
+                    })
+            });
+            let candle_recorded = persisted
+                .candles_by_timeframe
+                .get(&timeframe_ms(exit_config.interval_ms))
+                .into_iter()
+                .flatten()
+                .any(|candle| {
+                    u64::try_from(candle.close_time).ok() == Some(pending.signal.candle_closed_at.0)
+                        && candle.close_time.checked_sub(candle.open_time)
+                            == Some(exit_config.interval_ms)
+                });
+            let close = i64::try_from(pending.signal.candle_closed_at.0)
+                .map_err(|_| "invalid strategy exit candle time")?;
+            let candles = persisted
+                .candles_by_timeframe
+                .get(&timeframe_ms(exit_config.interval_ms))
+                .into_iter()
+                .flatten()
+                .filter(|candle| candle.close_time <= close)
+                .map(PaperCandle::to_strategy)
+                .collect::<Vec<_>>();
+            let expected = strategies::EmaCrossoverExit::new(
+                exit_config.fast_period,
+                exit_config.slow_period,
+                exit_config.interval_ms,
+            )
+            .map_err(|error| error.to_string())?
+            .evaluate(
+                ExitPosition {
+                    trade_id: &position.trade_id,
+                    market: &position.market,
+                    direction: position.direction,
+                    opened_at: position.opened_at,
+                },
+                &candles,
+                close,
+            )
+            .map_err(|error| error.to_string())?;
+            if let Some(record) = &pending.evaluation {
+                let input: ExitReplayInput = serde_json::from_value(record.input.clone())
+                    .map_err(|_| "invalid pending strategy exit evaluation")?;
+                if record.engine_version != EXIT_REPLAY_VERSION
+                    || input.fast_period != exit_config.fast_period
+                    || input.slow_period != exit_config.slow_period
+                    || input.interval_ms != exit_config.interval_ms
+                    || input.trade_id != position.trade_id
+                    || input.market != position.market
+                    || input.direction != position.direction
+                    || input.opened_at != position.opened_at
+                    || input.observed_at_ms > fill.filled_at_ms
+                    || input.candles != candles
+                    || input.evaluate()? != Some(pending.signal.clone())
+                    || record.decision
+                        != serde_json::to_value(&pending.signal).map_err(|e| e.to_string())?
+                {
+                    return Err("invalid pending strategy exit evaluation".into());
+                }
+            }
+            if position.trade_id != pending.signal.trade_id
+                || position.market != pending.signal.market
+                || position.direction != pending.signal.position_direction
+                || pending.signal.candle_closed_at <= position.opened_at
+                || pending.signal.candle_closed_at.0 > persisted.now_ms.max(0) as u64
+                || fill.filled_at_ms < 0
+                || fill.reason != "STRATEGY"
+                || fill.order_id > persisted.last_order_id
+                || !candle_recorded
+                || expected.as_ref() != Some(&pending.signal)
+                || !journaled
+            {
+                return Err("invalid journaled paper strategy exit recovery".into());
+            }
+        }
+        // A missing historical intent is unknown. A stored one must agree
+        // with its authoritative open before it can be reused after restart.
+        if !persisted.entry_intents.is_empty() {
+            let opens: BTreeMap<_, _> = risk
+                .events
+                .iter()
+                .filter(|event| event.event_type == EventType::Open)
+                .map(|event| (&event.trade_id, event))
+                .collect();
+            for (trade, intent) in &persisted.entry_intents {
+                let open = opens.get(trade).ok_or("paper intent has no journal open")?;
+                if intent.trade_id != *trade
+                    || intent.bot_name != open.bot_name
+                    || intent.market != open.market
+                    || intent.network != open.network
+                    || intent.mode != Mode::Paper
+                    || intent.direction != open.direction
+                    || intent.journal_event_id.as_ref() != Some(&open.event_id)
+                    || intent.filled_quantity != Some(open.quantity)
+                    || intent.filled_price != Some(open.price)
+                    || intent.filled_fee != Some(open.fee)
+                {
+                    return Err("paper intent disagrees with journal open".into());
+                }
+            }
+        }
         let recorded: BTreeSet<_> = risk
             .funding
             .iter()
@@ -692,7 +908,13 @@ impl PaperRuntime {
             .map(|rate| rate.time)
             .collect();
         let inner = PaperLedgerState {
+            entry_intents: persisted.entry_intents,
             decisions: persisted.decisions,
+            restore_strategy_exit: persisted.pending_strategy_exit.is_some(),
+            strategy_exit: persisted.pending_strategy_exit,
+            // Re-emit an audit gap after restart rather than assuming an
+            // asynchronous observation was durably recorded before snapshot.
+            strategy_exit_audit_key: None,
             candles_by_timeframe: persisted.candles_by_timeframe,
             funding_rates: persisted.funding_rates,
             oracle_prices: persisted.oracle_prices,
@@ -721,6 +943,8 @@ impl PaperRuntime {
                 PaperActionOutcome::EntryFilled { fill, .. }
                 | PaperActionOutcome::RiskReduce { fill, .. }
                 | PaperActionOutcome::RiskClose { fill, .. }
+                | PaperActionOutcome::StrategyReduce { fill, .. }
+                | PaperActionOutcome::StrategyClose { fill, .. }
                 | PaperActionOutcome::ProtectionFill { fill, .. }
                 | PaperActionOutcome::ProtectiveSettled { fill, .. } => Some(fill.order_id),
                 _ => None,
@@ -802,6 +1026,49 @@ impl PaperRuntime {
             .is_some_and(crate::recorder::Recorder::blocked)
     }
 
+    fn strategy_exit_warmup_ready(&self, state: &SharedState, now_ms: i64) -> bool {
+        let Some(config) = &self.config.strategy_exit else {
+            return true;
+        };
+        let Ok(now) = u64::try_from(now_ms) else {
+            return false;
+        };
+        let candles = state
+            .inner
+            .candles_by_timeframe
+            .get(&timeframe_ms(config.interval_ms))
+            .into_iter()
+            .flatten()
+            .filter(|candle| candle.close_time <= now_ms)
+            .map(PaperCandle::to_strategy)
+            .collect::<Vec<_>>();
+        if candles.len() < config.slow_period
+            || candles.last().is_none_or(|candle| {
+                candle.close_time != now_ms - now_ms.rem_euclid(config.interval_ms)
+            })
+        {
+            return false;
+        }
+        strategies::EmaCrossoverExit::new(
+            config.fast_period,
+            config.slow_period,
+            config.interval_ms,
+        )
+        .and_then(|rule| {
+            rule.evaluate(
+                ExitPosition {
+                    trade_id: "warmup",
+                    market: &self.config.market,
+                    direction: Direction::Long,
+                    opened_at: Timestamp(now),
+                },
+                &candles,
+                now_ms,
+            )
+        })
+        .is_ok()
+    }
+
     pub fn entries_paused(&self) -> bool {
         if self.audit_blocked() {
             return true;
@@ -837,6 +1104,9 @@ impl PaperRuntime {
         }
         if state.inner.pending_action {
             return Some("action_pending".into());
+        }
+        if !self.strategy_exit_warmup_ready(&state, state.inner.now_ms) {
+            return Some("strategy_exit_warmup".into());
         }
         if state.runtime.day().is_some()
             && (!Self::accounting_ready(&state, state.inner.now_ms)
@@ -1607,7 +1877,10 @@ impl PaperRuntime {
     ) -> Result<PaperActionResult, String> {
         if signal.entry_interval_ms != self.config.entry_interval_ms
             || signal.candle_close_time > observed_at_ms
-            || signal.candle_close_time - signal.candle_open_time != signal.entry_interval_ms
+            || signal
+                .candle_close_time
+                .checked_sub(signal.candle_open_time)
+                != Some(signal.entry_interval_ms)
         {
             return Err("signal is not on a closed configured entry candle".into());
         }
@@ -1655,6 +1928,34 @@ impl PaperRuntime {
                     reason: crate::recorder::UNAVAILABLE.into(),
                 },
             });
+        }
+        if !self.strategy_exit_warmup_ready(&state, observed_at_ms) {
+            if let Some(rec) = &self.audit {
+                rec.observe(
+                    ::audit::AuditEvent::AuditGap(::audit::AuditGapRecord {
+                        from_ms: signal.candle_open_time.max(0),
+                        to_ms: observed_at_ms,
+                        reason: "strategy_exit_warmup_unavailable".into(),
+                        dropped_records: 0,
+                        last_confirmed_seq: None,
+                        last_confirmed_record_id: None,
+                    }),
+                    observed_at_ms,
+                    Some(&signal.id),
+                    None,
+                );
+            }
+            let result = PaperActionResult {
+                event_id: event_id.into(),
+                outcome: PaperActionOutcome::Blocked {
+                    reason: "strategy_exit_warmup".into(),
+                },
+            };
+            state
+                .inner
+                .applied_actions
+                .insert(event_id.into(), result.clone());
+            return Ok(result);
         }
         let paused = state.inner.paused
             || state
@@ -1754,11 +2055,47 @@ impl PaperRuntime {
         let fill_relative = signal.fill_relative_protection().map_err(|error| error.0)?;
         drop(state);
         let client_order_id = ClientOrderId::new(format!("paper-entry:{trade_id}"));
-        let order = Order {
-            trade: &trade_id,
-            intent: None,
-            client: &client_order_id.0,
-        };
+        let stop_id = format!("{trade_id}:stop");
+        let target_id = protection
+            .target
+            .as_ref()
+            .map(|_| format!("{trade_id}:target"));
+        protection.stop.client_order_id = Some(ClientOrderId::new(stop_id.clone()));
+        if let (Some(leg), Some(id)) = (&mut protection.target, &target_id) {
+            leg.client_order_id = Some(ClientOrderId::new(id.clone()));
+        }
+        let mut intent = safety::EntryIntent::prepare(
+            &self.config.bot_name,
+            &self.config.network,
+            &self.config.market,
+            Mode::Paper,
+            &signal.id,
+            &trade_id,
+            direction,
+            quantity,
+            Decimal::try_from(plan.price).map_err(|_| "invalid paper entry price")?,
+            protection.stop.price,
+            protection.target.as_ref().map(|leg| leg.price),
+            self.config.paper.size_decimals,
+            assessment
+                .approved_trade_budget
+                .ok_or("approved paper budget missing")?,
+            &client_order_id.0,
+            &stop_id,
+            target_id.as_deref(),
+            0,
+            observed_at_ms,
+        )
+        .map_err(|error| error.to_string())?;
+        intent.fill_relative_protection = fill_relative;
+        intent.set_policy_version(PerpetualRisk::CONTRACT.id);
+        intent.observation = Some(safety::OrderObservation {
+            bid: quote.bid,
+            ask: quote.ask,
+            quoted_at_ms: observed_at_ms,
+            signal_candle_open_ms: signal.candle_open_time,
+        });
+        let order = Order::entry(&intent);
         if let Some(rec) = &self.audit {
             if let Some(price) = self.venue.ioc_limit(&self.config.market, direction, quote) {
                 order.submitted(rec, observed_at_ms, direction, quantity, price, false);
@@ -1880,6 +2217,7 @@ impl PaperRuntime {
             realized_pnl: None,
             funding: Some(Decimal::ZERO),
             exit_price_source: None,
+            exit_evidence: None,
             trigger_candle: None,
             position: Some(OpenPosition {
                 trade_id: trade_id.clone(),
@@ -1898,7 +2236,27 @@ impl PaperRuntime {
                 protection_evaluated_through: None,
             }),
         };
+        intent
+            .record_authoritative_fill(
+                fill.order_id,
+                event.quantity,
+                event.price,
+                event.fee,
+                observed_at_ms,
+            )
+            .map_err(|error| error.to_string())?;
+        intent
+            .link_journal_event(&event.event_id, observed_at_ms)
+            .map_err(|error| error.to_string())?;
+        intent.mark_protected(observed_at_ms);
         let mut state = self.lock();
+        // Simulated fills have no external side effects. Commit the intent and
+        // journal under the same lock so a restart sees both or neither.
+        state
+            .runtime
+            .append_event(event.clone())
+            .map_err(|error| error.0)?;
+        state.inner.entry_intents.insert(trade_id.clone(), intent);
         if let (Some(rec), Some(position)) = (&self.audit, &event.position) {
             rec.protection(position, stop, target, true, observed_at_ms);
         }
@@ -1909,7 +2267,6 @@ impl PaperRuntime {
                 protection_ids.target.as_ref().map(|id| id.0.clone()),
             ),
         );
-        state.runtime.append_event(event).map_err(|error| error.0)?;
         state.inner.last_protection_verified_at_ms = observed_at_ms;
         state.inner.last_review_ms = observed_at_ms;
         let record = PaperFillRecord {
@@ -2027,11 +2384,425 @@ impl PaperRuntime {
                 outcome: PaperActionOutcome::Hold,
             };
             self.finish_action(result.clone())?;
+            if self.config.strategy_exit.is_some() {
+                if let Some(exit) = self
+                    .apply_strategy_exit(event_id, quote, observed_at_ms, reviewed_at_ms)
+                    .await?
+                {
+                    return Ok(exit);
+                }
+            }
             return Ok(result);
         };
         let result = self
             .review_and_apply(event_id, trigger, &position, quote, reviewed_at_ms, funding)
             .await?;
+        if matches!(result.outcome, PaperActionOutcome::Hold) && self.config.strategy_exit.is_some()
+        {
+            if let Some(exit) = self
+                .apply_strategy_exit(event_id, quote, observed_at_ms, reviewed_at_ms)
+                .await?
+            {
+                return Ok(exit);
+            }
+        }
+        Ok(result)
+    }
+
+    fn record_strategy_exit_gap(&self, from: i64, to: i64, trade: &str) {
+        let Some(rec) = &self.audit else {
+            return;
+        };
+        let key = format!("gap:{from}:{to}:{trade}");
+        let mut state = self.lock();
+        if state.inner.strategy_exit_audit_key.as_deref() == Some(&key) {
+            return;
+        }
+        rec.observe(
+            ::audit::AuditEvent::AuditGap(::audit::AuditGapRecord {
+                from_ms: from,
+                to_ms: to,
+                reason: "strategy_exit_replay_unavailable".into(),
+                dropped_records: 0,
+                last_confirmed_seq: None,
+                last_confirmed_record_id: None,
+            }),
+            to,
+            None,
+            Some(trade),
+        );
+        state.inner.strategy_exit_audit_key = Some(key);
+    }
+
+    fn record_strategy_exit_evaluation(
+        &self,
+        evaluation: Option<&::audit::StrategyExitEvaluatedRecord>,
+        from: i64,
+        observed_at_ms: i64,
+        trade: &str,
+        continuation: bool,
+    ) {
+        let Some(rec) = &self.audit else {
+            return;
+        };
+        let Some(evaluation) = evaluation else {
+            self.record_strategy_exit_gap(from, observed_at_ms, trade);
+            return;
+        };
+        let Some(day) =
+            chrono::DateTime::from_timestamp_millis(observed_at_ms).map(|t| t.date_naive())
+        else {
+            rec.loss();
+            return;
+        };
+        let mut stable = evaluation.clone();
+        if let Some(fields) = stable.input.as_object_mut() {
+            fields.remove("observed_at_ms");
+        }
+        let Ok(bytes) = serde_json::to_vec(&stable) else {
+            rec.loss();
+            return;
+        };
+        let key = format!("evaluation:{day}:{:x}", Sha256::digest(bytes));
+        let mut state = self.lock();
+        if !continuation && state.inner.strategy_exit_audit_key.as_deref() == Some(&key) {
+            return;
+        }
+        rec.observe(
+            ::audit::AuditEvent::StrategyExitEvaluated(Box::new(evaluation.clone())),
+            observed_at_ms,
+            None,
+            Some(trade),
+        );
+        state.inner.strategy_exit_audit_key = Some(key);
+    }
+
+    async fn apply_strategy_exit(
+        &self,
+        event_id: &str,
+        quote: &MarketQuote,
+        quote_at_ms: i64,
+        observed_at_ms: i64,
+    ) -> Result<Option<PaperActionResult>, String> {
+        let Some(config) = &self.config.strategy_exit else {
+            return Ok(None);
+        };
+        // The candle cache does not retain each candle's receipt time. A book
+        // older than the current observation may predate the decision data.
+        if quote_at_ms < observed_at_ms {
+            return Ok(None);
+        }
+        let (position, pending, candles, restore) = {
+            let state = self.lock();
+            let Some(position) = SharedLedger::position_snapshot(&state) else {
+                return Ok(None);
+            };
+            let candles = state
+                .inner
+                .candles_by_timeframe
+                .get(&timeframe_ms(config.interval_ms))
+                .into_iter()
+                .flatten()
+                .filter(|candle| candle.close_time <= quote_at_ms)
+                .map(PaperCandle::to_strategy)
+                .collect::<Vec<_>>();
+            (
+                position,
+                state.inner.strategy_exit.clone(),
+                candles,
+                state.inner.restore_strategy_exit,
+            )
+        };
+        let boundary = observed_at_ms - observed_at_ms.rem_euclid(config.interval_ms);
+        let gap_from = candles.last().map_or_else(
+            || boundary.saturating_sub(config.interval_ms).max(0),
+            |candle| candle.open_time,
+        );
+        let (signal, evaluation) = if let Some(pending) = &pending {
+            (Some(pending.signal.clone()), pending.evaluation.clone())
+        } else {
+            if !self.strategy_exit_warmup_ready(&self.lock(), observed_at_ms) {
+                self.record_strategy_exit_gap(gap_from, observed_at_ms, &position.trade_id);
+                return Ok(None);
+            }
+            let input = ExitReplayInput {
+                fast_period: config.fast_period,
+                slow_period: config.slow_period,
+                interval_ms: config.interval_ms,
+                trade_id: position.trade_id.clone(),
+                market: position.market.clone(),
+                direction: position.direction,
+                opened_at: position.opened_at,
+                observed_at_ms,
+                candles,
+            };
+            let decision = input.evaluate()?;
+            let record = strategy_exit_evaluation_record(input, &decision)?;
+            (decision, record)
+        };
+        self.record_strategy_exit_evaluation(
+            evaluation.as_ref(),
+            gap_from,
+            observed_at_ms,
+            &position.trade_id,
+            pending.is_some(),
+        );
+        let Some(signal) = signal else {
+            return Ok(None);
+        };
+        if signal.trade_id != position.trade_id
+            || signal.market != position.market
+            || signal.position_direction != position.direction
+        {
+            return Err("pending paper strategy exit does not match the position".into());
+        }
+        if signal.candle_closed_at.0
+            > u64::try_from(quote_at_ms).map_err(|_| "invalid strategy quote time")?
+        {
+            return Ok(None);
+        }
+        if restore {
+            let prior = pending
+                .as_ref()
+                .ok_or("missing paper strategy exit recovery")?;
+            let fill = domain::model::Fill {
+                order_id: prior.last_fill.order_id,
+                client_order_id: prior
+                    .last_fill
+                    .client_order_id
+                    .clone()
+                    .map(ClientOrderId::new),
+                price: prior.last_fill.price,
+                quantity: prior.last_fill.quantity,
+                fee: Some(prior.last_fill.fee),
+                realized_pnl: prior.last_fill.realized_pnl,
+            };
+            self.venue
+                .restore_strategy_exit(&signal, &fill)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.lock().inner.restore_strategy_exit = false;
+        }
+        {
+            let mut state = self.lock();
+            state.inner.applied_actions.remove(event_id);
+            state.inner.pending_action = true;
+        }
+        let client_id = pending.as_ref().map_or_else(
+            || signal.id(),
+            |prior| format!("{}:after:{}", signal.id(), prior.last_fill.order_id),
+        );
+        let order = Order {
+            trade: &position.trade_id,
+            intent: None,
+            client: &client_id,
+        };
+        if let Some(rec) = &self.audit {
+            if let Some(price) =
+                self.venue
+                    .ioc_limit(&self.config.market, signal.closing_direction(), quote)
+            {
+                order.submitted(
+                    rec,
+                    observed_at_ms,
+                    signal.closing_direction(),
+                    position.quantity,
+                    price,
+                    true,
+                );
+            } else {
+                rec.loss();
+            }
+        }
+        let outcome = match &pending {
+            Some(prior) => {
+                self.venue
+                    .continue_strategy_exit(&signal, prior.last_fill.order_id, quote)
+                    .await
+            }
+            None => self.venue.execute_strategy_exit(&signal, quote).await,
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(rec) = &self.audit {
+                    order.failed(rec, observed_at_ms, &error);
+                }
+                self.lock().inner.pending_action = false;
+                return Err(error.to_string());
+            }
+        };
+        match outcome {
+            PaperExitOutcome::ProtectionPending => {
+                if let Some(rec) = &self.audit {
+                    order.outcome(
+                        rec,
+                        observed_at_ms,
+                        ::audit::OrderOutcomeKind::Unfilled,
+                        None,
+                    );
+                }
+                let observed_quote = StoredQuote::from_market_quote(quote, quote_at_ms);
+                let result = self
+                    .reconcile_protective_locked(
+                        event_id,
+                        &position,
+                        &observed_quote,
+                        observed_at_ms,
+                    )
+                    .await?;
+                result
+                    .map(Some)
+                    .ok_or_else(|| "strategy exit yielded without a protective fill".into())
+            }
+            PaperExitOutcome::StrategyFill(fill) => self
+                .apply_strategy_fill(
+                    event_id,
+                    &position,
+                    &signal,
+                    fill,
+                    quote,
+                    quote_at_ms,
+                    observed_at_ms,
+                    evaluation,
+                )
+                .await
+                .map(Some),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_strategy_fill(
+        &self,
+        event_id: &str,
+        position: &OpenPosition,
+        signal: &StrategyExit,
+        fill: domain::model::Fill,
+        quote: &MarketQuote,
+        quote_at_ms: i64,
+        observed_at_ms: i64,
+        evaluation: Option<::audit::StrategyExitEvaluatedRecord>,
+    ) -> Result<PaperActionResult, String> {
+        let fee = fill.fee.ok_or("paper strategy fill is missing its fee")?;
+        let fee = if self.requires_oracle() {
+            self.taker_fee(fill.price, fill.quantity)?
+        } else {
+            fee
+        };
+        let mut state = self.lock();
+        let mark = state
+            .inner
+            .last_quote
+            .as_ref()
+            .and_then(|stored| stored.mark().ok());
+        let accounting = state
+            .runtime
+            .accounting(observed_at_ms, mark)
+            .map_err(|error| error.0)?;
+        let journal_event_id = format!(
+            "{}:strategy:{}:{}",
+            position.trade_id, signal.candle_closed_at.0, fill.order_id
+        );
+        let event = build_exit_event(
+            &self.config,
+            position,
+            &JournalFill {
+                price: fill.price,
+                quantity: fill.quantity,
+                fee,
+                timestamp: observed_at_ms,
+                quote_timestamp: quote_at_ms,
+                bid: quote.bid,
+                ask: quote.ask,
+                reason: ExitReason::Strategy,
+                evidence: journal::ExitEvidence {
+                    quote_source: domain::trace::QuoteSource::Book,
+                    client_order_id: fill.client_order_id.as_ref().map(|id| id.0.clone()),
+                    order_ids: vec![fill.order_id],
+                    fill_ids: Vec::new(),
+                    candle_available: false,
+                    strategy_candle_close: Some(signal.candle_closed_at),
+                    funding_complete_through: state
+                        .runtime
+                        .persisted_state()
+                        .funding_complete_through,
+                },
+                exit_price_source: journal::ExitPriceSource::VenueFill,
+                trigger_candle: None,
+                journal_event_id: journal_event_id.clone(),
+            },
+            accounting.journal.balance,
+        )?;
+        let residual = event.position.clone();
+        if let Some(rec) = &self.audit {
+            let client = fill
+                .client_order_id
+                .as_ref()
+                .map(|id| id.0.as_str())
+                .ok_or("strategy fill missing client id")?;
+            Order {
+                trade: &position.trade_id,
+                intent: None,
+                client,
+            }
+            .filled(
+                rec,
+                observed_at_ms,
+                position.quantity,
+                fill.order_id,
+                fill.quantity,
+                fill.price,
+                fee,
+            );
+        }
+        state.append_exit(event)?;
+        let record = PaperFillRecord {
+            order_id: fill.order_id,
+            client_order_id: fill.client_order_id.map(|id| id.0),
+            price: fill.price,
+            quantity: fill.quantity,
+            fee,
+            realized_pnl: fill.realized_pnl,
+            filled_at_ms: observed_at_ms,
+            reason: "STRATEGY".into(),
+            price_source: "venue_fill".into(),
+            trigger_candle: None,
+        };
+        let outcome = if let Some(residual) = &residual {
+            state.inner.strategy_exit = Some(PendingStrategyExit {
+                signal: signal.clone(),
+                last_fill: record.clone(),
+                evaluation,
+            });
+            PaperActionOutcome::StrategyReduce {
+                residual_quantity: residual.quantity,
+                fill: record,
+                journal_event_id,
+            }
+        } else {
+            PaperActionOutcome::StrategyClose {
+                fill: record,
+                journal_event_id,
+            }
+        };
+        state.inner.pending_action = false;
+        let result = PaperActionResult {
+            event_id: event_id.into(),
+            outcome,
+        };
+        state
+            .inner
+            .applied_actions
+            .insert(event_id.into(), result.clone());
+        let remaining_quote = consume_closing_liquidity(quote, position.direction, fill.quantity);
+        state.inner.last_quote = Some(StoredQuote::from_market_quote(
+            &remaining_quote,
+            quote_at_ms,
+        ));
+        drop(state);
+        if let Some(residual) = residual {
+            self.verify_residual_stop(&residual, observed_at_ms).await?;
+        }
         Ok(result)
     }
 
@@ -2283,6 +3054,15 @@ impl PaperRuntime {
                 bid: quote.bid,
                 ask: quote.ask,
                 reason,
+                evidence: journal::ExitEvidence {
+                    quote_source: domain::trace::QuoteSource::Book,
+                    client_order_id: Some(fill.client_order_id.0.clone()),
+                    order_ids: vec![fill.order_id],
+                    fill_ids: vec![fill.tid],
+                    candle_available: trigger_candle.is_some(),
+                    strategy_candle_close: None,
+                    funding_complete_through: persisted.funding_complete_through,
+                },
                 exit_price_source: journal::ExitPriceSource::TradeOhlc,
                 trigger_candle,
                 journal_event_id: journal_event_id.clone(),
@@ -2306,7 +3086,7 @@ impl PaperRuntime {
             );
         }
         let residual = event.position.clone();
-        state.runtime.append_event(event).map_err(|error| error.0)?;
+        state.append_exit(event)?;
         let residual_quantity = residual
             .as_ref()
             .map(|position| position.quantity)
@@ -2611,7 +3391,7 @@ impl PaperRuntime {
                             .reconcile_protective_locked(
                                 event_id,
                                 position,
-                                &StoredQuote::from_market_quote(quote, observed_at_ms),
+                                &StoredQuote::from_market_quote(quote, quote_obs),
                                 observed_at_ms,
                             )
                             .await?;
@@ -2627,6 +3407,7 @@ impl PaperRuntime {
                             &request,
                             fill,
                             quote,
+                            quote_obs,
                             observed_at_ms,
                         )
                         .await
@@ -2653,6 +3434,7 @@ impl PaperRuntime {
         request: &domain::model::RiskExit,
         fill: domain::model::Fill,
         quote: &MarketQuote,
+        quote_obs: i64,
         observed_at_ms: i64,
     ) -> Result<PaperActionResult, String> {
         let fee = fill
@@ -2683,10 +3465,23 @@ impl PaperRuntime {
                 quantity: fill.quantity,
                 fee,
                 timestamp: observed_at_ms,
-                quote_timestamp: observed_at_ms,
+                quote_timestamp: quote_obs,
                 bid: quote.bid,
                 ask: quote.ask,
                 reason: ExitReason::Risk,
+                evidence: journal::ExitEvidence {
+                    quote_source: domain::trace::QuoteSource::Book,
+                    client_order_id: fill.client_order_id.as_ref().map(|id| id.0.clone()),
+                    order_ids: vec![fill.order_id],
+                    // Paper IOC fills have an order ID but no separate trade ID.
+                    fill_ids: Vec::new(),
+                    candle_available: false,
+                    strategy_candle_close: None,
+                    funding_complete_through: state
+                        .runtime
+                        .persisted_state()
+                        .funding_complete_through,
+                },
                 exit_price_source: journal::ExitPriceSource::VenueFill,
                 trigger_candle: None,
                 journal_event_id: journal_event_id.clone(),
@@ -2710,7 +3505,7 @@ impl PaperRuntime {
             );
         }
         let residual = event.position.clone();
-        state.runtime.append_event(event).map_err(|error| error.0)?;
+        state.append_exit(event)?;
         let residual_quantity = residual
             .as_ref()
             .map(|residual| residual.quantity)
@@ -2942,9 +3737,13 @@ impl PaperLedgerState {
             candles_by_timeframe: BTreeMap::new(),
             funding_rates: Vec::new(),
             decisions: None,
+            strategy_exit: None,
+            restore_strategy_exit: false,
+            strategy_exit_audit_key: None,
             oracle_prices: None,
             funding_recovery: BTreeSet::new(),
             cursors: BTreeMap::new(),
+            entry_intents: BTreeMap::new(),
             protection_ids: BTreeMap::new(),
             last_quote: None,
             now_ms: 0,
@@ -3090,6 +3889,7 @@ fn utc_day_start(at_ms: i64) -> Result<i64, String> {
 }
 
 struct JournalFill {
+    evidence: journal::ExitEvidence,
     price: Decimal,
     quantity: Decimal,
     fee: Decimal,
@@ -3114,6 +3914,13 @@ fn exit_gross(
     }
     .and_then(|diff| diff.checked_mul(quantity))
     .ok_or_else(|| "paper exit gross P&L overflow".to_string())
+}
+
+fn next_protection_generation(generation: Option<u32>) -> Result<u32, String> {
+    generation
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| "paper protection generation exhausted".to_string())
 }
 
 fn build_exit_event(
@@ -3164,7 +3971,9 @@ fn build_exit_event(
         Some(OpenPosition {
             quantity: residual_quantity,
             entry_fee: residual_entry_fee,
-            protection_generation: Some(position.protection_generation.unwrap_or(0) + 1),
+            protection_generation: Some(next_protection_generation(
+                position.protection_generation,
+            )?),
             protection_evaluated_through: Some(Timestamp(evaluated as u64)),
             funding_settled_through: position.funding_settled_through,
             ..position.clone()
@@ -3224,6 +4033,7 @@ fn build_exit_event(
         realized_pnl: Some(realized),
         funding: None,
         exit_price_source: Some(fill.exit_price_source),
+        exit_evidence: Some(fill.evidence.clone()),
         trigger_candle: fill.trigger_candle.clone(),
         position: residual_position,
     })
@@ -3238,6 +4048,43 @@ fn _assert_serializable(_: &PaperExitOutcome, _: &CandleSnapshot, _: &MarketId, 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_strategy_exit_history_remains_explicitly_unavailable() {
+        let candle = strategies::Candle {
+            open_time: 0,
+            close_time: 300_000,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.0,
+            volume: None,
+        };
+        let input = ExitReplayInput {
+            fast_period: 1,
+            slow_period: 2,
+            interval_ms: 300_000,
+            trade_id: "trade".into(),
+            market: "BTC".into(),
+            direction: Direction::Long,
+            opened_at: Timestamp(0),
+            observed_at_ms: 300_000,
+            candles: vec![candle; MAX_EXIT_AUDIT_BARS + 1],
+        };
+        assert!(strategy_exit_evaluation_record(input, &None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn hostile_protection_generation_cannot_wrap() {
+        assert_eq!(next_protection_generation(None).unwrap(), 1);
+        assert_eq!(
+            next_protection_generation(Some(u32::MAX - 1)).unwrap(),
+            u32::MAX
+        );
+        assert!(next_protection_generation(Some(u32::MAX)).is_err());
+    }
 
     #[test]
     fn paper_candle_round_trips_finite_ohlc() {

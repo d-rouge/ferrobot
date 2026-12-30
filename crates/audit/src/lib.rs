@@ -25,7 +25,7 @@ pub use records::{
     ExitReviewedRecord, IntentTransitionRecord, OperatorCommandRecord, OrderOutcomeKind,
     OrderOutcomeRecord, OrderSubmittedRecord, PortfolioReviewedRecord, ProtectionChangedRecord,
     ReadinessChangedRecord, ReconStateChangedRecord, StartupRecord, StrategyEvaluatedRecord,
-    MAX_RECORD_BYTES, SCHEMA_VERSION,
+    StrategyExitEvaluatedRecord, MAX_RECORD_BYTES, SCHEMA_VERSION,
 };
 pub use sink::{AuditSink, MemorySink};
 pub use spool::{AuditSpool, SpoolConfig};

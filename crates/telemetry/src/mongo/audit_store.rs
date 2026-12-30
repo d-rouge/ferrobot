@@ -338,7 +338,11 @@ fn operational_log(record: &AuditRecord) -> Result<Option<Document>, StoreError>
         AuditEvent::OrderOutcome(outcome) if outcome.error_class.is_some() => "warn",
         AuditEvent::ReadinessChanged(state) if !state.ready => "warn",
         AuditEvent::ProtectionChanged(state) if !state.venue_verified => "warn",
-        AuditEvent::OrderSubmitted(_)
+        AuditEvent::ConnectionObserved {
+            snapshot: Some(s), ..
+        } if !s.connected || s.last_error.is_some() => "warn",
+        AuditEvent::ConnectionObserved { .. }
+        | AuditEvent::OrderSubmitted(_)
         | AuditEvent::OrderOutcome(_)
         | AuditEvent::ProtectionChanged(_)
         | AuditEvent::IntentTransition(_)

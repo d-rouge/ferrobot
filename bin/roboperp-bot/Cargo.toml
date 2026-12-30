@@ -17,6 +17,11 @@ serde_json_canonicalizer = "0.3.2"
 rust_decimal = { workspace = true }
 sha2 = { workspace = true }
 domain = { workspace = true }
+control-contract = { path = "../../crates/control-contract" }
+control-socket = { path = "../../crates/control-socket" }
+getrandom = "0.4"
+hex = "0.4"
+rustix = { version = "1.1", features = ["process"] }
 audit.workspace = true
 exchange-port = { workspace = true }
 market-data = { workspace = true }
@@ -37,6 +42,8 @@ axum = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", "macros", "signal"] }
 
 [dev-dependencies]
+roboperp-mcp = { path = "../roboperp-mcp" }
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net"] }
 
 [lints]

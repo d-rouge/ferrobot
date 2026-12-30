@@ -314,6 +314,7 @@ impl Quality {
                 skew_ms,
                 max_clock_skew_ms,
                 skew_alarms,
+                ..
             } => {
                 self.connection = Some(e.record_id.clone());
                 self.reconnects = self.reconnects.saturating_add(*reconnects);

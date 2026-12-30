@@ -27,6 +27,10 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("audit") {
+        if args.iter().any(|arg| arg.starts_with("--mcp-demo-")) {
+            eprintln!("MCP demo is supported only in offline paper mode");
+            return ExitCode::FAILURE;
+        }
         return match roboperp_bot::audit::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

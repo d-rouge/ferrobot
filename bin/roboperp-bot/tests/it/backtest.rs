@@ -114,6 +114,29 @@ fn offline_common_repeats_decisions_fills_and_state() {
 }
 
 #[test]
+fn crossover_exit_is_part_of_the_offline_experiment_and_requires_its_stream() {
+    let base = replay(&job());
+    let mut configured = job();
+    configured["strategy_exit"] = json!({"fast_period":1,"slow_period":2,"interval_ms":300000});
+    let with_exit = replay(&configured);
+    let baseline = base.last().unwrap();
+    let result = with_exit.last().unwrap();
+    assert_eq!(
+        result["experiment_spec"]["inputs"]["strategy_exit"],
+        configured["strategy_exit"]
+    );
+    assert_eq!(
+        result["experiment_spec"]["fill_model"],
+        "paper/protected-ioc/ema-crossover-exit/v1"
+    );
+    assert_ne!(result["experiment_hash"], baseline["experiment_hash"]);
+    configured["strategy_exit"]["interval_ms"] = json!(600000);
+    let missing = run(&configured);
+    assert!(!missing.status.success());
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("backtest_result"));
+}
+
+#[test]
 fn cutoff_at_the_signal_never_uses_the_next_open() {
     let mut config = job();
     config["range"]["end"] = json!(

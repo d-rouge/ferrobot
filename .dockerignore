@@ -1,0 +1,10 @@
+# Allow only the locked workspace manifests and Rust sources.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/**/Cargo.toml
+!crates/**/src/**/*.rs
+!bin/roboperp-bot/Cargo.toml
+!bin/roboperp-bot/src/**/*.rs
+!xtask/Cargo.toml
+!xtask/src/**/*.rs

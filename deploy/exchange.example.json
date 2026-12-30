@@ -1,0 +1,41 @@
+{
+  "bot_name": "testnet-bot",
+  "network": "testnet",
+  "market": "BTC",
+  "execution": { "mode": "exchange" },
+  "capital": "1000",
+  "risk": {
+    "market": "BTC",
+    "max_daily_trades": 4,
+    "max_daily_loss": 0.02,
+    "max_drawdown_pct": 0.05,
+    "max_spread_bps": 5.0,
+    "max_atr_pct": 0.05,
+    "cooldown_candles": 2,
+    "fee_bps": 5.0,
+    "slippage_bps": 2.0,
+    "stop_gap_bps": 10.0,
+    "risk_per_trade": 0.005,
+    "leverage": 1.0,
+    "min_order_value_usd": 10.0,
+    "max_margin_utilization": 0.5,
+    "max_account_notional_usd": 500.0,
+    "paper_capital_usd": 1000.0
+  },
+  "portfolio_limits": {
+    "max_notional_usd": 500.0,
+    "max_margin_utilization": 0.5,
+    "max_open_positions": 1,
+    "max_daily_loss_pct": 0.02
+  },
+  "strategy": {
+    "entry_timeframe": "5m",
+    "trend_timeframe": "15m",
+    "fast_period": 20,
+    "slow_period": 50,
+    "signal_period": 9,
+    "atr_period": 14,
+    "stop_atr_multiple": 1.2,
+    "take_profit_r": 1.5
+  }
+}

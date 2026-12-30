@@ -86,6 +86,21 @@ pub struct OpenPosition {
     pub protection_evaluated_through: Option<Timestamp>,
 }
 
+/// Evidence available at execution time. Order IDs are not venue trade IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitEvidence {
+    pub quote_source: domain::trace::QuoteSource,
+    pub client_order_id: Option<String>,
+    pub order_ids: Vec<u64>,
+    pub fill_ids: Vec<u64>,
+    pub candle_available: bool,
+    pub funding_complete_through: Timestamp,
+    /// Boundary of the closed candle that generated a strategy exit, when
+    /// known. The venue fill remains the source of the execution price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_candle_close: Option<Timestamp>,
+}
+
 /// A single immutable execution-journal event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEvent {
@@ -115,6 +130,9 @@ pub struct JournalEvent {
     /// Funding accrued while the position was open; positive means paid.
     pub funding: Option<Decimal>,
     pub exit_price_source: Option<ExitPriceSource>,
+    /// Absent on opens and on historical exits without verified evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_evidence: Option<ExitEvidence>,
     /// Verified paper OHLC candle that triggered this exit. `None` when the
     /// exit is an exchange fill or legacy record with no known trigger candle.
     pub trigger_candle: Option<CandleSnapshot>,
@@ -197,6 +215,18 @@ fn validate_exit_trigger(event: &JournalEvent) -> Result<(), JournalError> {
             event.event_id
         ))
     };
+    if let Some(close) = event
+        .exit_evidence
+        .as_ref()
+        .and_then(|e| e.strategy_candle_close)
+    {
+        if event.reason != ExitReason::Strategy
+            || close <= event.signal_candle_time
+            || close > event.timestamp
+        {
+            return Err(error());
+        }
+    }
     match (event.exit_price_source, event.trigger_candle.as_ref()) {
         (Some(ExitPriceSource::TradeOhlc), Some(candle)) => {
             let valid = candle.market.0 == event.market
@@ -622,6 +652,7 @@ mod tests {
             realized_pnl: None,
             funding: Some(Decimal::ZERO),
             exit_price_source: None,
+            exit_evidence: None,
             trigger_candle: None,
             position: Some(OpenPosition {
                 trade_id: "t1".to_string(),
@@ -815,6 +846,32 @@ mod tests {
         assert_eq!(state.last_closed_at, Some(exit.timestamp));
         exit.reason = ExitReason::Target;
         assert!(replay(&[open, exit], seed, &[], Timestamp(200)).is_err());
+    }
+
+    #[test]
+    fn strategy_candle_boundary_must_match_exit_reason_and_precede_fill() {
+        let mut event = base_event();
+        event.event_type = EventType::Close;
+        event.reason = ExitReason::Strategy;
+        event.timestamp = Timestamp(200);
+        event.exit_price_source = Some(ExitPriceSource::VenueFill);
+        event.exit_evidence = Some(ExitEvidence {
+            quote_source: domain::trace::QuoteSource::Book,
+            client_order_id: None,
+            order_ids: vec![1],
+            fill_ids: Vec::new(),
+            candle_available: false,
+            funding_complete_through: Timestamp(200),
+            strategy_candle_close: Some(Timestamp(150)),
+        });
+        assert!(validate_exit_trigger(&event).is_ok());
+        event.exit_evidence.as_mut().unwrap().strategy_candle_close = Some(Timestamp(201));
+        assert!(validate_exit_trigger(&event).is_err());
+        event.exit_evidence.as_mut().unwrap().strategy_candle_close = Some(Timestamp(0));
+        assert!(validate_exit_trigger(&event).is_err());
+        event.exit_evidence.as_mut().unwrap().strategy_candle_close = Some(Timestamp(150));
+        event.reason = ExitReason::Risk;
+        assert!(validate_exit_trigger(&event).is_err());
     }
 
     fn trigger_candle(close_time: u64) -> CandleSnapshot {

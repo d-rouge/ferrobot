@@ -67,6 +67,7 @@ fn event(
         realized_pnl: realized.map(dec),
         funding: None,
         exit_price_source: None,
+        exit_evidence: None,
         trigger_candle: None,
         funding_unavailable: false,
         candle_unavailable: false,
@@ -171,6 +172,106 @@ fn input_with_events(events: Vec<AuditEvent>, intents: Vec<AuditIntent>) -> Audi
         safety_state_present: true,
         readiness_snapshot: None,
     }
+}
+
+#[test]
+fn crossover_exit_divergence_is_reported_by_c02() {
+    let bars: Vec<_> = [95.0, 100.0, 94.0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, price)| {
+            let open = FROM + index as i64 * 300_000;
+            json!({"open_time":open,"close_time":open+300_000,"open":price,
+            "high":price+1.0,"low":price-1.0,"close":price,"volume":null})
+        })
+        .collect();
+    let evaluation = ::audit::StrategyExitEvaluatedRecord {
+        engine_version: "paper-ema-crossover-exit/v1".into(),
+        input: json!({"fast_period":1,"slow_period":2,"interval_ms":300_000,
+            "trade_id":"trade","market":"BTC","direction":"long","opened_at":FROM,
+            "observed_at_ms":FROM+900_000,"candles":bars}),
+        decision: Value::Null,
+    };
+    let scope = ::audit::AuditScope {
+        bot: "test-bot".into(),
+        account_ref: "opaque".into(),
+        network: "testnet".into(),
+        mode: domain::trace::Mode::Paper,
+        market: "BTC".into(),
+    };
+    let mut row = ::audit::AuditRecord::new(
+        scope,
+        1,
+        FROM + 900_000,
+        FROM + 900_000,
+        1,
+        ::audit::AuditEvent::StrategyExitEvaluated(Box::new(evaluation)),
+    );
+    row.envelope.trade_id = Some("trade".into());
+    let mut input = input_with_events(vec![], vec![]);
+    input.audit_log.push(row);
+    let bundle = build_bundle(&input).unwrap();
+    let check = bundle["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "C02")
+        .unwrap();
+    assert_eq!(check["state"], "fail");
+    assert!(check["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["reason"] == "strategy_exit_decision"));
+
+    let row = input.audit_log.first_mut().unwrap();
+    let ::audit::AuditEvent::StrategyExitEvaluated(evaluation) = &mut row.event else {
+        panic!("expected strategy exit evaluation");
+    };
+    evaluation.decision = json!({"trade_id":"trade","market":"BTC",
+        "position_direction":"long","candle_closed_at":FROM+900_000});
+    let scope = row.envelope.scope.clone();
+    row.envelope.seq = 2;
+    row.envelope.record_id = "exit-evaluation-2".into();
+    let startup = || {
+        ::audit::AuditEvent::Startup(::audit::StartupRecord {
+            binary_version: "test".into(),
+            config_hash: "hash".into(),
+            policy_version: None,
+        })
+    };
+    input.audit_log.insert(
+        0,
+        ::audit::AuditRecord::new(scope.clone(), 1, FROM - 1, FROM - 1, 1, startup()),
+    );
+    input
+        .audit_log
+        .push(::audit::AuditRecord::new(scope, 3, TO, TO, 1, startup()));
+    let bundle = build_bundle(&input).unwrap();
+    let check = bundle["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "C02")
+        .unwrap();
+    assert_eq!(check["state"], "not_evaluable");
+    input.events.push(event(
+        "trade", "OPEN", FROM, "100", "0", "1000", "SIGNAL", None,
+    ));
+    input.events.last_mut().unwrap().direction = "SHORT".into();
+    let bundle = build_bundle(&input).unwrap();
+    let check = bundle["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "C02")
+        .unwrap();
+    assert_eq!(check["state"], "fail");
+    assert!(check["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["reason"] == "strategy_exit_position"));
 }
 
 fn synthetic_day() -> AuditInput {
@@ -895,6 +996,7 @@ mod tracking {
             })
         };
         let sample = |n| E::ConnectionObserved {
+            snapshot: None,
             reconnects: n,
             http_fallbacks: 1,
             skew_ms: Some(-4),
@@ -1328,4 +1430,19 @@ fn violations_report_explains_the_four_failures_even_with_partial_admission_hist
         loss["loss"].as_str().unwrap(),
         loss["budget"].as_str().unwrap()
     )));
+}
+
+#[test]
+fn scheduled_failure_identifies_the_job_without_forwarding_database_errors() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
+        .args(["audit", "daily", "--bot", "example"])
+        .env_remove("MONGODB_URI")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let notice = String::from_utf8(output.stderr).unwrap();
+    assert!(notice.contains("example"));
+    assert!(notice.contains("UTC"));
+    assert!(!notice.contains("MONGODB_URI"));
 }

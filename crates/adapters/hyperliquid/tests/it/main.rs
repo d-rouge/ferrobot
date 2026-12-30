@@ -46,6 +46,8 @@ struct MockState {
     subscriptions: Mutex<Vec<Value>>,
     posts: Mutex<Vec<Value>>,
     open_orders: Mutex<Vec<Value>>,
+    canceled: Mutex<Vec<Value>>,
+    history_only: std::sync::atomic::AtomicBool,
     cancel_fail_oids: Mutex<Vec<u64>>,
     snapshot_batches: Mutex<Vec<Vec<Value>>>,
     live_candles: Mutex<Vec<Value>>,
@@ -62,6 +64,9 @@ struct MockState {
     http_status: AtomicU64,
     flood_bbo: std::sync::Mutex<usize>,
     http_requests: AtomicU64,
+    batch: std::sync::OnceLock<tokio::sync::Barrier>,
+    active: AtomicU64,
+    peak: AtomicU64,
     hip3_active: std::sync::Mutex<bool>,
     agent_owner: std::sync::Mutex<Address>,
     drop_tx: watch::Sender<u64>,
@@ -86,6 +91,8 @@ impl MockServer {
             subscriptions: Mutex::new(Vec::new()),
             posts: Mutex::new(Vec::new()),
             open_orders: Mutex::new(Vec::new()),
+            canceled: Mutex::new(Vec::new()),
+            history_only: Default::default(),
             cancel_fail_oids: Mutex::new(Vec::new()),
             snapshot_batches: Mutex::new(Vec::new()),
             live_candles: Mutex::new(Vec::new()),
@@ -121,6 +128,9 @@ impl MockServer {
             http_status: AtomicU64::new(200),
             flood_bbo: std::sync::Mutex::new(0),
             http_requests: AtomicU64::new(0),
+            batch: Default::default(),
+            active: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
             hip3_active: std::sync::Mutex::new(false),
             agent_owner: std::sync::Mutex::new(TEST_ACCOUNT.parse().unwrap()),
             drop_tx,
@@ -568,24 +578,32 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
             {"coin":"HYPE","token":12,"total":"3","hold":"2","entryNtl":"300"}
         ] }),
         Some("orderStatus") => {
-            let requested = body.get("oid");
-            let found = match requested {
-                Some(Value::String(cloid)) => open_orders.iter().find(|order| {
-                    order.get("cloid").and_then(Value::as_str) == Some(cloid.as_str())
-                }),
-                Some(Value::Number(oid)) => oid.as_u64().and_then(|oid| {
-                    open_orders
-                        .iter()
-                        .find(|order| order.get("oid").and_then(Value::as_u64) == Some(oid))
-                }),
-                _ => None,
+            let matches_id = |order: &&Value| match body.get("oid") {
+                Some(id @ Value::String(_)) => order.get("cloid") == Some(id),
+                Some(id @ Value::Number(_)) => order.get("oid") == Some(id),
+                _ => false,
             };
+            let canceled = state.canceled.lock().await;
+            let found = open_orders
+                .iter()
+                .find(matches_id)
+                .map(|order| ("open", order))
+                .or_else(|| {
+                    if state.history_only.load(Ordering::SeqCst) {
+                        None
+                    } else {
+                        canceled
+                            .iter()
+                            .find(matches_id)
+                            .map(|order| ("canceled", order))
+                    }
+                });
             match found {
-                Some(order) => json!({
+                Some((status, order)) => json!({
                     "status": "order",
                     "order": {
-                        "status": "open",
-                        "statusTimestamp": 1_700_000_000_000_u64,
+                        "status": status,
+                        "statusTimestamp": 1_700_000_000_001_u64,
                         "order": order
                     }
                 }),
@@ -600,7 +618,19 @@ async fn info_payload(body: &Value, state: &MockState) -> Value {
                 json!(batches.remove(0))
             }
         }
-        Some("historicalOrders") => json!([]),
+        Some("historicalOrders") => Value::Array(
+            state
+                .canceled
+                .lock()
+                .await
+                .iter()
+                .map(|order| {
+                    json!({
+                        "status":"canceled","statusTimestamp":1_700_000_000_001_u64,"order":order
+                    })
+                })
+                .collect(),
+        ),
         Some("userFees") => state.fees.lock().unwrap().clone(),
         Some("metaAndAssetCtxs") => json!([
             {"universe":[{"name":"ETH","maxLeverage":25,"szDecimals":4},{"name":"BTC","maxLeverage":50,"szDecimals":5}]},
@@ -756,12 +786,15 @@ async fn cancel_response(state: &MockState, action: &Value, by_cloid: bool) -> V
             statuses.push(json!({ "error": "cancel rejected by mock" }));
             continue;
         }
-        if by_cloid {
-            if let Some(cloid) = cancel.get("cloid").and_then(Value::as_str) {
-                open.retain(|order| order.get("cloid").and_then(Value::as_str) != Some(cloid));
+        let target = if by_cloid {
+            cancel.get("cloid").map(|id| ("cloid", id))
+        } else {
+            cancel.get("o").map(|id| ("oid", id))
+        };
+        if let Some((field, id)) = target {
+            if let Some(index) = open.iter().position(|order| order.get(field) == Some(id)) {
+                state.canceled.lock().await.push(open.remove(index));
             }
-        } else if let Some(oid) = cancel.get("o").and_then(Value::as_u64) {
-            open.retain(|order| order.get("oid").and_then(Value::as_u64) != Some(oid));
         }
         statuses.push(json!("success"));
     }
@@ -826,6 +859,12 @@ async fn handle_http(socket: &mut TcpStream, head: &str, state: &MockState) -> s
         socket.read_exact(&mut body).await?;
     }
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if let Some(batch) = state.batch.get() {
+        let active = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+        state.peak.fetch_max(active, Ordering::SeqCst);
+        batch.wait().await;
+        state.active.fetch_sub(1, Ordering::SeqCst);
+    }
     let status = state.http_status.load(Ordering::SeqCst);
     if status != 200 {
         let text = json!({ "error": "rate limited" }).to_string();
@@ -1093,6 +1132,37 @@ async fn disconnect_fails_pending_requests_without_waiting_for_the_timeout() {
 }
 
 #[tokio::test]
+async fn concurrent_fallback_reads_saturate_but_never_exceed_the_limit() {
+    let server = MockServer::start(true).await;
+    let mut config = test_config();
+    let limit = 4;
+    config.max_inflight_requests = limit;
+    config.connect_wait = Duration::ZERO;
+    config.retry_attempts = 1;
+    // Hold each batch until the venue sees a full set of overlapping reads.
+    server
+        .state
+        .batch
+        .set(tokio::sync::Barrier::new(limit))
+        .unwrap();
+    let connection = connect(&server, config);
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..limit * 6 {
+        let connection = connection.clone();
+        reads.spawn(async move {
+            connection
+                .clearinghouse_state(TEST_ACCOUNT.parse().unwrap())
+                .await
+        });
+    }
+    while let Some(read) = reads.join_next().await {
+        read.unwrap().unwrap();
+    }
+    assert_eq!(server.http_requests(), (limit * 6) as u64);
+    assert_eq!(server.state.peak.load(Ordering::SeqCst), limit as u64);
+}
+
+#[tokio::test]
 async fn reads_fall_back_to_http_when_the_websocket_is_refused() {
     let server = MockServer::start(true).await;
     let mut config = test_config();
@@ -1145,6 +1215,9 @@ async fn subscription_errors_do_not_close_unrelated_streams() {
         .unwrap_or_default()
         .contains("unknown coin"));
 
+    let public = serde_json::to_value(health.snapshot(42)).unwrap();
+    assert_eq!(public["lastError"], "venue");
+    assert!(!public.to_string().contains("unknown coin"));
     drop(bad_lease);
     drop(good_lease);
 }
@@ -2071,6 +2144,95 @@ async fn cancel_all_without_symbol_covers_every_market() {
 }
 
 #[tokio::test]
+async fn partial_fill_then_cancel_preserves_execution_despite_indexing_delay() {
+    let server = MockServer::start(false).await;
+    let adapter = HyperliquidAdapter::with_endpoints(
+        TEST_ACCOUNT,
+        SecretString::new(TEST_KEY.to_string()),
+        Chain::Testnet,
+        "BTC",
+        server.endpoints(),
+        test_config(),
+    )
+    .unwrap();
+    let symbol = Symbol::from("BTC");
+    let fill = user_fill();
+    let id = ClientOrderId::new(fill["cloid"].as_str().unwrap());
+    let oid = domain::model::OrderId(fill["oid"].as_u64().unwrap());
+    let start = Timestamp(fill["time"].as_u64().unwrap() - 1);
+    let initial = Decimal::new(3, 2);
+    let executed = fill["sz"].as_str().unwrap().parse::<Decimal>().unwrap();
+    let remaining = initial - executed;
+    let mut first = fill.clone();
+    first["sz"] = json!("0.005");
+    first["fee"] = json!("0.0005");
+    let mut second = first.clone();
+    second["tid"] = json!(first["tid"].as_u64().unwrap() + 1);
+    second["startPosition"] = first["sz"].clone();
+    let order = json!({
+        "coin":"BTC","side":"B","limitPx":fill["px"],"orderType":"Limit",
+        "reduceOnly":false,"isTrigger":false,"timestamp":start.0,"tif":"Gtc",
+        "cloid":id.0,"oid":oid.0,"origSz":initial.to_string(),"sz":remaining.to_string()
+    });
+    server.state.open_orders.lock().await.push(order);
+    server.set_fills(json!([first, second]));
+    let open = adapter.open_orders(&symbol).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].size, remaining);
+    // A partial execution is not final while its residual can still trade.
+    assert!(matches!(
+        adapter.find_order_fills(id.clone(), start).await,
+        Err(exchange_port::ExchangeError::Transport { .. })
+    ));
+    adapter.cancel_order(&symbol, &oid).await.unwrap();
+    assert!(adapter.open_orders(&symbol).await.unwrap().is_empty());
+    assert!(!adapter
+        .order_definitively_unfilled(&symbol, &id)
+        .await
+        .unwrap());
+
+    // A fresh lookup can see the cancellation before the fill index catches up.
+    for indexed in [json!([]), json!([first])] {
+        server.set_fills(indexed);
+        for history_only in [false, true] {
+            server
+                .state
+                .history_only
+                .store(history_only, Ordering::SeqCst);
+            assert!(matches!(
+                adapter.order_fills(oid.0, id.clone(), start).await,
+                Err(exchange_port::ExchangeError::Transport { .. })
+            ));
+            let result = adapter.find_order_fills(id.clone(), start).await;
+            assert!(
+                matches!(result, Err(exchange_port::ExchangeError::Transport { .. })),
+                "history_only={history_only}: {result:?}"
+            );
+        }
+    }
+    server.state.history_only.store(false, Ordering::SeqCst);
+    server.set_fills(json!([first, second]));
+    adapter.cancel_order(&symbol, &oid).await.unwrap();
+    let totals = adapter.order_fills(oid.0, id.clone(), start).await.unwrap();
+    assert_eq!(totals.quantity, executed);
+    let resolved = adapter.find_order_fills(id, start).await.unwrap().unwrap();
+    assert_eq!(resolved.order_ids, vec![oid.0]);
+    assert_eq!(
+        resolved.fill_ids,
+        vec![
+            first["tid"].as_u64().unwrap(),
+            second["tid"].as_u64().unwrap()
+        ]
+    );
+    assert_eq!(resolved.quantity + open[0].size, initial);
+    assert_eq!(resolved.fee, totals.fee);
+    assert_eq!(
+        resolved.fee,
+        fill["fee"].as_str().unwrap().parse::<Decimal>().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn cancel_order_is_idempotent_and_verifies_the_venue() {
     let server = MockServer::start(false).await;
     let adapter = HyperliquidAdapter::with_endpoints(
@@ -2090,17 +2252,27 @@ async fn cancel_order_is_idempotent_and_verifies_the_venue() {
         .await
         .expect("unknown order is idempotent");
 
+    let id = ClientOrderId::new("0x11111111111111111111111111111111");
     server
         .state
         .open_orders
         .lock()
         .await
-        .push(resting_order(9201, "BTC", None));
+        .push(resting_order(9201, "BTC", Some(&id.0)));
     adapter
         .cancel_order(&symbol, &domain::model::OrderId(9201))
         .await
         .expect("cancel open order");
     assert!(server.state.open_orders.lock().await.is_empty());
+    assert!(adapter
+        .order_definitively_unfilled(&symbol, &id)
+        .await
+        .unwrap());
+    assert!(adapter
+        .find_order_fills(id, Timestamp(0))
+        .await
+        .unwrap()
+        .is_none());
     // A second cancel of the now-absent order is also a success.
     adapter
         .cancel_order(&symbol, &domain::model::OrderId(9201))
@@ -2676,6 +2848,9 @@ async fn fills_without_cloid_are_resolved_by_order_id() {
         .expect("known fill");
     assert_eq!(resolved.quantity, Decimal::new(1, 2));
     assert_eq!(resolved.order_ids, vec![77]);
+    let mut ids = resolved.fill_ids;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![11, 12]);
     assert_eq!(resolved.fee, Decimal::new(1, 3));
 }
 

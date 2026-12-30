@@ -737,7 +737,9 @@ impl MockExchange {
 )]
 mod tests {
     use super::*;
-    use exchange_port::contract_tests::run_all_execution_tests;
+    use exchange_port::contract_tests::{
+        run_all_execution_tests, run_execution_contract_with_config, ExecutionContractConfig,
+    };
 
     fn quote(bid: i64, ask: i64) -> MarketQuote {
         MarketQuote {
@@ -756,6 +758,80 @@ mod tests {
         run_all_execution_tests(&client, Symbol::from("BTC-PERP"))
             .await
             .expect("mock-exchange must pass every contract test");
+    }
+
+    #[tokio::test]
+    async fn contract_suite_accepts_market_specific_inputs() {
+        let client = MockExchange::default();
+        let config = ExecutionContractConfig {
+            quote: quote(200, 201),
+            quantity: Decimal::new(2, 1),
+            stop: Decimal::from(180),
+            target: Decimal::from(220),
+            second_stop: Decimal::from(175),
+            second_target: Decimal::from(225),
+            expect_position_tpsl: true,
+            fill_start: Timestamp(1_700_000_000_000),
+        };
+        run_execution_contract_with_config(&client, &client, Symbol::from("BTC-PERP"), &config)
+            .await
+            .expect("custom market inputs should pass the contract suite");
+    }
+
+    #[tokio::test]
+    async fn contract_suite_rejects_bad_inputs_before_trading() {
+        let client = MockExchange::default();
+        let symbol = Symbol::from("BTC-PERP");
+        let config = ExecutionContractConfig {
+            quantity: Decimal::new(1, 3),
+            ..ExecutionContractConfig::default()
+        };
+        assert!(
+            run_execution_contract_with_config(&client, &client, symbol.clone(), &config)
+                .await
+                .is_err()
+        );
+        assert_eq!(client.position_size(&symbol).await.unwrap(), Decimal::ZERO);
+        assert!(client.open_orders(&symbol).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn contract_suite_preserves_existing_orders_on_preflight_failure() {
+        let client = MockExchange::default();
+        let symbol = Symbol::from("BTC-PERP");
+        client
+            .place_protection(
+                &symbol,
+                Direction::Long,
+                Decimal::new(1, 1),
+                Decimal::from(95),
+                Decimal::from(105),
+                3,
+                "existing",
+                None,
+            )
+            .await
+            .unwrap();
+        let before = client.open_orders(&symbol).await.unwrap();
+        assert!(run_all_execution_tests(&client, symbol.clone())
+            .await
+            .is_err());
+        assert_eq!(client.open_orders(&symbol).await.unwrap(), before);
+        assert_eq!(client.position_size(&symbol).await.unwrap(), Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn contract_suite_enforces_the_requested_protection_flag() {
+        let client = MockExchange::default();
+        let config = ExecutionContractConfig {
+            expect_position_tpsl: false,
+            ..ExecutionContractConfig::default()
+        };
+        let error =
+            run_execution_contract_with_config(&client, &client, Symbol::from("BTC-PERP"), &config)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("trigger/TPSL"));
     }
 
     #[tokio::test]

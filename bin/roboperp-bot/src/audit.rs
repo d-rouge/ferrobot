@@ -1,4 +1,4 @@
-//! `roboperp-bot audit day`: read-only daily audit bundle builder (PR-D0).
+//! Read-only daily audit bundles for explicit and scheduled windows.
 
 mod bundle;
 mod history;
@@ -23,7 +23,7 @@ use telemetry::{AuditDocuments, MongoStore};
 
 use crate::risk_runtime::PersistedRiskState;
 
-const USAGE: &str = "usage: roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network <mainnet|testnet>] [--mode <paper|exchange>] [--out <dir>] [--protection-window-ms <ms>] [--max-reconnects <count>] [--max-http-fallbacks <count>] [--from <ms|date> --to <ms|date>]";
+const USAGE: &str = "usage: roboperp-bot audit daily --bot <bot> | roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network <mainnet|testnet>] [--mode <paper|exchange>] [--out <dir>] [--protection-window-ms <ms>] [--max-reconnects <count>] [--max-http-fallbacks <count>] [--from <ms|date> --to <ms|date>]";
 
 fn fail(message: impl Into<String>) -> String {
     message.into()
@@ -293,8 +293,16 @@ fn audit_event_from_rust(event: &JournalEvent) -> Result<AuditEvent, String> {
         funding: event.funding,
         exit_price_source,
         trigger_candle,
-        funding_unavailable: false,
-        candle_unavailable: false,
+        exit_evidence: event.exit_evidence.clone(),
+        funding_unavailable: event
+            .exit_evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.funding_complete_through < event.timestamp),
+        candle_unavailable: event.exit_price_source == Some(ExitPriceSource::TradeOhlc)
+            && event
+                .exit_evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.candle_available),
     })
 }
 
@@ -411,6 +419,7 @@ fn audit_event_from_node(
         funding: optional_dec(value, "funding")?,
         exit_price_source,
         trigger_candle,
+        exit_evidence: None,
         funding_unavailable: value_bool(value, "fundingUnavailable")
             .or_else(|| value_bool(value, "funding_unavailable"))
             .unwrap_or(false),
@@ -1402,12 +1411,69 @@ fn write_output(dir: &Path, bundle: &Value, summary: &str) -> Result<(), String>
     Ok(())
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
-    if args.get(1).map(String::as_str) != Some("audit")
-        || args.get(2).map(String::as_str) != Some("day")
-    {
-        return Err(fail(USAGE));
+// Scheduled runs always use the canonical history directory and one closed UTC day.
+fn daily_args(args: &[String], today: NaiveDate) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    let mut flags = args.iter().skip(3);
+    while let Some(key) = flags.next() {
+        if !matches!(
+            key.as_str(),
+            "--bot"
+                | "--network"
+                | "--mode"
+                | "--protection-window-ms"
+                | "--max-reconnects"
+                | "--max-http-fallbacks"
+        ) || !seen.insert(key.as_str())
+        {
+            return Err(fail("unsupported or duplicate audit daily option"));
+        }
+        let value = flags
+            .next()
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| fail(format!("missing value for {key}")))?;
+        match key.as_str() {
+            "--bot" if !safe_label(value) => return Err(fail("invalid audit bot name")),
+            "--network" => {
+                normalize_network(value).map_err(|_| fail("invalid network"))?;
+            }
+            "--mode" => {
+                normalize_mode(value).map_err(|_| fail("invalid mode"))?;
+            }
+            _ => {}
+        }
     }
+    if !seen.contains("--bot") {
+        return Err(fail("audit daily requires --bot"));
+    }
+    let yesterday = today
+        .pred_opt()
+        .ok_or_else(|| fail("no previous UTC day"))?;
+    let mut resolved = args.to_vec();
+    resolved.extend(["--day".into(), yesterday.to_string()]);
+    Ok(resolved)
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    match (
+        args.get(1).map(String::as_str),
+        args.get(2).map(String::as_str),
+    ) {
+        (Some("audit"), Some("day")) => run_day(args),
+        (Some("audit"), Some("daily")) => {
+            let resolved = daily_args(args, chrono::Utc::now().date_naive())?;
+            // Cron forwards stderr. Never forward database errors or record contents.
+            run_day(&resolved).map_err(|_| format!(
+                "daily audit failed for {} on {} UTC; check configuration, storage and data locally",
+                flag(&resolved, "--bot").unwrap_or_default(),
+                flag(&resolved, "--day").unwrap_or_default()
+            ))
+        }
+        _ => Err(fail(USAGE)),
+    }
+}
+
+fn run_day(args: &[String]) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1424,6 +1490,47 @@ pub fn run(args: &[String]) -> Result<(), String> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_resolves_the_last_closed_utc_day_and_preserves_limits() {
+        let args = "bot audit daily --bot example --max-reconnects 0 --mode paper"
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        for (today, expected) in [("2028-03-01", "2028-02-29"), ("2027-01-01", "2026-12-31")] {
+            let date = today.parse().unwrap();
+            let resolved = daily_args(&args, date).unwrap();
+            let day = flag(&resolved, "--day").unwrap();
+            assert_eq!(day, expected);
+            assert_eq!(parse_day(&day).unwrap().1, utc_day_start(date).unwrap());
+            assert_eq!(flag(&resolved, "--max-reconnects").as_deref(), Some("0"));
+            assert_eq!(flag(&resolved, "--mode").as_deref(), Some("paper"));
+        }
+    }
+
+    #[test]
+    fn daily_rejects_overrides_and_ambiguous_options() {
+        for options in [
+            "",
+            "--bot ../x",
+            "--bot x --day 2026-01-01",
+            "--bot x --from 1 --to 2",
+            "--bot x --out shared",
+            "--bot x --bot y",
+            "--bot x --mode",
+            "--bot --day",
+            "--bot x --max-reconnect 2",
+        ] {
+            let args = format!("bot audit daily {options}")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert!(
+                daily_args(&args, NaiveDate::MIN.succ_opt().unwrap()).is_err(),
+                "{options}"
+            );
+        }
+    }
 
     #[test]
     fn parses_legacy_event_with_numeric_candle_fields() {

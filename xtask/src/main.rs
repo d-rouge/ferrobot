@@ -15,6 +15,8 @@ mod adapters;
 mod checks;
 mod compare;
 mod corpus;
+#[cfg(target_os = "linux")]
+mod mcp;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -38,6 +40,8 @@ fn main() -> ExitCode {
         "roots" => finish(checks::run_roots()),
         "layers" => finish(checks::run_layers()),
         "adapters" => finish(adapters::run()),
+        #[cfg(target_os = "linux")]
+        "mcp" => finish(mcp::run()),
         "corpus" => run_corpus(),
         "ci" => run_ci(),
         "help" => {
@@ -71,6 +75,8 @@ fn print_help() {
     println!("  adapters  Verify each adapter capability against named offline tests");
     println!("  layers  Verify dependency layering");
     println!("  corpus  Run the hostile-input sweep corpus");
+    #[cfg(target_os = "linux")]
+    println!("  mcp     Check the MCP inventory and synthetic catalog (fails until production complete)");
     println!("  ci      Run workspace checks, adapter contracts, corpus and parity");
     println!("  help    Show this help");
 }

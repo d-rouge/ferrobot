@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/domain",
+    "crates/control-contract",
+    "crates/control-socket",
     "crates/audit",
     "crates/exchange-port",
     "crates/market-data",
@@ -16,6 +18,7 @@ members = [
     "crates/adapters/lighter",
     "crates/adapters/mock-exchange",
     "bin/roboperp-bot",
+    "bin/roboperp-mcp",
     "xtask",
 ]
 

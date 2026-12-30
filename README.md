@@ -20,6 +20,23 @@ The Hyperliquid execution adapter is implemented on `hypersdk` with a
 WebSocket-first transport. See `ARCHITECTURE.md` §11.1.1–§11.1.2 for the
 transport policy, the implemented behaviour, and the current open items.
 
+At startup the paper and exchange adapters derive `/health.description`
+from the running mode, Hyperliquid network and market. With MongoDB configured,
+they publish the same object to `bots.description` alongside `network` and
+`capabilities.executionMode`. This write leaves editable settings and safety
+state intact. If the two-second write is unconfirmed, check the startup log
+and compare the stored fields with the live endpoint. Offline paper replays
+with custom network labels omit the description.
+
+In exchange mode, `/live` distinguishes a running process from an online
+owner. Online requires a heartbeat at most 15 seconds old and an unexpired
+lease. `/health` and entry admission also require a venue snapshot at most
+30 seconds old. Missing or future timestamps fail these checks. During
+startup or when these checks fail, `POST /start` returns HTTP 409 with
+`started: false` and leaves the operator pause unchanged. A successful
+start still respects the other entry guards. Treat a stored runtime
+snapshot as historical and check the live endpoints for current readiness.
+
 The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the testnet
 evidence, the known limits of the provider and risk engine, and the cutover
 checks. The [daily audit plan](AUDIT-PLAN.md) describes how an agent will review
@@ -64,7 +81,7 @@ the compiled Regime Router 15m is recorded in
 both validation windows underperformed flat cash and execution extensions
 are deferred.
 
-**PR-D0 through PR-D11** of the [daily audit plan](AUDIT-PLAN.md) are complete:
+**PR-D0 through PR-D12** of the [daily audit plan](AUDIT-PLAN.md) are complete:
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` reads the existing
 journal, intents, risk/safety state, allocations, candles and audit records in
 read-only mode and writes `bundle.json` (`daily-audit/v1`) plus `summary.md`
@@ -126,23 +143,17 @@ and are omitted for partial windows. Missing metrics remain unknown.
 
 **Next, in order.** Each item is one or more single-concern PRs (AGENTS rule 8).
 
-1. **Optional audit automation (D12).** Schedule the read-only audit after UTC day close and notify the operator.
-   [Audit dependencies](AUDIT-PLAN.md#dipendenze)
-2. **Mainnet readiness, independent of the strategy track.**
+1. **Mainnet readiness, independent of the strategy track.**
    - A real testnet transfer exercising the account guard's daily-loss
      adjustment, then operator sign-off ([cutover review](RISK-QUALIFICATION.md#cutover-review)).
-   - PB-04: runtime readiness and freshness publication.
-   - PB-03: bot description from the effective mode.
-   - PB-05: intent fee and exit provenance on the Rust intent path.
-   - [ARCHITECTURE §13](ARCHITECTURE.md#13-implementation-roadmap) Phase 6:
-     container image and compose file.
+   - [Phase 6](ARCHITECTURE.md#13-implementation-roadmap) deployment verification and operator-signed cutover.
    - [ARCHITECTURE §11.1.2](ARCHITECTURE.md#1112-hyperliquid-status-and-known-limitations):
      the open adapter items.
-3. **Optional lab experiments with existing indicators.** Compare separately
+2. **Optional lab experiments with existing indicators.** Compare separately
    identified EmaAtrPullback filter variants against the baseline under the
    same costs and execution assumptions
    ([Phase 3](STRATEGY-PROPOSAL.md#phase-3--regime-router-15m-compiled-and-evaluated)).
-4. **Node.js follow-ups** in the SampleBot repository: the unchecked Node.js
+3. **Node.js follow-ups** in the SampleBot repository: the unchecked Node.js
    items in [PAPERBOT-AUDIT-FOLLOWUP](PAPERBOT-AUDIT-FOLLOWUP.md).
 
 No mainnet order is authorized by any of these steps (AGENTS rule 4).
@@ -173,6 +184,9 @@ The [common profile](bin/roboperp-bot/src/backtest.rs) runs the compiled
 protected IOC entries and static protection. It uses no credentials, exchange
 connection, controller server or MongoDB. The network label selects dataset
 rows. Use the same costs, risk limits and quote settings across comparisons.
+An optional `strategy_exit` object configures the paper EMA-crossover exit;
+its timeframe must be present in the dataset and its parameters are bound to
+the experiment identity and fill-model label.
 
 - Pin `dataset_sha256` independently of the dataset directory. The [dataset
   contract](STRATEGY-PROPOSAL.md#132-data) requires continuous primary, trend
@@ -508,13 +522,138 @@ environment variables. They are testnet-only and never print the key.
 Mainnet actions require explicit operator authorization
 (`AGENTS.md` rule 4).
 
+## Container deployment
+
+The [Dockerfile](Dockerfile) builds the locked release binary. The
+[Compose services](compose.yaml) share one non-root image. The default
+service runs the deterministic replay offline and exits. Neither offline
+service receives credentials or exposes a port.
+
+```sh
+docker compose build replay
+docker compose run --rm -T replay > /tmp/roboperp-replay.ndjson
+cmp traces/v1/roboperp.ndjson /tmp/roboperp-replay.ndjson
+docker compose -p roboperp-example run --rm -T paper < deploy/paper.example.ndjson
+```
+
+The [paper example](deploy/paper.example.ndjson) opens a simulated position
+and triggers its stop. Use a fresh project name for each independent run.
+Reusing a project resumes its `paper-state` volume. Use `run -T` for the
+NDJSON stream and close stdin to finish the session.
+
+### Optional testnet instance
+
+Only start this service during an authorized testnet session. The exchange
+loop starts with new entries paused. Reconciliation, protection and
+risk-reducing orders can still run. The profile pins Hyperliquid testnet.
+The runtime rejects a mismatch between the deployment and the configuration
+before reading credentials.
+
+1. Choose a unique project, bot ID, controller port and instance directory
+   in a local environment file using [.env.example](.env.example). Keep
+   one executor per allocation. Never put keys or URIs in this file.
+2. Place an operator-reviewed `exchange.json` in the instance directory.
+   [The example](deploy/exchange.example.json) illustrates the schema.
+   Match `bot_name` to `BOT_ID` and review all limits, costs and strategy
+   parameters before startup.
+3. Provision local single-line files named `account`, `agent-key` and
+   `mongo-uri` there. Use the testnet account and its agent key, and a
+   MongoDB replica set URI with a database name reachable from the container.
+   Protect the directory and make all four files readable by container UID
+   10001. Compose mounts the files under `/run/secrets`. The exchange CLI
+   accepts either each credential variable or its `_FILE` form and rejects
+   ambiguous sources.
+4. Validate with `docker compose --env-file .env --profile testnet config --quiet`.
+   After authorization and the local build, use
+   `docker compose --env-file .env up -d testnet`. Check `/live` and
+   `/health` on the configured loopback port before any operator action.
+   Keep the controller network private. The separate `exchange-state`
+   volume retains the audit spool. Use `docker compose --env-file .env stop testnet`
+   for SIGINT shutdown and preserve the volume across restarts.
+
+Signed Hyperliquid connections share a nonce allocator within a process.
+A second process using the same network and signer fails at startup while
+the first holds the file lock. Compose shares the named volume
+`roboperp-signer-locks` across projects on one Docker engine. Native runs
+use `roboperp-signer-locks` under the system temporary directory by default.
+Set `ROBOPER_SIGNER_LOCK_DIR` to a common writable directory with file locking
+and exclude it from automatic cleanup. Keep lock files in place. The OS
+releases each lock when its last handle closes. Use distinct signers for
+hosts or containers without shared locks, including mixed native and Docker
+deployments with separate directories.
+
 ## Perpetual bot risk policy
 
 The [shared risk contract](RISK-POLICY.md) defines per-bot sizing, the UTC loss limit, funding accounting and event-driven position review. Use `cargo run -p roboperp-bot -- --mode risk-contract` to inspect it or `--mode risk-review` to evaluate normalized events offline. `cargo run -p roboperp-bot -- --mode paper [--state <path>] [--listen <addr>]` runs the durable event-driven paper risk loop over NDJSON events on stdin (closed candles, signals, book quotes, funding, protection, pause and wakeup timers), persisting state for restart tests. It starts the controller HTTP server by default on `127.0.0.1:8080` (override with `--listen`, `--listen 127.0.0.1:0` for an ephemeral port, or `ROBOPER_CONTROLLER_LISTEN`) exposing `/health`, `/live`, `/start`, `/stop`, `/settings` and `/status.portfolio`.
 
+Paper `start` events may optionally include `"strategy_exit":{"fast_period":1,"slow_period":2,"interval_ms":300000}` for adverse EMA-crossover exits. The interval must be a positive multiple of five minutes, the slow period must exceed the fast period and be below 500, and continuous closed candles for that interval must be supplied. Entries are blocked with `strategy_exit_warmup` until the required history is current. The first subsequent book at the current observation time executes the exit after risk and protection checks; partial fills preserve the residual and can resume from a validated state snapshot. Strategy exits remain available while entries are paused. The daily audit replays the recorded crossover inputs and decision. Legacy pending exits without recorded inputs, or evaluations exceeding the audit record size limit, retain an explicit `strategy_exit_replay_unavailable` gap.
+
 Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Supply `MONGODB_URI` for a replica set, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
 
+In exchange mode, `/live` distinguishes a running process from an online
+owner. Online requires a heartbeat at most 15 seconds old and an unexpired
+lease. `/health` and entry admission also require a venue snapshot at most
+30 seconds old. Missing or future timestamps fail these checks. During
+startup or when these checks fail, `POST /start` returns HTTP 409 with
+`started: false` and leaves the operator pause unchanged. A successful
+start still respects the other entry guards. Treat a stored runtime
+snapshot as historical and check the live endpoints for current readiness.
+
 The [pre-mainnet qualification record](RISK-QUALIFICATION.md) records the testnet evidence; the [checks](#checks) cover the automated tests.
+
+## Entry intents and exit evidence
+
+Paper snapshots saved with `--state` include `entry_intents` keyed by trade ID.
+Each simulated open and its intent share the order ID through the fill record,
+the journal event ID, executed quantity, price and fee. A full close marks the
+intent closed. A reduction keeps it active. Restore checks recorded fills
+against their journal opens and leaves missing historical intents absent.
+Exchange mode stores its entry intents in the fenced safety checkpoint.
+
+New reductions and closes carry `exit_evidence` in the journal and the daily
+audit trade timeline. It records the quote source, client and order IDs,
+available trade IDs, trigger candle availability and the funding coverage
+cutoff at execution. Exchange protection fills use a fill-derived quote.
+Paper IOC executions have an order ID and no separate trade ID. A missing
+trigger candle is a gap for OHLC exits only. Funding coverage that ends before
+the journal timestamp is flagged even if a later settlement closes the gap.
+Paper strategy exits record `strategy_candle_close` separately from the IOC
+fill; that timestamp identifies the decision boundary and is not an OHLC fill
+price or a complete copy of the decision candle.
+
+## Optional daily audit automation
+
+`roboperp-bot audit daily --bot <bot>` selects the previous calendar day at
+invocation in UTC. It uses the same read-only sources, history and output
+paths as `audit day`. It accepts `--network`, `--mode` and the
+[thresholds](#daily-audit-thresholds). Date, range and output overrides
+are rejected. No order, bot change or automatic remediation is performed.
+
+The [user crontab template](docs/audit/daily.crontab) is disabled by default.
+It runs at 00:15 on a host whose **cron daemon runs in UTC**. Setting the
+job's environment timezone alone may leave the schedule on local time.
+
+1. Use a dedicated account with a private persistent working directory
+   `/var/lib/roboperp-audit` (0700) and the binary at
+   `/usr/local/bin/roboperp-bot`. Install `flock` and GNU `timeout`.
+   Provision `/etc/roboperp/audit-uri` as a protected file readable by that
+   account, with a single newline-terminated MongoDB URI including the
+   database and read-only access. Keep credentials out of the crontab.
+2. Configure cron mail delivery and route the local `audit-operator` alias
+   to the operator. Replace the example bot, network and mode and add the
+   approved thresholds. Use a separate working directory per concurrent job.
+   Validate the edited template with `crontab -n <file>` on Debian and
+   merge it into the dedicated account's crontab when ready.
+3. Check delivery after the first run. Cron mails the JSON result with
+   bot, UTC date, verdict and relative file paths, including adverse verdicts.
+   A failed run, lock conflict or 30-minute timeout produces an error notice.
+   Discard stale or partial files on failure. Monitor missing mail separately
+   because cron cannot report its own downtime or a broken mail route.
+
+For a missed day, run `audit day --bot <bot> --day <YYYY-MM-DD>` in the
+same working directory with the same scope and limits outside the scheduled
+run. Cron does not backfill. Follow the [agent procedure](docs/audit/DAILY-AUDIT-AGENT.md)
+for the separate interpretive `report.md` and refresh it after any rerun.
 
 ## Daily audit thresholds
 
@@ -535,8 +674,14 @@ both recording and observation times. The recorded time of a reconciled fill
 includes any delay in discovering it. A record at the end boundary only
 serves as evidence of log continuity. Late records remain separate.
 
-In exchange mode, the watchdog records changes in connection counters and
-clock alarm counts, with a sample at least once a minute while running.
+Each exchange review publishes the same `connectionHealth` snapshot to
+`/health` and `bots.connectionHealth`, including during reconciliation failures.
+It includes the sample time, WebSocket status, cumulative session counters,
+pending requests and a typed `lastError` without raw response text.
+The recorder emits `connection_observed` on connection transitions, error
+category changes, HTTP fallback or clock alarm increments and on the first
+review after a minute without a sample. Its `snapshot` holds session totals.
+The outer reconnect, fallback and alarm fields remain deltas for reports.
 Counts are attributed to the sample time. Older logs and offline paper runs
 can lack these samples. A null count means that evidence is unavailable.
 
@@ -567,7 +712,7 @@ verification flag. The recorder tracks committed intent transitions,
 exchange reconciliation, entry readiness and classified venue failures.
 It stores typed cause codes to keep raw venue responses out of the log.
 
-MongoDB projects these seven event types into `bot_events` in the same
+MongoDB projects these seven types and `connection_observed` into `bot_events` in the same
 transaction as the audit record. Use `payload.record_id` for the audit
 link and `payload.trade_id` for trade-specific events. Replaying a committed
 record after a lost database response leaves a single projection.

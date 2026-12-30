@@ -107,6 +107,23 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    fn category(&self) -> domain::model::ConnectionFailure {
+        use domain::model::ConnectionFailure;
+        match self {
+            Self::NotConnected => ConnectionFailure::NotConnected,
+            Self::Disconnected => ConnectionFailure::Disconnected,
+            Self::Ambiguous { .. } => ConnectionFailure::Ambiguous,
+            Self::Busy { .. } => ConnectionFailure::Busy,
+            Self::Timeout { .. } => ConnectionFailure::Timeout,
+            Self::Network { .. } => ConnectionFailure::Network,
+            Self::Http { .. } => ConnectionFailure::Http,
+            Self::Venue { .. } => ConnectionFailure::Venue,
+            Self::Malformed { .. } => ConnectionFailure::Malformed,
+            Self::Signing { .. } => ConnectionFailure::Signing,
+            Self::Shutdown => ConnectionFailure::Shutdown,
+        }
+    }
+
     /// Whether re-issuing the *same* request can succeed.
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -294,6 +311,25 @@ pub struct ConnectionHealth {
     pub throttled: u64,
     pub pending_requests: usize,
     pub last_error: Option<String>,
+    pub last_error_class: Option<domain::model::ConnectionFailure>,
+}
+impl ConnectionHealth {
+    pub fn snapshot(&self, as_of_ms: i64) -> domain::model::ConnectionSnapshot {
+        domain::model::ConnectionSnapshot {
+            as_of_ms,
+            connected: self.state == ConnectionState::Connected,
+            connects: self.connects,
+            disconnects: self.disconnects,
+            reconnects: self.reconnects,
+            requests_sent: self.requests_sent,
+            requests_failed: self.requests_failed,
+            retries: self.retries,
+            http_fallbacks: self.http_fallbacks,
+            throttled: self.throttled,
+            pending_requests: self.pending_requests as u64,
+            last_error: self.last_error_class,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -307,7 +343,7 @@ struct Stats {
     http_fallbacks: AtomicU64,
     throttled: AtomicU64,
     consecutive_timeouts: AtomicU64,
-    last_error: Mutex<Option<String>>,
+    last_error: Mutex<Option<(domain::model::ConnectionFailure, String)>>,
 }
 
 struct Route {
@@ -325,6 +361,7 @@ struct Inner {
     signer: Option<PrivateKeySigner>,
     account: Address,
     nonces: Arc<hypercore::NonceHandler>,
+    _signer_lock: Option<Arc<std::fs::File>>,
     http: HttpClient,
     raw_http: reqwest::Client,
     state_tx: watch::Sender<ConnectionState>,
@@ -385,7 +422,19 @@ impl TokenBucket {
             None
         } else {
             let missing = weight - self.tokens;
-            Some(Duration::from_secs_f64(missing / self.refill_per_second))
+            Some(
+                Duration::try_from_secs_f64(missing / self.refill_per_second)
+                    .unwrap_or(Duration::MAX),
+            )
+        }
+    }
+
+    /// Charge a response-dependent surcharge after the venue has sent it.
+    /// A negative balance delays later requests until the debt is repaid.
+    fn charge_response(&mut self, weight: f64) {
+        if self.enabled() && weight > 0.0 {
+            self.refill(std::time::Instant::now());
+            self.tokens -= weight;
         }
     }
 }
@@ -447,6 +496,14 @@ impl HyperliquidConnection {
             .map(PrivateKeySigner::address)
             .unwrap_or_default();
 
+        let signer_lock = if signer.is_some() {
+            let directory = std::env::var_os("ROBOPER_SIGNER_LOCK_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("roboperp-signer-locks"));
+            Some(lock_signer(&directory, chain, signer_address)?)
+        } else {
+            None
+        };
         let raw_http = reqwest::Client::builder()
             .timeout(config.request_timeout)
             .connect_timeout(config.connect_timeout)
@@ -474,6 +531,7 @@ impl HyperliquidConnection {
             signer,
             account,
             nonces: shared_nonces(chain, signer_address),
+            _signer_lock: signer_lock,
             http,
             raw_http,
             state_tx,
@@ -538,6 +596,7 @@ impl HyperliquidConnection {
 
     /// Snapshot of connection counters and the last error.
     pub fn health(&self) -> ConnectionHealth {
+        let error = lock(&self.inner.stats.last_error).clone();
         ConnectionHealth {
             state: self.state(),
             connects: self.inner.stats.connects.load(Ordering::Relaxed),
@@ -549,7 +608,8 @@ impl HyperliquidConnection {
             http_fallbacks: self.inner.stats.http_fallbacks.load(Ordering::Relaxed),
             throttled: self.inner.stats.throttled.load(Ordering::Relaxed),
             pending_requests: lock(&self.inner.pending).len(),
-            last_error: lock(&self.inner.stats.last_error).clone(),
+            last_error_class: error.as_ref().map(|e| e.0),
+            last_error: error.map(|e| e.1),
         }
     }
 
@@ -622,7 +682,11 @@ impl HyperliquidConnection {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(TransportError::Shutdown);
         }
-        let deadline = std::time::Instant::now() + self.inner.config.operation_timeout;
+        let deadline = std::time::Instant::now()
+            .checked_add(self.inner.config.operation_timeout)
+            .ok_or_else(|| TransportError::Busy {
+                message: "invalid venue request weight deadline".to_string(),
+            })?;
         loop {
             let wait = {
                 let mut bucket = lock(&self.inner.bucket);
@@ -631,7 +695,7 @@ impl HyperliquidConnection {
             let Some(wait) = wait else {
                 return Ok(());
             };
-            if std::time::Instant::now() + wait > deadline {
+            if wait > deadline.saturating_duration_since(std::time::Instant::now()) {
                 return Err(TransportError::Busy {
                     message: "venue request weight budget exhausted".to_string(),
                 });
@@ -682,7 +746,10 @@ impl HyperliquidConnection {
                             .stats
                             .consecutive_timeouts
                             .store(0, Ordering::Relaxed);
-                        return Ok(unwrap_info(value));
+                        let value = unwrap_info(value);
+                        lock(&self.inner.bucket)
+                            .charge_response(info_response_weight(&body, &value));
+                        return Ok(value);
                     }
                     Ok(PostResponsePayload::Error(message)) => {
                         let error = classify_message(&message);
@@ -712,7 +779,11 @@ impl HyperliquidConnection {
                     .fetch_add(1, Ordering::Relaxed);
                 self.acquire_weight(info_weight(&body)).await?;
                 match self.info_http(&body).await {
-                    Ok(value) => return Ok(value),
+                    Ok(value) => {
+                        lock(&self.inner.bucket)
+                            .charge_response(info_response_weight(&body, &value));
+                        return Ok(value);
+                    }
                     Err(error) => {
                         record_failure(&self.inner, &error);
                         // Preserve both causes instead of replacing the WS one;
@@ -763,7 +834,7 @@ impl HyperliquidConnection {
             if self.inner.closed.load(Ordering::SeqCst) {
                 return Err(TransportError::Shutdown);
             }
-            self.acquire_weight(1.0).await?;
+            self.acquire_weight(action_weight(&request.action)).await?;
 
             if self.wait_connected(self.inner.config.connect_wait).await {
                 match self
@@ -1562,7 +1633,8 @@ fn on_message(weak: &Weak<Inner>, message: Incoming) {
             // hypersdk 0.4 exposes `Error(String)` without the offending
             // request, so the error cannot be attributed to one route. Record
             // it instead of closing unrelated consumers.
-            *lock(&inner.stats.last_error) = Some(summarize(&message));
+            *lock(&inner.stats.last_error) =
+                Some((domain::model::ConnectionFailure::Venue, summarize(&message)));
         }
         other => {
             let mut routes = lock(&inner.routes);
@@ -1599,7 +1671,7 @@ fn fail_all_pending(inner: &Inner, error: TransportError) {
 
 fn record_failure(inner: &Inner, error: &TransportError) {
     inner.stats.requests_failed.fetch_add(1, Ordering::Relaxed);
-    *lock(&inner.stats.last_error) = Some(error.to_string());
+    *lock(&inner.stats.last_error) = Some((error.category(), error.to_string()));
 
     if error.is_timeout() {
         let timeouts = inner
@@ -1798,23 +1870,58 @@ fn parse_http_status(message: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// Venue request weight for an `/info` body (conservative defaults).
+/// Base weight for an `/info` request. Response-size surcharges are not
+/// included because they are known only after the venue has replied.
 fn info_weight(body: &Value) -> f64 {
     match body.get("type").and_then(Value::as_str) {
-        Some("webData3") => 20.0,
         Some("clearinghouseState")
-        | Some("userFillsByTime")
-        | Some("historicalOrders")
-        | Some("frontendOpenOrders")
-        | Some("userFunding")
+        | Some("spotClearinghouseState")
+        | Some("exchangeStatus")
         | Some("orderStatus")
-        | Some("candleSnapshot")
         | Some("l2Book")
-        | Some("allMids")
-        | Some("meta")
-        | Some("spotMeta") => 2.0,
-        _ => 2.0,
+        | Some("allMids") => 2.0,
+        Some("userRole") => 60.0,
+        _ => 20.0,
     }
+}
+
+/// Conservatively round response-size surcharges up to the next group. An
+/// incomplete or lost response cannot be charged because its size is unknown.
+fn info_response_weight(body: &Value, response: &Value) -> f64 {
+    let group = match body.get("type").and_then(Value::as_str) {
+        Some("candleSnapshot") => 60,
+        Some(
+            "recentTrades"
+            | "historicalOrders"
+            | "userFills"
+            | "userFillsByTime"
+            | "fundingHistory"
+            | "userFunding"
+            | "nonUserFundingUpdates"
+            | "twapHistory"
+            | "userTwapSliceFills"
+            | "userTwapSliceFillsByTime"
+            | "delegatorHistory"
+            | "delegatorRewards"
+            | "validatorStats",
+        ) => 20,
+        _ => return 0.0,
+    };
+    response
+        .as_array()
+        .map_or(0.0, |items| items.len().div_ceil(group) as f64)
+}
+
+/// Exchange requests cost one plus one per full group of 40 batch items.
+fn action_weight(action: &Action) -> f64 {
+    let length = match action {
+        Action::Order(batch) => batch.orders.len(),
+        Action::Cancel(batch) => batch.cancels.len(),
+        Action::CancelByCloid(batch) => batch.cancels.len(),
+        Action::BatchModify(batch) => batch.modifies.len(),
+        _ => 0,
+    };
+    1.0 + (length / 40) as f64
 }
 
 fn subscription_matches(subscription: &Subscription, incoming: &Incoming) -> bool {
@@ -1888,6 +1995,46 @@ fn summarize(message: &str) -> String {
         truncated.push_str("...");
         truncated
     }
+}
+
+/// Share a file description across local connections. Keep the inode in place
+/// so a new process cannot lock a replacement while the old one is in use.
+fn lock_signer(
+    directory: &std::path::Path,
+    chain: Chain,
+    signer: Address,
+) -> Result<Arc<std::fs::File>, ExchangeError> {
+    use sha2::{Digest, Sha256};
+    use std::{fs::File, path::PathBuf, sync::OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<File>>>> = OnceLock::new();
+    let digest = Sha256::new()
+        .chain_update([u8::from(chain.is_mainnet())])
+        .chain_update(signer.as_slice())
+        .finalize();
+    let path = directory.join(format!("{digest:x}.lock"));
+    let mut locks = lock(LOCKS.get_or_init(|| Mutex::new(HashMap::new())));
+    if let Some(file) = locks.get(&path).and_then(Weak::upgrade) {
+        return Ok(file);
+    }
+    let unavailable = |_| ExchangeError::Transport {
+        message: "cannot open signer lock directory or file".into(),
+    };
+    std::fs::create_dir_all(directory).map_err(unavailable)?;
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(unavailable)?;
+    file.try_lock().map_err(|error| ExchangeError::Transport {
+        message: match error {
+            std::fs::TryLockError::WouldBlock => "signer already in use for this network",
+            std::fs::TryLockError::Error(_) => "cannot acquire signer lock",
+        }
+        .into(),
+    })?;
+    let file = Arc::new(file);
+    locks.insert(path, Arc::downgrade(&file));
+    Ok(file)
 }
 
 /// One nonce allocator per (network, signer) for the whole process.
@@ -2109,6 +2256,33 @@ mod tests {
         assert!(wait <= Duration::from_secs(2));
         let mut disabled = TokenBucket::new(0.0, 0.0);
         assert!(disabled.try_take(1_000.0).is_none());
+        let mut debt = TokenBucket::new(2.0, 1.0);
+        assert!(debt.try_take(2.0).is_none());
+        debt.charge_response(3.0);
+        assert!(debt.tokens < 0.0);
+        assert!(debt.try_take(1.0).is_some());
+        disabled.charge_response(100.0);
+        assert!(disabled.try_take(1_000.0).is_none());
+    }
+
+    #[test]
+    fn token_bucket_extreme_wait_returns_a_bounded_duration() {
+        let mut bucket = TokenBucket::new(1.0, f64::MIN_POSITIVE);
+        assert_eq!(bucket.try_take(2.0), Some(Duration::MAX));
+    }
+
+    #[test]
+    fn hostile_input_sweep_rate_limit_refills_do_not_panic() {
+        for refill in [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let mut bucket = TokenBucket::new(1.0, refill);
+            let _ = bucket.try_take(2.0);
+        }
     }
 
     #[test]
@@ -2116,7 +2290,84 @@ mod tests {
         use serde_json::json;
         assert_eq!(info_weight(&json!({ "type": "webData3" })), 20.0);
         assert_eq!(info_weight(&json!({ "type": "clearinghouseState" })), 2.0);
-        assert_eq!(info_weight(&json!({ "type": "unknown" })), 2.0);
+        assert_eq!(
+            info_weight(&json!({ "type": "spotClearinghouseState" })),
+            2.0
+        );
+        assert_eq!(info_weight(&json!({ "type": "userFillsByTime" })), 20.0);
+        assert_eq!(info_weight(&json!({ "type": "candleSnapshot" })), 20.0);
+        assert_eq!(info_weight(&json!({ "type": "userRole" })), 60.0);
+        assert_eq!(info_weight(&json!({ "type": "unknown" })), 20.0);
+    }
+
+    #[test]
+    fn action_weight_increases_at_documented_batch_boundaries() {
+        use hypersdk::hypercore::types::{BatchCancel, Cancel};
+        let batch = |count| {
+            Action::Cancel(BatchCancel {
+                cancels: vec![Cancel { asset: 0, oid: 1 }; count],
+                fast: false,
+            })
+        };
+        assert_eq!(action_weight(&Action::Noop), 1.0);
+        assert_eq!(action_weight(&batch(1)), 1.0);
+        assert_eq!(action_weight(&batch(39)), 1.0);
+        assert_eq!(action_weight(&batch(40)), 2.0);
+        assert_eq!(action_weight(&batch(79)), 2.0);
+        assert_eq!(action_weight(&batch(80)), 3.0);
+    }
+
+    #[test]
+    fn response_weight_charges_history_and_candle_groups() {
+        use serde_json::json;
+        let response = |count| Value::Array(vec![Value::Null; count]);
+        let fills = json!({"type": "userFillsByTime"});
+        assert_eq!(info_response_weight(&fills, &response(0)), 0.0);
+        assert_eq!(info_response_weight(&fills, &response(20)), 1.0);
+        assert_eq!(info_response_weight(&fills, &response(21)), 2.0);
+        let candles = json!({"type": "candleSnapshot"});
+        assert_eq!(info_response_weight(&candles, &response(60)), 1.0);
+        assert_eq!(info_response_weight(&candles, &response(61)), 2.0);
+        assert_eq!(
+            info_response_weight(&json!({"type": "meta"}), &response(100)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn signer_lock_excludes_other_processes_until_last_holder_drops() {
+        const PROBE: &str = "ROBOPER_TEST_LOCK_PROBE";
+        let signer = Address::from([42; 20]);
+        if let Some(path) = std::env::var_os(PROBE) {
+            let path = std::path::PathBuf::from(path);
+            let result = lock_signer(&path, Chain::Testnet, signer);
+            assert_eq!(
+                result.is_ok(),
+                std::env::var("ROBOPER_TEST_AVAILABLE").unwrap() == "yes"
+            );
+            assert!(lock_signer(&path, Chain::Mainnet, signer).is_ok());
+            assert!(lock_signer(&path, Chain::Testnet, Address::from([43; 20])).is_ok());
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("roboperp-probe-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let probe = |available: &str| {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","transport::tests::signer_lock_excludes_other_processes_until_last_holder_drops"])
+                .env(PROBE,&path).env("ROBOPER_TEST_AVAILABLE",available).output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        };
+        let first = lock_signer(&path, Chain::Testnet, signer).unwrap();
+        let second = lock_signer(&path, Chain::Testnet, signer).unwrap();
+        drop(first);
+        probe("no");
+        drop(second);
+        probe("yes");
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

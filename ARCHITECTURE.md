@@ -380,6 +380,7 @@ The paper venue is **not** the same as `mock-exchange`. `mock-exchange` is an in
 * `PAPER_EXIT_SLIPPAGE_BPS` models trigger-to-execution gap.
 * `PAPER_PARTIAL_EXIT_RATIO < 1` models a first partial fill followed by a residual `REDUCE`.
 * Exits are trade-OHLC and stop-first; `exit_price_source` records `trade_ohlc`/`venue_fill`/`unknown`, so paper and testnet reports are never silently compared as equivalent.
+* An optional paper EMA-crossover exit uses a subsequent book after protection and risk review. It journals the strategy candle close separately from the venue fill, preserves a protected residual on partial execution and validates pending recovery against the journal and candle history. Audit records retain the exact inputs and decision for replay; legacy pending exits without those inputs and evaluations too large for one audit record produce an explicit gap.
 
 ### 7.2 Exit cursor (incremental per trade)
 
@@ -488,11 +489,11 @@ The separate `run_all_execution_tests` suite in `crates/exchange-port/src/contra
 2. **Instrument normalization and precision** — valid `tick_size`/`step_size`, correct price/quantity rounding without venue precision errors.
 3. **Resting order lifecycle** — place a protective pair, verify visibility, cancel by venue and client ID, verify removal.
 4. **Idempotency and `client_order_id`** — the adapter associates the bot's `client_order_id` with the venue order, allowing tracking across disconnects.
-5. **Market order and position sync** — place a minimum-size market order, verify `get_positions()` reflects it, close with `reduce_only = true`, verify flat.
+5. **Market order and position sync** — place an IOC of the configured size, verify `get_positions()` reflects it, close with `reduce_only = true`, verify flat.
 6. **Emergency stop** — `cancel_all_orders()` removes all open orders with one call.
 7. **Subscription** — verify subscription creation. The adapter must separately test actual delivery, continuity and reconnection.
 
-The suite is currently exercised against `mock-exchange` in CI. Some of its assumptions are mock-specific (a synthetic quote around the mock price, a `min_order_size` that also satisfies the venue notional minimum, and `is_position_tpsl: true`). The Hyperliquid adapter therefore has a dedicated live test (§11.1.1) for the real venue; parameterizing the shared suite for quote-following venues is tracked in §11.1.2.
+The suite is exercised against `mock-exchange` in CI. `ExecutionContractConfig` accepts an explicit quote, quantity, trigger prices and the venue's expected `is_position_tpsl` value. Before writing, it checks instrument precision and notional and requires a flat market without open orders. Its quote is still a fixed snapshot, its protection scenarios assume the venue permits resting protection without an open position, and failure after an order can leave exposure or orders behind. It therefore is not a live qualification or a safe unattended testnet runner. Hyperliquid continues to use the dedicated live test (§11.1.1).
 
 Example adapter test entry point (`crates/adapters/hyperliquid/tests/it/main.rs`):
 
@@ -515,11 +516,11 @@ The Hyperliquid adapter uses the [`hypersdk`](https://github.com/infinitefield/h
 - reads retry on a bounded exponential backoff and fall back to HTTP `/info`; signed actions fall back to `/exchange` by resending the *same* signed body, so a retry cannot double-execute (the venue rejects a replayed nonce);
 - `hypersdk` owns the inner reconnect loop (capped backoff plus ping/pong); the adapter supervisor rebuilds the socket when the event stream ends or live requests keep timing out, fails in-flight requests explicitly on disconnect instead of hanging, and replays subscriptions across reconnects. `hypersdk` already replays subscriptions on its internal reconnect; the supervisor re-registers them only because a full rebuild creates a fresh socket with an empty subscription set.
 - A signed action that may have been delivered but whose reply was lost becomes `ExchangeError::Ambiguous`: it is never resent with a fresh nonce; the queued socket command is dropped by rebuilding the connection and the caller reconciles by `cloid`. A read that loses its reply is retried safely.
-- In-flight work is bounded by read/action semaphores (actions keep a reserve), a pending-request cap, a route cap and bounded per-route buffers; every logical operation has one deadline, retry backoff carries bounded jitter, and a weighted token bucket (`webData3` counts 20, other info 2, actions 1) throttles requests proactively before the venue returns 429.
+- In-flight work is bounded by read/action semaphores (actions keep a reserve), a pending-request cap, a route cap and bounded per-route buffers; every logical operation has one deadline and retry backoff carries bounded jitter. A weighted token bucket charges base info weights (2 for the listed low-weight endpoints, 60 for `userRole`, 20 for other info), known order/cancel/modify batch weights, and response-size surcharges for returned history arrays. Response surcharges are rounded up and charged after receipt, so outstanding or lost responses remain unaccounted until known.
 - The candle stream seeds from `candleSnapshot`, fills gaps and reconnects to a contiguous series, deduplicates by open time, and exposes `MarketDataState` (`Connecting`/`Live`/`GapFilling`/`Degraded`/`Closed`). An unresolved gap closes the stream instead of delivering a silent hole.
 - Quotes validate coin, freshness, ordering, positive prices and crossed books; prices are rounded with the venue `PriceTick` (5 significant figures plus the size-decimal cap) in `Decimal`, and trigger stop/target are validated and rounded separately from the IOC band.
 - Account reads verify the abstraction mode (a failed lookup is an error, not "standard"), reject `PortfolioMargin`, and detect HIP-3 exposure through `webData3` and reject it instead of silently returning a main-DEX-only snapshot. Unified equity is `spot USDC + perp unrealized P&L`, with `hold` subtracted exactly once.
-- Nonces are allocated per (network, signer) for the whole process; running two processes with the same signer remains an operational exclusivity requirement.
+- Nonces are allocated per (network, signer) for the whole process; a file lock excludes other adapter processes using the same lock directory, network and signer. Separate filesystems still require distinct signers.
 - `ConnectionHealth` exposes connects/disconnects/reconnects/HTTP fallbacks/pending requests/last error for telemetry.
 - fill windows are paginated with deduplication; a full page is no longer "no fills", and fill totals are checked against the order size and fee token.
 
@@ -552,16 +553,23 @@ Disconnects, ambiguous writes, gap recovery, the 5,000-bar history limit and
 keyless paper routing were exercised locally, not by these live runs. Passing
 both round trips does not qualify every pair or authorize mainnet.
 
+Exchange reviews publish sanitized connection snapshots to `bots` and `/health`.
+The audit transaction projects `connection_observed` samples to `bot_events`.
+A local HTTP fixture measures peak concurrent fallback reads under load.
+The WebSocket fixture covers partial execution followed by cancellation.
+If the canceled order shows a smaller remaining size, both venue ID and
+client ID lookups wait for the corresponding fills to be indexed before
+reporting a final quantity. The same check applies to historical orders.
+
 Remaining items:
 
-1. **Telemetry.** `ConnectionHealth` (connects/disconnects/reconnects/fallbacks/pending/last error) is exposed but not yet published to the `bots`/`bot_events` collections or the `/health` endpoint.
 2. **Account scope.** `UnifiedAccount` (verified live) and `Standard` are handled; `PortfolioMargin` and any HIP-3 DEX exposure are rejected explicitly rather than aggregated. Multi-DEX aggregation needs a venue-supported bulk endpoint (querying hundreds of DEXes per snapshot is not viable).
-3. **Shared contract suite.** As noted in §11.1, the shared suite assumes mock-compatible quote, minimum size and `is_position_tpsl: true`. Hyperliquid testnet reports `isPositionTpsl: false` for API-created `positionTpsl` orders (confirmed on both cross and isolated margin), so the dedicated live test is used; parameterizing the shared suite remains open.
-4. **Rate limiting.** Reads/actions are bounded by separate semaphores, a weighted token bucket (`webData3`=20, other info=2, actions=1), pending/route caps, an operation deadline and jittered backoff. The weights are conservative rather than the venue's exact table, and a peak-concurrency fixture is still missing.
+3. **Shared contract suite.** The inputs and expected `isPositionTpsl` flag are configurable (§11.1), but a live runner still needs refreshed quotes, venue-compatible protection lifecycles, bounded reconciliation and verified cleanup. The dedicated Hyperliquid test remains the live coverage.
+4. **Rate limiting.** The token bucket uses [Hyperliquid's published rate limits](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits) for base info weights and known batch actions; returned history arrays are charged a conservative response surcharge. It cannot know the surcharge for a lost reply. Per-IP coordination across processes, any other nested action batching, and the separate WebSocket message limits remain open. Reads/actions also have separate semaphores, pending/route caps, an operation deadline and jittered backoff.
 5. **Live coverage gaps.** The live test does not yet exercise `cancel_order` by `oid` or a trigger that actually fires (`protective_fills`); cancel-by-cloid, cancel-all, entry/exit fills and protection placement are covered. Integration tests cover cancel-by-oid.
 6. **Mainnet.** Not tested, and no mainnet order has been placed. Any mainnet action requires explicit operator authorization (AGENTS rule 4) and the shadow gate in §11.4.
-7. **Cross-process nonce exclusivity.** Nonces are shared per (network, signer) within a process; running two processes with the same signer is an operational rule, not enforced by the adapter.
-8. **Remaining adapter fixtures.** A peak-concurrency measurement (maximum in-flight requests under load), a partial fill followed by cancellation, and a partially rejected cancel in the live environment are still to add. Two-account routing, stalled consumer, 429 fallback, duplicate fill page and reconnect-during-write fixtures are covered.
+7. **Distributed nonce exclusivity.** Independent hosts without shared file locks still require operational coordination.
+8. **Remaining adapter fixtures.** A partially rejected cancel still needs live coverage. Two-account routing, stalled consumer, 429 fallback, duplicate fill page and reconnect-during-write fixtures are covered.
 
 ### 11.2 Safety invariant tests
 
@@ -602,7 +610,7 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 
 **Status (2026-12-15).**
 - **Phases 1–5 are complete.** The remaining items are listed in §11.1.2, and [PR-D7](AUDIT-PLAN.md) projects operational audit records into `bot_events`.
-- **Phase 6 is open.** There is no container image or compose file yet. The testnet shadow and controlled paper windows are recorded in [RISK-QUALIFICATION.md](RISK-QUALIFICATION.md). Mainnet cutover still needs the real-transfer check and operator sign-off.
+- **Phase 6 is open.** The [release image definition](Dockerfile) and [Compose profiles](compose.yaml) are in place. Deployment verification and signed cutover remain open. The testnet shadow and controlled paper windows are recorded in [RISK-QUALIFICATION.md](RISK-QUALIFICATION.md). Mainnet cutover still needs the real-transfer check and operator sign-off.
 - The strategy foundations through P1-6 and the lab MVP through P2-9 are implemented. EMA/ATR runs on the common step runtime in paper, exchange and replay. The Phase 3 Regime Router retrospective is recorded and execution extensions are deferred. [Strategy roadmap](STRATEGY-PROPOSAL.md#phase-2--lab-mvp-compiled-strategies-only) · [Overall status and next steps](README.md#status-and-next-steps)
 
 ### Phase 1 — Foundations and contracts (Week 1)
@@ -630,8 +638,8 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 3. Port the EMA/ATR pullback strategy into `crates/strategies` and wire `crates/risk-engine`.
 
 ### Phase 6 — Containerization and shadow cutover (Week 6)
-1. Multi-stage `Dockerfile` building `roboperp-bot` in release mode.
-2. `compose.yaml` with per-instance env (`BOT_ID`, `BROKER=hyperliquid`, `HYPERLIQUID_NETWORK=testnet`, local private keys).
+1. [Multi-stage release build](Dockerfile) of `roboperp-bot` with an offline replay by default.
+2. [Compose](compose.yaml) with per-instance `BOT_ID`, `BROKER=hyperliquid`, `HYPERLIQUID_NETWORK=testnet` and local credential mounts. See the [deployment instructions](README.md#container-deployment).
 3. Shadow run against the running NestJS bot, then operator-signed cutover.
 
 ---

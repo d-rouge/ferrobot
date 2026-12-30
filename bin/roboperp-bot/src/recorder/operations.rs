@@ -170,22 +170,29 @@ impl Recorder {
     pub fn connection_sample(
         &self,
         adapter: &hyperliquid::HyperliquidAdapter,
-        previous: &mut Option<(i64, u64, u64, u64)>,
+        health: domain::model::ConnectionSnapshot,
+        previous: &mut Option<(domain::model::ConnectionSnapshot, u64)>,
     ) {
-        let now = self.now_ms();
-        let health = adapter.connection().health();
+        let now = health.as_of_ms;
         let alarms = adapter.clock_skew_alarm_count();
-        let (last, reconnects, fallbacks, old_alarms) = previous.unwrap_or_default();
-        let current = (now, health.reconnects, health.http_fallbacks, alarms);
+        let (old, old_alarms) = previous.unwrap_or_default();
+        let reconnects = old.reconnects;
+        let fallbacks = old.http_fallbacks;
         if previous.is_some()
-            && now.saturating_sub(last) < 60_000
-            && (health.reconnects, health.http_fallbacks, alarms)
-                == (reconnects, fallbacks, old_alarms)
+            && (0..60_000).contains(&now.saturating_sub(old.as_of_ms))
+            && old.connected == health.connected
+            && old.connects == health.connects
+            && old.disconnects == health.disconnects
+            && old.last_error == health.last_error
+            && reconnects == health.reconnects
+            && fallbacks == health.http_fallbacks
+            && alarms == old_alarms
         {
             return;
         }
         self.observe(
             AuditEvent::ConnectionObserved {
+                snapshot: Some(Box::new(health)),
                 reconnects: health.reconnects.saturating_sub(reconnects),
                 http_fallbacks: health.http_fallbacks.saturating_sub(fallbacks),
                 skew_ms: adapter.clock_skew_ms(),
@@ -196,7 +203,7 @@ impl Recorder {
             None,
             None,
         );
-        *previous = Some(current);
+        *previous = Some((health, alarms));
     }
 
     pub(crate) fn now_ms(&self) -> i64 {
