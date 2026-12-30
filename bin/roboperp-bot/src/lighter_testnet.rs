@@ -3,7 +3,7 @@ pub mod cli;
 mod guarded;
 mod runtime;
 use domain::Decimal;
-use exchange_port::ExchangeError as Error;
+use exchange_port::{ExchangeError as Error, WriteError};
 pub use guarded::GuardedTestnet;
 use journal::submission_log::SubmissionLog;
 use lighter::{
@@ -222,9 +222,9 @@ impl TestnetJournal {
         Ok(())
     }
 
-    pub async fn submit(&mut self, signed: SignedTransaction) -> Result<Submission, Error> {
+    pub async fn submit(&mut self, signed: SignedTransaction) -> Result<Submission, WriteError> {
         if self.failed || self.pending().is_some() {
-            return Err(uncertain());
+            return Err(WriteError::Refused(uncertain()));
         }
         let hash = signed.record().hash.clone();
         let reply = signed
@@ -233,7 +233,8 @@ impl TestnetJournal {
         self.record(match reply {
             Submission::Acknowledged => Event::Acknowledged { hash },
             Submission::Rejected { code } => Event::Rejected { hash, code },
-        })?;
+        })
+        .map_err(WriteError::Unknown)?;
         Ok(reply)
     }
 
@@ -309,7 +310,7 @@ impl lighter::execution::SubmissionJournal for TestnetJournal {
     fn pending(&self) -> Option<&SubmissionRecord> {
         TestnetJournal::pending(self)
     }
-    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, Error> {
+    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, WriteError> {
         TestnetJournal::submit(self, tx).await
     }
     fn reconcile(&mut self, view: &AccountView) -> Result<bool, Error> {

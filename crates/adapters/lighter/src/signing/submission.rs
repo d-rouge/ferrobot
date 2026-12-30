@@ -4,6 +4,7 @@ use crate::{
     transport,
 };
 use df_lighter_core::live::{self, Frame};
+use exchange_port::WriteError;
 use futures::{SinkExt, StreamExt};
 use secrecy::ExposeSecret;
 use std::time::Duration;
@@ -31,7 +32,7 @@ impl SignedTransaction {
     pub async fn submit(
         self,
         reserve: impl FnOnce(&SubmissionRecord) -> Result<(), Error>,
-    ) -> Result<Submission, Error> {
+    ) -> Result<Submission, WriteError> {
         self.submit_to(
             &format!("wss://{}/stream", Network::Testnet.host()),
             reserve,
@@ -50,8 +51,8 @@ impl SignedTransaction {
         self,
         url: &str,
         reserve: impl FnOnce(&SubmissionRecord) -> Result<(), Error>,
-    ) -> Result<Submission, Error> {
-        self.check_expiry()?;
+    ) -> Result<Submission, WriteError> {
+        self.check_expiry().map_err(WriteError::Refused)?;
         let id = match self.record.operation {
             super::Operation::Cancel { order_id } => order_id,
             super::Operation::CancelMarket { .. } => self.record.nonce,
@@ -59,7 +60,7 @@ impl SignedTransaction {
         }
         .to_string();
         let request = live::send_tx(&id, self.tx_type, self.tx_info.expose_secret())
-            .map_err(|_| protocol("invalid signed Lighter transaction"))?;
+            .map_err(|_| WriteError::Refused(protocol("invalid signed Lighter transaction")))?;
         let mut socket = timeout(DEADLINE, async {
             let mut socket = connect(url).await?;
             match read(&mut socket).await? {
@@ -68,10 +69,13 @@ impl SignedTransaction {
             }
         })
         .await
-        .map_err(|_| transport("Lighter handshake timeout"))??;
-        self.check_expiry()?;
-        reserve(&self.record)?;
-        self.check_expiry()?;
+        .map_err(|_| transport("Lighter handshake timeout"))
+        .and_then(|connected| connected)
+        .map_err(WriteError::Refused)?;
+        self.check_expiry()
+            .and_then(|()| reserve(&self.record))
+            .and_then(|()| self.check_expiry())
+            .map_err(WriteError::Refused)?;
         // A failed write may have reached the venue. Never reconnect here.
         let response = timeout(DEADLINE, async {
             socket
@@ -88,17 +92,28 @@ impl SignedTransaction {
                 Ok(Submission::Acknowledged)
             }
             Ok(Ok(Frame::Error(error)))
-                if error.id.as_deref() == Some(id.as_str())
-                    && error.code > 0
-                    && error.code != 200 =>
+                if error.id.as_deref() == Some(id.as_str()) && is_refusal(error.code) =>
             {
                 Ok(Submission::Rejected { code: error.code })
             }
-            _ => Err(Error::Ambiguous {
-                message: "Lighter submission uncertain, reconcile before trading".into(),
-            }),
+            _ => Err(WriteError::unknown(
+                "Lighter submission uncertain, reconcile before trading",
+            )),
         }
     }
+}
+
+/// Whether a coded error reply settles the transaction as refused.
+///
+/// After an internal server error the sequencer may still have accepted it.
+/// An exhausted rate limit drops it without using its nonce, so the reservation
+/// stays pending until recovery proves that and releases the nonce.
+fn is_refusal(code: i64) -> bool {
+    const TOO_MANY_REQUESTS: i64 = 23_000;
+    const INTERNAL: i64 = 29_500;
+    code > 0
+        && !matches!(code, 200 | 429 | TOO_MANY_REQUESTS | INTERNAL)
+        && !(500..600).contains(&code)
 }
 
 async fn read(socket: &mut Socket) -> Result<Frame, Error> {
@@ -149,7 +164,7 @@ mod tests {
         }
     }
 
-    async fn attempt(reply: Option<&str>, allow: bool) -> Result<Submission, Error> {
+    async fn attempt(reply: Option<&str>, allow: bool) -> Result<Submission, WriteError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/stream", listener.local_addr().unwrap());
         let server = async {
@@ -230,17 +245,23 @@ mod tests {
             Some(r#"{"id":"43","tx_hash":"abc"}"#),
             Some(r#"{"id":"42","tx_hash":"other"}"#),
             Some(r#"{"error":{"code":20001,"message":"private"}}"#),
+            Some(r#"{"id":"42","error":{"code":29500,"message":"private"}}"#),
+            Some(r#"{"id":"42","error":{"code":503,"message":"private"}}"#),
+            Some(r#"{"id":"42","error":{"code":23000,"message":"private"}}"#),
         ] {
             assert!(matches!(
                 attempt(reply, true).await,
-                Err(Error::Ambiguous { .. })
+                Err(WriteError::Unknown(_))
             ));
         }
     }
 
     #[tokio::test]
     async fn failed_reservation_or_expiry_prevents_submission() {
-        assert!(attempt(None, false).await.is_err());
+        assert!(matches!(
+            attempt(None, false).await,
+            Err(WriteError::Refused(_))
+        ));
         let mut expired = fixture();
         expired.record.expires_at_ms = 0;
         assert!(expired

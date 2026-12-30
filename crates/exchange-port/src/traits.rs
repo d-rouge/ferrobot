@@ -18,7 +18,7 @@ use domain::model::{
 };
 use domain::Decimal;
 
-use crate::ExchangeError;
+use crate::{ExchangeError, WriteError};
 
 /// The execution surface every broker adapter must implement.
 #[async_trait]
@@ -46,6 +46,8 @@ pub trait ExecutionClient: Send + Sync {
     async fn get_instrument_info(&self, symbol: &Symbol) -> Result<InstrumentInfo, ExchangeError>;
 
     /// Submit a protected IOC order with a client-generated id; returns the fill.
+    /// Every failure after the request may have left the process, including a
+    /// server error reply, is [`WriteError::Unknown`].
     #[allow(clippy::too_many_arguments)]
     async fn execute_ioc(
         &self,
@@ -55,7 +57,7 @@ pub trait ExecutionClient: Send + Sync {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, ExchangeError>;
+    ) -> Result<Fill, WriteError>;
 
     /// Resolve fills for a known venue order id + client order id.
     async fn order_fills(
@@ -89,7 +91,7 @@ pub trait ExecutionClient: Send + Sync {
         size_decimals: u8,
         trade_id: &str,
         client_order_ids: Option<[ClientOrderId; 2]>,
-    ) -> Result<Protection, ExchangeError> {
+    ) -> Result<Protection, WriteError> {
         let (stop_id, target_id) = client_order_ids
             .map(|[stop, target]| (Some(stop), Some(target)))
             .unwrap_or_default();
@@ -112,8 +114,8 @@ pub trait ExecutionClient: Send + Sync {
                 trade_id,
             )
             .await?;
-        let target = ids.target.ok_or_else(|| ExchangeError::Protocol {
-            message: "protection response omitted the requested target".to_string(),
+        let target = ids.target.ok_or_else(|| {
+            WriteError::unknown("protection response omitted the requested target")
         })?;
         Ok(Protection {
             client_order_ids: [ids.stop, target],
@@ -121,6 +123,7 @@ pub trait ExecutionClient: Send + Sync {
     }
 
     /// Place the mandatory stop and, when requested, a take-profit trigger.
+    /// [`WriteError::Refused`] means that no leg can be resting.
     async fn place_protection_orders(
         &self,
         symbol: &Symbol,
@@ -129,7 +132,7 @@ pub trait ExecutionClient: Send + Sync {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError>;
+    ) -> Result<ProtectionOrderIds, WriteError>;
 
     /// Protective fills for the given client order ids.
     async fn protective_fills(

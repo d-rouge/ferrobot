@@ -740,7 +740,7 @@ allowlist. Protect the spool as operational data.
 ## Checks
 
 ```bash
-cargo xtask ci          # fmt, clippy, test, roots, layers, gap
+cargo xtask ci          # fmt, clippy, test, roots, layers, gap (off Linux: without roboperp-mcp, reported as PARTIAL)
 cargo xtask gap         # run the parity comparator (writes gap-report.json)
 cargo xtask roots       # verify crate-root forbid/deny attributes
 cargo xtask layers      # verify dependency layering

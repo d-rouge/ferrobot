@@ -151,8 +151,8 @@ impl SubmissionJournal for OfflineJournal {
     fn pending(&self) -> Option<&SubmissionRecord> {
         self.0.as_ref()
     }
-    async fn submit(&mut self, _: SignedTransaction) -> Result<Submission, Error> {
-        Err(unknown())
+    async fn submit(&mut self, _: SignedTransaction) -> Result<Submission, WriteError> {
+        Err(WriteError::Unknown(unknown()))
     }
     fn reconcile(&mut self, v: &AccountView) -> Result<bool, Error> {
         if self.0.as_ref().unwrap().reconcile(v)?.is_some() {

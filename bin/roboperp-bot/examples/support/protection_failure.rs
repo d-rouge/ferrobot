@@ -5,7 +5,7 @@ use domain::model::{
     ProtectiveFill, Symbol, Timestamp,
 };
 use domain::Decimal;
-use exchange_port::ExchangeError;
+use exchange_port::{ExchangeError, WriteError};
 use hyperliquid::HyperliquidAdapter;
 use roboperp_bot::protection_policy::ProtectionVenue;
 use roboperp_bot::qualification::QualificationVenue;
@@ -121,7 +121,7 @@ impl QualificationVenue for RejectProtection<'_> {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, ExchangeError> {
+    ) -> Result<Fill, WriteError> {
         QualificationVenue::execute_ioc(
             self.0,
             symbol,
@@ -175,8 +175,8 @@ impl QualificationVenue for RejectProtection<'_> {
         _: ProtectionRequest,
         _: u8,
         _: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
-        Err(rejection())
+    ) -> Result<ProtectionOrderIds, WriteError> {
+        Err(WriteError::Refused(rejection()))
     }
 
     async fn cancel_by_client_order_ids(
@@ -246,7 +246,7 @@ impl ProtectionVenue for RejectProtection<'_> {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
+    ) -> Result<ProtectionOrderIds, WriteError> {
         QualificationVenue::place_protection_orders(
             self,
             symbol,

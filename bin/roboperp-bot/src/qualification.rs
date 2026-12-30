@@ -12,7 +12,7 @@ use domain::model::{
 };
 use domain::trace::Mode;
 use domain::Decimal;
-use exchange_port::{covers, ExchangeError, ExecutionClient, PositionProtection};
+use exchange_port::{covers, ExchangeError, ExecutionClient, PositionProtection, WriteError};
 use hyperliquid::HyperliquidAdapter;
 use journal::{EventType, ExitPriceSource, ExitReason, JournalEvent, OpenPosition};
 use risk_engine::{
@@ -157,7 +157,7 @@ pub trait QualificationVenue: Send + Sync {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<domain::model::Fill, ExchangeError>;
+    ) -> Result<domain::model::Fill, WriteError>;
     async fn find_order_fills(
         &self,
         client_order_id: ClientOrderId,
@@ -192,7 +192,7 @@ pub trait QualificationVenue: Send + Sync {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError>;
+    ) -> Result<ProtectionOrderIds, WriteError>;
     async fn cancel_by_client_order_ids(
         &self,
         symbol: &Symbol,
@@ -336,7 +336,7 @@ impl QualificationVenue for HyperliquidAdapter {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<domain::model::Fill, ExchangeError> {
+    ) -> Result<domain::model::Fill, WriteError> {
         <Self as ExecutionClient>::execute_ioc(
             self,
             symbol,
@@ -408,7 +408,7 @@ impl QualificationVenue for HyperliquidAdapter {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
+    ) -> Result<ProtectionOrderIds, WriteError> {
         <Self as ExecutionClient>::place_protection_orders(
             self,
             symbol,
@@ -717,6 +717,9 @@ pub struct QualificationScope<'a> {
 }
 
 impl QualificationScope<'_> {
+    fn write_failure(&self, op: &'static str, error: &WriteError) {
+        self.failure(op, &error.clone().into_exchange_error());
+    }
     fn failure(&self, op: &'static str, error: &ExchangeError) {
         if let Some(rec) = &self.audit {
             rec.failure(op, error);
@@ -1573,7 +1576,10 @@ async fn run_entry_cycle(
                     clock.now_ms(),
                 )
                 .await?;
-            return Err(format!("entry submission ambiguous or failed: {error}"));
+            return Err(match error {
+                WriteError::Refused(cause) => format!("entry submission refused: {cause}"),
+                WriteError::Unknown(cause) => format!("entry submission ambiguous: {cause}"),
+            });
         }
     };
     let entry_totals = resolve_fill(

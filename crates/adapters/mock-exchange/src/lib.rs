@@ -32,7 +32,7 @@ use domain::model::{
 use domain::trace::AccountSource;
 use domain::Decimal;
 
-use exchange_port::{ExchangeError, ExecutionClient, MarketDataStream};
+use exchange_port::{ExchangeError, ExecutionClient, MarketDataStream, WriteError};
 
 /// In-memory execution/market-data adapter.
 #[derive(Debug)]
@@ -327,6 +327,108 @@ fn total_notional(positions: &[Position]) -> Result<Decimal, ExchangeError> {
     Ok(total)
 }
 
+impl MockExchange {
+    async fn execute_ioc_inner(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+        quantity: Decimal,
+        reduce_only: bool,
+        client_order_id: ClientOrderId,
+    ) -> Result<Fill, ExchangeError> {
+        let price = match direction {
+            Direction::Long => quote.ask,
+            Direction::Short => quote.bid,
+        };
+
+        let mut state = self.lock();
+        let fee = mul(quantity, mul(price, state.fee_rate)?)?;
+        let order_id = state.next_order_id;
+        state.next_order_id = checked(state.next_order_id.checked_add(1))?;
+
+        let realized = apply_fill(
+            &mut state.positions,
+            symbol,
+            direction,
+            quantity,
+            price,
+            reduce_only,
+        )?;
+
+        let fill = Fill {
+            order_id,
+            client_order_id: Some(client_order_id),
+            price,
+            quantity,
+            fee: Some(fee),
+            realized_pnl: realized,
+        };
+        state.fills.push(fill.clone());
+        Ok(fill)
+    }
+}
+
+impl MockExchange {
+    async fn place_protection_orders_inner(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quantity: Decimal,
+        request: ProtectionRequest,
+        _size_decimals: u8,
+        trade_id: &str,
+    ) -> Result<ProtectionOrderIds, ExchangeError> {
+        let close_side = match direction {
+            Direction::Long => OrderSide::Sell,
+            Direction::Short => OrderSide::Buy,
+        };
+        let stop_id = request
+            .stop
+            .client_order_id
+            .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}-stop")));
+        let target = request.target.map(|target| {
+            let id = target
+                .client_order_id
+                .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}-target")));
+            (id, target.price)
+        });
+        if target.as_ref().is_some_and(|(id, _)| *id == stop_id) {
+            return Err(ExchangeError::InvalidOrder {
+                message: "protection requires distinct client order ids".to_string(),
+            });
+        }
+        let mut state = self.lock();
+        let first_order_id = state.next_order_id;
+        state.next_order_id = checked(first_order_id.checked_add(1 + u64::from(target.is_some())))?;
+        for (index, (id, price)) in std::iter::once((&stop_id, request.stop.price))
+            .chain(target.iter().map(|(id, price)| (id, *price)))
+            .enumerate()
+        {
+            let order_id = first_order_id + index as u64;
+            state.open_orders.insert(
+                order_id,
+                OpenOrderSnapshot {
+                    client_order_id: id.clone(),
+                    order_id,
+                    coin: symbol.market.clone(),
+                    side: close_side,
+                    size: quantity,
+                    reduce_only: true,
+                    is_trigger: true,
+                    trigger_price: Some(price),
+                    is_position_tpsl: true,
+                },
+            );
+            state.orders_by_client.insert(id.0.clone(), order_id);
+        }
+        Ok(ProtectionOrderIds {
+            stop: stop_id,
+            target: target.map(|(id, _)| id),
+        })
+    }
+}
+
 #[async_trait]
 impl ExecutionClient for MockExchange {
     fn broker_name(&self) -> &'static str {
@@ -398,36 +500,18 @@ impl ExecutionClient for MockExchange {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, ExchangeError> {
-        let price = match direction {
-            Direction::Long => quote.ask,
-            Direction::Short => quote.bid,
-        };
-
-        let mut state = self.lock();
-        let fee = mul(quantity, mul(price, state.fee_rate)?)?;
-        let order_id = state.next_order_id;
-        state.next_order_id = checked(state.next_order_id.checked_add(1))?;
-
-        let realized = apply_fill(
-            &mut state.positions,
+    ) -> Result<Fill, WriteError> {
+        // A simulated failure applies nothing, so it is always a refusal.
+        self.execute_ioc_inner(
             symbol,
             direction,
+            quote,
             quantity,
-            price,
             reduce_only,
-        )?;
-
-        let fill = Fill {
-            order_id,
-            client_order_id: Some(client_order_id),
-            price,
-            quantity,
-            fee: Some(fee),
-            realized_pnl: realized,
-        };
-        state.fills.push(fill.clone());
-        Ok(fill)
+            client_order_id,
+        )
+        .await
+        .map_err(WriteError::Refused)
     }
 
     async fn order_fills(
@@ -516,54 +600,18 @@ impl ExecutionClient for MockExchange {
         request: ProtectionRequest,
         _size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
-        let close_side = match direction {
-            Direction::Long => OrderSide::Sell,
-            Direction::Short => OrderSide::Buy,
-        };
-        let stop_id = request
-            .stop
-            .client_order_id
-            .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}-stop")));
-        let target = request.target.map(|target| {
-            let id = target
-                .client_order_id
-                .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}-target")));
-            (id, target.price)
-        });
-        if target.as_ref().is_some_and(|(id, _)| *id == stop_id) {
-            return Err(ExchangeError::InvalidOrder {
-                message: "protection requires distinct client order ids".to_string(),
-            });
-        }
-        let mut state = self.lock();
-        let first_order_id = state.next_order_id;
-        state.next_order_id = checked(first_order_id.checked_add(1 + u64::from(target.is_some())))?;
-        for (index, (id, price)) in std::iter::once((&stop_id, request.stop.price))
-            .chain(target.iter().map(|(id, price)| (id, *price)))
-            .enumerate()
-        {
-            let order_id = first_order_id + index as u64;
-            state.open_orders.insert(
-                order_id,
-                OpenOrderSnapshot {
-                    client_order_id: id.clone(),
-                    order_id,
-                    coin: symbol.market.clone(),
-                    side: close_side,
-                    size: quantity,
-                    reduce_only: true,
-                    is_trigger: true,
-                    trigger_price: Some(price),
-                    is_position_tpsl: true,
-                },
-            );
-            state.orders_by_client.insert(id.0.clone(), order_id);
-        }
-        Ok(ProtectionOrderIds {
-            stop: stop_id,
-            target: target.map(|(id, _)| id),
-        })
+    ) -> Result<ProtectionOrderIds, WriteError> {
+        // A simulated failure applies nothing, so it is always a refusal.
+        self.place_protection_orders_inner(
+            symbol,
+            direction,
+            quantity,
+            request,
+            _size_decimals,
+            trade_id,
+        )
+        .await
+        .map_err(WriteError::Refused)
     }
 
     async fn protective_fills(

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use domain::{
-    model::{Candle, MarketQuote, Symbol, Timeframe, Timestamp},
+    model::{Candle, ConnectionFailure, LinkState, MarketQuote, Symbol, Timeframe, Timestamp},
     Decimal,
 };
 use exchange_port::{
@@ -9,7 +9,7 @@ use exchange_port::{
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::{future::Future, time::Duration};
 use tokio::sync::{mpsc, watch};
@@ -82,6 +82,7 @@ pub struct LighterPaper {
     simulator: Arc<dyn PaperExecution>,
     quotes: watch::Receiver<Option<Result<Quote, Error>>>,
     connections: Arc<AtomicU64>,
+    last_failure: Arc<Mutex<Option<ConnectionFailure>>>,
 }
 
 impl Perpetual {
@@ -107,6 +108,7 @@ impl Perpetual {
         }
         let stream = self.quotes();
         let connections = stream.connections.clone();
+        let last_failure = stream.last_failure.clone();
         let (sender, quotes) = watch::channel(None);
         tokio::spawn(publish(stream, sender, RECONNECT_DELAY));
         Ok(LighterPaper {
@@ -115,6 +117,7 @@ impl Perpetual {
             simulator,
             quotes,
             connections,
+            last_failure,
         })
     }
 }
@@ -148,12 +151,24 @@ impl LighterPaper {
 #[async_trait]
 impl Provider for LighterPaper {
     fn details(&self) -> ConnectionDetails {
+        let connections = self.connections.load(Ordering::Relaxed);
         ConnectionDetails {
             provider: "lighter",
             symbol: self.market.pair.symbol.clone(),
             account: self.account.clone(),
-            websocket_connected: matches!(&*self.quotes.borrow(),Some(Ok((_,ts))) if self.fresh(*ts)),
-            reconnects: self.connections.load(Ordering::Relaxed).saturating_sub(1),
+            // An open socket without a fresh book is not usable for trading.
+            link: if matches!(&*self.quotes.borrow(), Some(Ok((_, ts))) if self.fresh(*ts)) {
+                LinkState::Live
+            } else if connections == 0 {
+                LinkState::Connecting
+            } else {
+                LinkState::Degraded
+            },
+            last_failure: *self
+                .last_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            reconnects: connections.saturating_sub(1),
             http_fallbacks: 0,
             mode: Mode::Paper,
         }
@@ -295,17 +310,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (sender, mut quotes) = watch::channel(None);
-        let task = tokio::spawn(publish(
-            Quotes::at(url, 0),
-            sender,
-            Duration::from_millis(1),
-        ));
+        let stream = Quotes::at(url, 0);
+        let last_failure = stream.last_failure.clone();
+        let task = tokio::spawn(publish(stream, sender, Duration::from_millis(1)));
 
         refuse(&listener, "429 Too Many Requests").await;
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("the stream must reconnect")
             .unwrap();
+        assert_eq!(
+            *last_failure.lock().unwrap(),
+            Some(ConnectionFailure::Http),
+            "the cause must be visible while reconnecting"
+        );
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         ws.send(Message::text(json!({"type":"connected"}).to_string()))
             .await

@@ -18,13 +18,17 @@
 //! Start with [`run_session_tests`] for every mode. [`run_provider_tests`]
 //! adds the dual-product fixture. [`run_execution_contract`] accepts separate
 //! execution and stream implementations and **submits and cancels orders**.
+//! [`run_write_fault_tests`] is mandatory for adapters that submit orders and
+//! runs against a simulated venue only.
 //! See `ARCHITECTURE.md` §14 for responsibilities, methods and qualification.
 
 pub mod contract_tests;
 mod error;
+pub mod fault_tests;
 mod provider;
 pub mod reconciliation;
 mod traits;
+mod write;
 
 /// Default tolerance (milliseconds) for venue-sourced timestamps that lead
 /// the local clock. A single configured value is shared by the adapter and
@@ -45,5 +49,7 @@ pub use contract_tests::{
     ContractTestError,
 };
 pub use error::ExchangeError;
+pub use fault_tests::{run_write_fault_tests, FaultVenue, WriteFault};
 pub use provider::*;
 pub use traits::{ExecutionClient, MarketDataStream};
+pub use write::WriteError;

@@ -539,6 +539,19 @@ pub enum ConnectionFailure {
     Shutdown,
 }
 
+/// Whether a session currently receives live venue data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    /// No live data has been received yet.
+    Connecting,
+    /// The live feed is up and its data is current.
+    Live,
+    /// The live feed was up and is now down or stale. Requests that do not
+    /// need it may still succeed.
+    Degraded,
+}
+
 /// Cumulative counters for a single exchange connection session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -556,4 +569,7 @@ pub struct ConnectionSnapshot {
     pub pending_requests: u64,
 
     pub last_error: Option<ConnectionFailure>,
+    /// Distinct venue messages that the adapter could not recognize.
+    #[serde(default)]
+    pub unrecognized_errors: u64,
 }

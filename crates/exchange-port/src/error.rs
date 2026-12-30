@@ -7,6 +7,7 @@
 
 use core::fmt;
 
+use domain::model::ConnectionFailure;
 use domain::trace::{ErrorClass, ErrorShape};
 
 /// A broker-agnostic failure, classified by shape.
@@ -71,6 +72,21 @@ impl ExchangeError {
                 ErrorShape::Http4xx
             }
             Self::MalformedInput { .. } => ErrorShape::MalformedInput,
+        }
+    }
+
+    /// The failure as a public diagnostic, without the message.
+    pub fn connection_failure(&self) -> ConnectionFailure {
+        match self {
+            Self::Ambiguous { .. } => ConnectionFailure::Ambiguous,
+            Self::Protocol { .. } => ConnectionFailure::Malformed,
+            Self::Transport { .. } => ConnectionFailure::Network,
+            Self::RateLimit { .. } | Self::VenueServer { .. } | Self::Http4xx { .. } => {
+                ConnectionFailure::Http
+            }
+            Self::InsufficientMargin { .. }
+            | Self::InvalidOrder { .. }
+            | Self::MalformedInput { .. } => ConnectionFailure::Venue,
         }
     }
 

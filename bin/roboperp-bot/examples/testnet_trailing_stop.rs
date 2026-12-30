@@ -65,7 +65,7 @@ async fn venue_place_protection(
     request: ProtectionRequest,
     size_decimals: u8,
     trade_id: &str,
-) -> Result<domain::model::ProtectionOrderIds, ExchangeError> {
+) -> Result<domain::model::ProtectionOrderIds, exchange_port::WriteError> {
     <HyperliquidAdapter as ExecutionClient>::place_protection_orders(
         adapter,
         symbol,

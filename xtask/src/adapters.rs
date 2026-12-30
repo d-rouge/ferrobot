@@ -17,6 +17,7 @@ const CAPABILITIES: &[&str] = &[
     "cancel",
     "execution",
     "recovery",
+    "faults",
 ];
 type Suites = BTreeMap<(String, Option<String>), BTreeSet<String>>;
 
@@ -77,8 +78,11 @@ fn matrix(name: &str, input: &str) -> Result<Suites, String> {
     if enabled("execution") && (!enabled("submission") || !enabled("fills") || !enabled("cancel")) {
         return Err("execution requires submission, fill and cancellation checks".into());
     }
-    if enabled("submission") && name != "mock-exchange" && !enabled("recovery") {
-        return Err("submission requires recovery evidence".into());
+    if enabled("submission")
+        && name != "mock-exchange"
+        && (!enabled("recovery") || !enabled("faults"))
+    {
+        return Err("submission requires recovery and write-fault evidence".into());
     }
     Ok(suites)
 }
@@ -181,6 +185,7 @@ mod tests {
             cancel = false
             execution = false
             recovery = "lib:reconcile"
+            faults = "lib:write_faults"
         "#;
         assert!(matrix("fixture", input).is_ok());
         assert!(matrix("fixture", &input.replace("spot = false", "")).is_err());
@@ -190,6 +195,7 @@ mod tests {
         )
         .is_err());
         assert!(matrix("fixture", &input.replace("bot:", "bad:")).is_err());
+        assert!(matrix("fixture", &input.replace("\"lib:write_faults\"", "false")).is_err());
         let enabled = input
             .replace("execution = false", "execution = \"lib:ioc\"")
             .replace("cancel = false", "cancel = \"lib:cancel\"");

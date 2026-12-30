@@ -4,7 +4,7 @@ use ::audit::*;
 use domain::model::Direction;
 use domain::trace::{AccountSource, ReconState};
 use domain::Decimal;
-use exchange_port::ExchangeError;
+use exchange_port::{ExchangeError, WriteError};
 use safety::{ExposureSnapshot, ExposureStatus, RuntimeState};
 use std::collections::BTreeMap;
 
@@ -98,16 +98,15 @@ impl<'a> Order<'a> {
             at,
         );
     }
-    pub fn failed(self, rec: &Recorder, at: i64, error: &ExchangeError) {
+    pub fn failed(self, rec: &Recorder, at: i64, error: &WriteError) {
         let outcome = match error {
-            ExchangeError::InvalidOrder { .. }
-            | ExchangeError::InsufficientMargin { .. }
-            | ExchangeError::MalformedInput { .. }
-            | ExchangeError::Http4xx { .. } => OrderOutcomeKind::Rejected,
-            _ => OrderOutcomeKind::Ambiguous,
+            WriteError::Refused(_) => OrderOutcomeKind::Rejected,
+            WriteError::Unknown(_) => OrderOutcomeKind::Ambiguous,
         };
-        self.outcome(rec, at, outcome, Some(error));
-        self.emit(rec, classified("execute_ioc", error), at);
+        // An unknown outcome is always recorded as non-retryable.
+        let error = error.clone().into_exchange_error();
+        self.outcome(rec, at, outcome, Some(&error));
+        self.emit(rec, classified("execute_ioc", &error), at);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn filled(

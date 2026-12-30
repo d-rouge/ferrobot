@@ -3083,7 +3083,7 @@ mod qualification_mocks {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use exchange_port::ExchangeError;
+    use exchange_port::{ExchangeError, WriteError};
     use roboperp_bot::qualification::{
         cleanup_run, qualify, run_exchange_entry, Clock, ExchangeEntry, QualificationCheckpoint,
         QualificationOutcomeKind, QualificationPersistence, QualificationReport,
@@ -3384,7 +3384,7 @@ mod qualification_mocks {
             quantity: Decimal,
             reduce_only: bool,
             client_order_id: ClientOrderId,
-        ) -> Result<domain::model::Fill, ExchangeError> {
+        ) -> Result<domain::model::Fill, WriteError> {
             if let Some(exchange) = &self.execution {
                 let fill = exchange
                     .execute_ioc(
@@ -3407,9 +3407,7 @@ mod qualification_mocks {
                     state.position -= fill.quantity;
                 }
                 if !reduce_only && state.ambiguous_entry {
-                    return Err(ExchangeError::Ambiguous {
-                        message: "private-lost-reply".into(),
-                    });
+                    return Err(WriteError::unknown("private-lost-reply"));
                 }
                 return Ok(fill);
             }
@@ -3475,9 +3473,7 @@ mod qualification_mocks {
             }
             if (!reduce_only && state.ambiguous_entry) || (reduce_only && state.ambiguous_reduction)
             {
-                return Err(ExchangeError::Ambiguous {
-                    message: "simulated lost acknowledgement".into(),
-                });
+                return Err(WriteError::unknown("simulated lost acknowledgement"));
             }
             Ok(fill)
         }
@@ -3557,14 +3553,14 @@ mod qualification_mocks {
             request: domain::model::ProtectionRequest,
             _size_decimals: u8,
             trade_id: &str,
-        ) -> Result<domain::model::ProtectionOrderIds, ExchangeError> {
+        ) -> Result<domain::model::ProtectionOrderIds, WriteError> {
             let mut state = self.state.lock().unwrap();
             state.mutations.push(format!("protect:{trade_id}"));
             state.log.record("place_protection");
             if state.reject_protection {
-                return Err(ExchangeError::InvalidOrder {
+                return Err(WriteError::Refused(ExchangeError::InvalidOrder {
                     message: "protection was rejected".into(),
-                });
+                }));
             }
             let stop_id = request.stop.client_order_id.unwrap();
             let target = request

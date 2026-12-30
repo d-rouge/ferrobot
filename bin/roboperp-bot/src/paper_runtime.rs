@@ -17,7 +17,7 @@ use domain::model::{
 use domain::quantity::quantity_tolerance;
 use domain::trace::{CandleSnapshot, MarketId, Mode, PriceSource, Timeframe};
 use domain::Decimal;
-use exchange_port::ExecutionClient;
+use exchange_port::{ExchangeError, ExecutionClient, WriteError};
 use journal::{EventType, ExitReason, JournalEvent, OpenPosition, SettledFunding};
 use paper_venue::{
     Candle, FillError, FundingEntry, LedgerPosition, PaperAccountBasis, PaperConfig,
@@ -2182,7 +2182,10 @@ impl PaperRuntime {
             .await
             .inspect_err(|error| {
                 if let Some(rec) = &self.audit {
-                    rec.failure("place_protection_orders", error)
+                    rec.failure(
+                        "place_protection_orders",
+                        &error.clone().into_exchange_error(),
+                    )
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -2626,7 +2629,7 @@ impl PaperRuntime {
             Ok(outcome) => outcome,
             Err(error) => {
                 if let Some(rec) = &self.audit {
-                    order.failed(rec, observed_at_ms, &error);
+                    order.failed(rec, observed_at_ms, &paper_exit_failure(&error));
                 }
                 self.lock().inner.pending_action = false;
                 return Err(error.to_string());
@@ -3371,7 +3374,7 @@ impl PaperRuntime {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         if let Some(rec) = &self.audit {
-                            order.failed(rec, observed_at_ms, &error);
+                            order.failed(rec, observed_at_ms, &paper_exit_failure(&error));
                         }
                         self.lock().inner.pending_action = false;
                         return Err(error.to_string());
@@ -4042,6 +4045,15 @@ fn build_exit_event(
 #[allow(dead_code)]
 fn _assert_serializable(_: &PaperExitOutcome, _: &CandleSnapshot, _: &MarketId, _: &PriceSource) {
     let _ = Timeframe("5m".to_string());
+}
+
+/// A simulated exit either applied nothing or awaits journal accounting,
+/// which the venue reports as `Ambiguous`.
+fn paper_exit_failure(error: &ExchangeError) -> WriteError {
+    match error {
+        ExchangeError::Ambiguous { .. } => WriteError::Unknown(error.clone()),
+        _ => WriteError::Refused(error.clone()),
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use super::*;
+use domain::model::LinkState;
 
 pub(super) struct Spot {
     pub(super) pair: Pair,
@@ -294,7 +295,12 @@ impl Provider for HyperliquidAdapter {
                     Symbol::new(format!("{}-PERP", self.market), self.network(), "perp")
                 }),
             account: self.connection.account().to_string(),
-            websocket_connected: health.state == ConnectionState::Connected,
+            link: match health.state {
+                ConnectionState::Connected => LinkState::Live,
+                ConnectionState::Disconnected if health.connects == 0 => LinkState::Connecting,
+                ConnectionState::Disconnected => LinkState::Degraded,
+            },
+            last_failure: health.last_error_class,
             reconnects: health.reconnects,
             http_fallbacks: health.http_fallbacks,
             mode: if self.paper.is_some() {

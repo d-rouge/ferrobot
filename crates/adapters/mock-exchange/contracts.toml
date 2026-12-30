@@ -9,3 +9,4 @@ protection = "lib:tests::passes_the_shared_contract_suite"
 cancel = "lib:tests::emergency_stop_clears_every_symbol_when_unscoped"
 execution = "lib:tests::passes_the_shared_contract_suite"
 recovery = false
+faults = false

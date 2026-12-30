@@ -18,7 +18,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use domain::model::{ClientOrderId, Direction, MarketQuote, Symbol, Timestamp};
 use domain::Decimal;
-use exchange_port::{ExecutionClient, MarketDataStream, Provider};
+use exchange_port::{ExchangeError, ExecutionClient, MarketDataStream, Provider, WriteError};
+mod faults;
 mod provider;
 use hyperliquid::{
     ConnectionConfig, Endpoints, HyperliquidAdapter, HyperliquidConnection, MarketDataState,
@@ -65,6 +66,8 @@ struct MockState {
     post_error: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     funding_updates: std::sync::Mutex<Value>,
     http_status: AtomicU64,
+    /// Drop every new connection without an answer.
+    offline: std::sync::atomic::AtomicBool,
     flood_bbo: std::sync::Mutex<usize>,
     http_requests: AtomicU64,
     batch: std::sync::OnceLock<tokio::sync::Barrier>,
@@ -131,6 +134,7 @@ impl MockServer {
             post_error: std::sync::Mutex::new(None),
             funding_updates: std::sync::Mutex::new(json!([])),
             http_status: AtomicU64::new(200),
+            offline: Default::default(),
             flood_bbo: std::sync::Mutex::new(0),
             http_requests: AtomicU64::new(0),
             batch: Default::default(),
@@ -296,6 +300,9 @@ async fn handle_connection(
     state: Arc<MockState>,
     reject_websocket: bool,
 ) -> std::io::Result<()> {
+    if state.offline.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let head = read_http_head(&mut socket).await?;
     let path = head
         .lines()
@@ -887,6 +894,10 @@ async fn handle_http(socket: &mut TcpStream, head: &str, state: &MockState) -> s
         state.peak.fetch_max(active, Ordering::SeqCst);
         batch.wait().await;
         state.active.fetch_sub(1, Ordering::SeqCst);
+    }
+    if path.ends_with("/exchange") {
+        let post = json!({ "request": { "type": "action", "payload": request } });
+        state.posts.lock().await.push(post);
     }
     let status = state.http_status.load(Ordering::SeqCst);
     if status != 200 {
@@ -2011,7 +2022,7 @@ async fn agent_for_another_account_is_rejected_before_writing() {
         .expect_err("an agent for another account must not trade");
     assert!(matches!(
         error,
-        exchange_port::ExchangeError::MalformedInput { .. }
+        WriteError::Refused(ExchangeError::MalformedInput { .. })
     ));
     let posts = server.state.posts.lock().await;
     assert!(
@@ -2439,7 +2450,7 @@ async fn partial_protection_responses_are_not_reported_as_success() {
         symbol: &Symbol,
         stop: Decimal,
         target: Decimal,
-    ) -> Result<(), exchange_port::ExchangeError> {
+    ) -> Result<(), WriteError> {
         adapter
             .place_protection(
                 symbol,
@@ -2476,7 +2487,7 @@ async fn partial_protection_responses_are_not_reported_as_success() {
             "{error}"
         );
         assert!(
-            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            matches!(error, WriteError::Unknown(_)),
             "a leg may be live: {error:?}"
         );
     }
@@ -2490,7 +2501,7 @@ async fn partial_protection_responses_are_not_reported_as_success() {
         .await;
     assert!(matches!(
         run(&adapter, &symbol, stop, target).await,
-        Err(exchange_port::ExchangeError::InvalidOrder { .. })
+        Err(WriteError::Refused(ExchangeError::InvalidOrder { .. }))
     ));
 
     server
@@ -2543,10 +2554,7 @@ async fn ambiguous_action_timeout_is_not_retried_over_http() {
         )
         .await
         .expect_err("a lost action reply is ambiguous");
-    assert!(
-        matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, WriteError::Unknown(_)), "{error}");
 
     let action_posts = server
         .state
@@ -3031,6 +3039,41 @@ async fn duplicate_fill_pages_are_rejected_as_truncated() {
 }
 
 #[tokio::test]
+async fn venue_history_pages_funding_and_flags_an_uncovered_range() {
+    let server = MockServer::start(false).await;
+    let adapter = btc_adapter(&server);
+    let anchor = adapter.venue_history("opaque".into(), None).await.unwrap();
+    let end = anchor.end.at_ms as u64;
+    let previous = domain::model::VenueBoundary {
+        at_ms: anchor.end.at_ms - 1000,
+        ..anchor.end
+    };
+    let row = |time: u64, coin: &str| {
+        json!({"time": time, "hash": "0x0", "delta": {
+            "type": "funding", "coin": coin, "usdc": "-1.0", "szi": "1.0", "fundingRate": "0.0001"
+        }})
+    };
+    let read = |rows: Vec<Value>| {
+        server.set_funding_updates(json!(rows));
+        adapter.venue_history("opaque".into(), Some(previous.clone()))
+    };
+    let paged = (0..700)
+        .map(|index| row(end - 700 + index, "BTC"))
+        .collect();
+    let history = read(paged).await.unwrap();
+    assert_eq!(history.funding.len(), 700);
+    assert_eq!(history.funding_pages, 2);
+
+    // The fills stay usable, but funding coverage must not be claimed.
+    let stuck = (0..600)
+        .map(|index| row(end, &format!("COIN{index}")))
+        .collect();
+    let history = read(stuck).await.unwrap();
+    assert_eq!(history.funding_pages, 0);
+    assert!(history.funding.is_empty());
+}
+
+#[tokio::test]
 async fn reconnect_during_a_write_is_ambiguous_and_not_retried() {
     let server = MockServer::start(false).await;
     server.set_hang_action(true);
@@ -3359,9 +3402,7 @@ fn btc_adapter(server: &MockServer) -> HyperliquidAdapter {
     .expect("adapter")
 }
 
-async fn try_ioc(
-    adapter: &HyperliquidAdapter,
-) -> Result<domain::model::Fill, exchange_port::ExchangeError> {
+async fn try_ioc(adapter: &HyperliquidAdapter) -> Result<domain::model::Fill, WriteError> {
     adapter
         .execute_ioc(
             &Symbol::from("BTC"),
@@ -3384,14 +3425,17 @@ async fn socket_status_lines_keep_writes_ambiguous_and_reads_recoverable() {
         server.set_post_error(Some(("action", payload)));
         let error = try_ioc(&adapter).await.expect_err("the write failed");
         assert!(
-            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            matches!(error, WriteError::Unknown(_)),
             "{payload}: {error:?}"
         );
     }
     server.set_post_error(Some(("action", "422 Unprocessable Entity: bad order")));
     let error = try_ioc(&adapter).await.expect_err("the write was refused");
     assert!(
-        matches!(error, exchange_port::ExchangeError::InvalidOrder { .. }),
+        matches!(
+            error,
+            WriteError::Refused(ExchangeError::InvalidOrder { .. })
+        ),
         "{error:?}"
     );
 
@@ -3435,7 +3479,7 @@ async fn unclear_ioc_replies_require_reconciliation() {
         server.set_order_status_override(Some(reply.clone())).await;
         let error = try_ioc(&adapter).await.expect_err("no definitive fill");
         assert!(
-            matches!(error, exchange_port::ExchangeError::Ambiguous { .. }),
+            matches!(error, WriteError::Unknown(_)),
             "{reply}: {error:?}"
         );
     }

@@ -213,15 +213,19 @@ fn run_regen() -> ExitCode {
 fn run_ci() -> ExitCode {
     let mut failed = false;
 
-    let steps: Vec<(&str, Vec<&str>)> = vec![
-        ("cargo fmt --all --check", vec!["fmt", "--all", "--check"]),
-        (
-            "cargo clippy --workspace --all-targets",
-            vec!["clippy", "--workspace", "--all-targets"],
-        ),
-        ("cargo test --workspace", vec!["test", "--workspace"]),
+    let excluded = unsupported_packages(std::env::consts::OS);
+    let mut steps = vec![
+        vec!["fmt", "--all", "--check"],
+        vec!["clippy", "--workspace", "--all-targets"],
+        vec!["test", "--workspace"],
     ];
-    for (label, argv) in steps {
+    for step in steps.iter_mut().skip(1) {
+        for package in excluded {
+            step.extend(["--exclude", package]);
+        }
+    }
+    for argv in steps {
+        let label = format!("cargo {}", argv.join(" "));
         println!("==> {label}");
         match Command::new("cargo").args(argv).status() {
             Ok(status) if status.success() => {}
@@ -270,9 +274,26 @@ fn run_ci() -> ExitCode {
     if failed {
         eprintln!("ci: FAILED");
         ExitCode::FAILURE
-    } else {
+    } else if excluded.is_empty() {
         println!("ci: OK");
         ExitCode::SUCCESS
+    } else {
+        println!(
+            "ci: PARTIAL, every check that ran passed. NOT CHECKED on {}: {} (Linux only, run on Linux before merging)",
+            std::env::consts::OS,
+            excluded.join(", ")
+        );
+        ExitCode::SUCCESS
+    }
+}
+
+/// Workspace packages that cannot be compiled on `os`. They are excluded from
+/// a local run and reported as unchecked, never as passed.
+fn unsupported_packages(os: &str) -> &'static [&'static str] {
+    if os == "linux" {
+        &[]
+    } else {
+        &["roboperp-mcp"]
     }
 }
 
@@ -461,6 +482,12 @@ fn build_report(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_linux_checks_the_whole_workspace() {
+        assert!(unsupported_packages("linux").is_empty());
+        assert_eq!(unsupported_packages("macos"), ["roboperp-mcp"]);
+    }
 
     #[test]
     fn fixture_manifest_detects_valid_missing_and_corrupted_files() {

@@ -12,7 +12,7 @@ use domain::{
     },
     Decimal,
 };
-use exchange_port::{ExchangeError, ExecutionClient};
+use exchange_port::{ExchangeError, ExecutionClient, WriteError};
 use lighter::{
     account::ReadToken,
     execution::{ProtectionSupervision, TestnetExecution},
@@ -191,15 +191,17 @@ impl QualificationVenue for TestnetRuntime {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<domain::model::Fill, ExchangeError> {
-        self.check(symbol)?;
+    ) -> Result<domain::model::Fill, WriteError> {
+        self.check(symbol).map_err(WriteError::Refused)?;
         let (_, at) = self
             .last
             .lock()
             .await
             .take()
             .filter(|(book, _)| book == quote)
-            .ok_or_else(|| invalid("missing or superseded Lighter execution quote"))?;
+            .ok_or_else(|| {
+                WriteError::Refused(invalid("missing or superseded Lighter execution quote"))
+            })?;
         self.client
             .execute_observed_ioc(
                 symbol,
@@ -246,9 +248,12 @@ impl QualificationVenue for TestnetRuntime {
         mut request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
+    ) -> Result<ProtectionOrderIds, WriteError> {
         for leg in std::iter::once(&mut request.stop).chain(request.target.iter_mut()) {
-            leg.price = self.client.trigger_price(symbol, direction, leg.price)?;
+            leg.price = self
+                .client
+                .trigger_price(symbol, direction, leg.price)
+                .map_err(WriteError::Refused)?;
         }
         self.client
             .place_protection_orders(

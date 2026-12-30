@@ -10,7 +10,7 @@ use domain::model::{
 };
 use domain::quantity::quantity_tolerance;
 use domain::Decimal;
-use exchange_port::{ExchangeError, ExecutionClient};
+use exchange_port::{ExchangeError, ExecutionClient, WriteError};
 use hyperliquid::HyperliquidAdapter;
 use safety::RuntimeState;
 
@@ -155,7 +155,7 @@ pub trait ProtectionVenue: Send + Sync {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError>;
+    ) -> Result<ProtectionOrderIds, WriteError>;
 }
 
 #[async_trait]
@@ -193,7 +193,7 @@ impl ProtectionVenue for HyperliquidAdapter {
         request: ProtectionRequest,
         size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
+    ) -> Result<ProtectionOrderIds, WriteError> {
         <Self as ExecutionClient>::place_protection_orders(
             self,
             symbol,
@@ -508,15 +508,15 @@ mod tests {
             request: ProtectionRequest,
             _: u8,
             _: &str,
-        ) -> Result<ProtectionOrderIds, ExchangeError> {
+        ) -> Result<ProtectionOrderIds, WriteError> {
             let mut state = self.state.lock().unwrap();
             assert!(state.0.iter().any(|order| order.client_order_id.0 == "old"));
             assert!(request.target.is_none());
             state.1 += 1;
             if self.fault == ReplacementFault::Rejected {
-                return Err(ExchangeError::InvalidOrder {
+                return Err(WriteError::Refused(ExchangeError::InvalidOrder {
                     message: "replacement rejected".into(),
-                });
+                }));
             }
             let id = request.stop.client_order_id.unwrap();
             let trigger = if self.fault == ReplacementFault::IncorrectTrigger {
@@ -526,9 +526,7 @@ mod tests {
             };
             state.0.push(protective_order(&id.0, trigger));
             if self.fault == ReplacementFault::PlacementReplyLost {
-                return Err(ExchangeError::Ambiguous {
-                    message: "placement reply lost".into(),
-                });
+                return Err(WriteError::unknown("placement reply lost"));
             }
             Ok(ProtectionOrderIds {
                 stop: id,

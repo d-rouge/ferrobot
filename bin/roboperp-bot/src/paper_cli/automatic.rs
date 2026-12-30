@@ -314,7 +314,12 @@ pub(super) async fn run(
                 }
                 let Some((book, time)) = feed.latest_quote()? else {
                     if connected {
-                        emit(json!({"event":format!("{name}_book_unavailable")}))?;
+                        let details = feed.details();
+                        emit(json!({
+                            "event":format!("{name}_book_unavailable"),
+                            "state":details.link,
+                            "reason":details.last_failure,
+                        }))?;
                         connected = false;
                     }
                     continue;

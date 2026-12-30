@@ -19,7 +19,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use domain::{model::*, Decimal};
-use exchange_port::ExecutionClient;
+use exchange_port::{ExecutionClient, WriteError};
 use portfolio::Portfolio;
 use secrecy::SecretString;
 use tokio::sync::Mutex;
@@ -38,7 +38,7 @@ pub enum ProtectionSupervision {
 #[async_trait]
 pub trait SubmissionJournal: Send {
     fn pending(&self) -> Option<&SubmissionRecord>;
-    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, Error>;
+    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, WriteError>;
     fn reconcile(&mut self, view: &AccountView) -> Result<bool, Error>;
     /// Release a pending reservation only with proof that its nonce was never
     /// accepted and no matching order or fill exists in complete history.
@@ -68,6 +68,11 @@ fn unknown() -> Error {
     Error::Ambiguous {
         message: "Lighter order evidence incomplete or conflicting, reconcile before retry".into(),
     }
+}
+
+/// The transaction was submitted and its effect cannot be proven either way.
+fn unsettled<E>(_: E) -> WriteError {
+    WriteError::Unknown(unknown())
 }
 
 fn overflow() -> Error {
@@ -129,18 +134,16 @@ impl Session {
         }
         self.journal.reconcile(view)
     }
-    async fn send(&mut self, tx: SignedTransaction) -> Result<AccountView, Error> {
+    async fn send(&mut self, tx: SignedTransaction) -> Result<AccountView, WriteError> {
         match self.journal.submit(tx).await? {
             Submission::Rejected { .. } => {
-                return Err(Error::InvalidOrder {
-                    message: "Lighter rejected transaction".into(),
-                })
+                return Err(WriteError::Refused(invalid("Lighter rejected transaction")))
             }
             Submission::Acknowledged => {}
         }
-        let view = self.view().await.map_err(|_| unknown())?;
-        if !self.settle(&view).map_err(|_| unknown())? {
-            return Err(unknown());
+        let view = self.view().await.map_err(unsettled)?;
+        if !self.settle(&view).map_err(unsettled)? {
+            return Err(unsettled(()));
         }
         Ok(view)
     }
@@ -160,7 +163,10 @@ impl Session {
                 .sign_cancel_market(market, view, expiry()?, &self.key)?,
         };
         let record = tx.record().clone();
-        let after = self.send(tx).await?;
+        let after = self
+            .send(tx)
+            .await
+            .map_err(WriteError::into_exchange_error)?;
         match record.management_outcome(&after).map_err(|_| unknown())? {
             Some(ManagementOutcome::Canceled { .. }) => Ok(after),
             Some(ManagementOutcome::MarketTerminal(rows)) if rows.iter().all(|r| r.canceled) => {
@@ -395,7 +401,7 @@ impl ExecutionClient for TestnetExecution {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, Error> {
+    ) -> Result<Fill, WriteError> {
         self.submit_ioc(
             symbol,
             direction,
@@ -534,7 +540,63 @@ impl ExecutionClient for TestnetExecution {
         request: ProtectionRequest,
         size_decimals: u8,
         _trade_id: &str,
-    ) -> Result<ProtectionOrderIds, Error> {
+    ) -> Result<ProtectionOrderIds, WriteError> {
+        let mut session = self.session.lock().await;
+        let ProtectionLegs {
+            ids,
+            view,
+            stop,
+            target,
+        } = self
+            .protection_legs(
+                &mut session,
+                symbol,
+                direction,
+                quantity,
+                request,
+                size_decimals,
+            )
+            .await
+            .map_err(WriteError::Refused)?;
+        let (stop_record, after) = self.place_leg(&mut session, &view, &stop).await?;
+        if !signing::verify_protection(&after, &stop_record, None).map_err(unsettled)? {
+            return Err(unsettled(()));
+        }
+        if let Some(target) = target {
+            // The stop is live from here on, so no failure is a clean refusal.
+            let (target_record, after) = self
+                .place_leg(&mut session, &after, &target)
+                .await
+                .map_err(unsettled)?;
+            if !signing::verify_protection(&after, &stop_record, Some(&target_record))
+                .map_err(unsettled)?
+            {
+                return Err(unsettled(()));
+            }
+        }
+        Ok(ids)
+    }
+}
+
+/// Validated protective legs and the account view they were checked against.
+struct ProtectionLegs {
+    ids: ProtectionOrderIds,
+    view: AccountView,
+    stop: signing::Protection,
+    target: Option<signing::Protection>,
+}
+
+impl TestnetExecution {
+    /// Validate and price both legs. Nothing is submitted.
+    async fn protection_legs(
+        &self,
+        session: &mut Session,
+        symbol: &Symbol,
+        direction: Direction,
+        quantity: Decimal,
+        request: ProtectionRequest,
+        size_decimals: u8,
+    ) -> Result<ProtectionLegs, Error> {
         self.check(symbol)?;
         if size_decimals != self.market.info.size_decimals || quantity <= Decimal::ZERO {
             return Err(invalid("invalid protection size"));
@@ -553,7 +615,6 @@ impl ExecutionClient for TestnetExecution {
         if target_index == Some(stop_index) {
             return Err(invalid("duplicate protection client index"));
         }
-        let mut session = self.session.lock().await;
         let view = session.view().await?;
         let sell = direction == Direction::Long;
         if view
@@ -610,34 +671,25 @@ impl ExecutionClient for TestnetExecution {
                 .transpose()?;
             (stop, target)
         };
-        let (stop_record, after) = self.place_leg(&mut session, &view, &stop).await?;
-        if !signing::verify_protection(&after, &stop_record, None).map_err(|_| unknown())? {
-            return Err(unknown());
-        }
-        if let Some(target) = target {
-            let (target_record, after) = self
-                .place_leg(&mut session, &after, &target)
-                .await
-                .map_err(|_| unknown())?;
-            if !signing::verify_protection(&after, &stop_record, Some(&target_record))
-                .map_err(|_| unknown())?
-            {
-                return Err(unknown());
-            }
-        }
-        Ok(ids)
+        Ok(ProtectionLegs {
+            ids,
+            view,
+            stop,
+            target,
+        })
     }
-}
 
-impl TestnetExecution {
     async fn place_leg(
         &self,
         s: &mut Session,
         view: &AccountView,
         leg: &signing::Protection,
-    ) -> Result<(SubmissionRecord, AccountView), Error> {
-        s.prepare().await?;
-        let tx = s.signer.sign_protection(&self.market, view, leg, &s.key)?;
+    ) -> Result<(SubmissionRecord, AccountView), WriteError> {
+        s.prepare().await.map_err(WriteError::Refused)?;
+        let tx = s
+            .signer
+            .sign_protection(&self.market, view, leg, &s.key)
+            .map_err(WriteError::Refused)?;
         let record = tx.record().clone();
         let after = s.send(tx).await?;
         Ok((record, after))
@@ -775,6 +827,14 @@ impl TestnetExecution {
     }
 }
 
+type IocOrder<'a> = (
+    &'a Symbol,
+    Direction,
+    (&'a MarketQuote, Option<Timestamp>),
+    Decimal,
+    bool,
+);
+
 fn fresh(at: Timestamp, clock: u64) -> Result<(), Error> {
     if at.0 == 0
         || clock.saturating_sub(at.0) > 5000
@@ -849,7 +909,7 @@ impl TestnetExecution {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, Error> {
+    ) -> Result<Fill, WriteError> {
         self.submit_ioc(
             symbol,
             direction,
@@ -868,7 +928,34 @@ impl TestnetExecution {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, Error> {
+    ) -> Result<Fill, WriteError> {
+        let mut session = self.session.lock().await;
+        let order = (symbol, direction, (quote, at), quantity, reduce_only);
+        let (client_index, signed) = self
+            .signed_ioc(&mut session, order, &client_order_id)
+            .await
+            .map_err(WriteError::Refused)?;
+        let view = session.send(signed).await?;
+        let totals = evidence::aggregate(&view, client_order_id.clone(), Timestamp(0))
+            .map_err(unsettled)?
+            .ok_or_else(|| WriteError::Refused(invalid("IOC canceled without a fill")))?;
+        Ok(Fill {
+            order_id: evidence::order(&view, client_index).map_err(unsettled)?.id,
+            client_order_id: Some(client_order_id),
+            price: totals.price,
+            quantity: totals.quantity,
+            fee: Some(totals.fee),
+            realized_pnl: totals.realized_pnl,
+        })
+    }
+
+    /// Validate against fresh account evidence and sign. Nothing is submitted.
+    async fn signed_ioc(
+        &self,
+        session: &mut Session,
+        (symbol, direction, (quote, at), quantity, reduce_only): IocOrder<'_>,
+        client_order_id: &ClientOrderId,
+    ) -> Result<(u64, SignedTransaction), Error> {
         self.check(symbol)?;
         if let Some(at) = at {
             fresh(at, now()?)?;
@@ -883,9 +970,8 @@ impl TestnetExecution {
         if depth < quantity {
             return Err(invalid("insufficient protected depth"));
         }
-        let client_index = evidence::index(&client_order_id)?;
+        let client_index = evidence::index(client_order_id)?;
         let limit = self.limit_price(symbol, direction, quote)?;
-        let mut session = self.session.lock().await;
         let before = session.view().await?;
         if before
             .orders
@@ -914,21 +1000,8 @@ impl TestnetExecution {
             reduce_only,
             expires_at: expiry()?,
         };
-        let Session { signer, key, .. } = &mut *session;
+        let Session { signer, key, .. } = session;
         let signed = signer.sign_ioc(&self.market, &intent, key)?;
-        let view = session.send(signed).await?;
-        let totals = evidence::aggregate(&view, client_order_id.clone(), Timestamp(0))
-            .map_err(|_| unknown())?
-            .ok_or_else(|| Error::InvalidOrder {
-                message: "IOC canceled without a fill".into(),
-            })?;
-        Ok(Fill {
-            order_id: evidence::order(&view, client_index)?.id,
-            client_order_id: Some(client_order_id),
-            price: totals.price,
-            quantity: totals.quantity,
-            fee: Some(totals.fee),
-            realized_pnl: totals.realized_pnl,
-        })
+        Ok((client_index, signed))
     }
 }

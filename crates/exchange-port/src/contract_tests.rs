@@ -14,7 +14,7 @@ use domain::trace::Timeframe;
 use domain::Decimal;
 
 use crate::{Carry, Fees, Market, Mode, Provider};
-use crate::{ExchangeError, ExecutionClient, MarketDataStream};
+use crate::{ExecutionClient, MarketDataStream};
 
 /// A contract assertion failure, with a human-readable explanation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +48,7 @@ fn check(condition: bool, message: impl Into<String>) -> Result<(), ContractTest
     }
 }
 
-fn exchange_err(context: &str, error: ExchangeError) -> ContractTestError {
+fn exchange_err(context: &str, error: impl fmt::Display) -> ContractTestError {
     ContractTestError(format!("{context}: {error}"))
 }
 
@@ -733,6 +733,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ExchangeError;
     use domain::model::Fill;
 
     #[test]

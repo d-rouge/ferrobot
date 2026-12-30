@@ -654,7 +654,7 @@ the native execution client and qualify every supported operation.
 | Owner | Responsibility |
 | --- | --- |
 | `domain` and `exchange-port` | Normalized values, units, traits, error classes and reusable tests. Keep native JSON, signatures and endpoints in the adapter. |
-| `adapters/<broker>` | Decode wire data, bind account and market, manage connections, sign requests, track venue nonces, translate client IDs and report venue evidence. Return `Ambiguous` after an uncertain write. Never resubmit it blindly. |
+| `adapters/<broker>` | Decode wire data, bind account and market, manage connections, sign requests, track venue nonces, translate client IDs and report venue evidence. Return `WriteError::Unknown` after an uncertain order write. Never resubmit it blindly. |
 | `paper-venue` | Simulate fills, inventory and exits. Supply `PaperExecution` through the bot. |
 | `safety`, `risk-engine`, `strategies` | Decide whether to trade, sizing, protection requirements and safe recovery policy. |
 | `journal`, `capital` | Persist evidence, replay state and account for economic effects. An acknowledgement alone cannot create a fill. |
@@ -704,7 +704,7 @@ the model permits, document it and reject incompatible requests before writing.
 
 | Interface | Required methods | Acceptance criteria |
 | --- | --- | --- |
-| `Provider` | `details`, `execution` | Report provider, account, symbol including network/product, mode, socket status, reconnects and HTTP fallbacks. Route writes only to the selected client. |
+| `Provider` | `details`, `execution` | Report provider, account, symbol including network/product, mode, link state with the latest failure cause, reconnects and HTTP fallbacks. `Live` means that current data is available, not merely that a socket is open. Route writes only to the selected client. |
 | `Provider` | `pairs`, `select` | List active base/quote pairs, leverage cap and native protection support. Validate the complete symbol. Failed selection leaves the session unchanged; existing streams retain their symbol. |
 | `Provider` | `fees`, `carry` | Return account maker/taker fractions including rebates. Distinguish no carry, signed funding with interval, and overnight rate. Missing data is not zero. |
 | `Provider` | `quote`, `history` | Return a fresh, ordered two-sided book with executable depth and observation time. Return exactly the requested number of contiguous closed bars, oldest first, or an error. |
@@ -716,6 +716,14 @@ the model permits, document it and reject incompatible requests before writing.
 | `ExecutionClient` | `open_orders`, `place_protection_orders`, `protective_fills` | Return resting orders, place stop then target, verify both legs and track their fills. A partial acknowledgement is not successful protection. |
 | `ExecutionClient` | `funding_charges` | Return actual signed charges by settlement time, separate from the current indicative rate. Positive means paid. |
 | `ExecutionClient` | `cancel_order`, `cancel_by_client_order_ids`, `cancel_all_orders` | Respect venue ID, client IDs and symbol/account scope respectively. Verify residual orders and surface partial failures. |
+
+Order writes (`execute_ioc`, `place_protection_orders`, `Provider::trade`)
+return [`WriteError`](crates/exchange-port/src/write.rs). `Refused` states that
+nothing from the request can execute or rest. `Unknown` covers every failure
+after the request may have left the process, including a 5xx reply, and a
+partially placed protection. There is no conversion from `ExchangeError`, so
+each failure point must choose explicitly. Cancellations keep `ExchangeError`
+because repeating them is safe.
 
 `ExecutionClient::place_protection` provides the two-leg convenience wrapper
 over `place_protection_orders`. Implement the latter for a stop with an
@@ -741,6 +749,7 @@ are functions, **not automatically run for a new crate**. Call them from
 | Spot and perpetual execution | `run_provider_tests(&mut provider)` | Metadata, fees, carry and history using the fixture below. |
 | Single product | Session checks plus equivalent native tests for the supported fixture rows | Reject unsupported products explicitly. Do not invent listings. |
 | Order execution | `run_execution_contract(provider.execution(), &provider, symbol)` or `run_all_execution_tests(&client, symbol)` | Both write orders. Use a compatible isolated mock or map each scenario to a native test. |
+| Every adapter that submits orders | `run_write_fault_tests(&venue, &config)` | Mandatory `faults` entry in `contracts.toml`. Implement `FaultVenue` on the local venue: refusal, 5xx after the order was applied, lost reply, rate limit and outage. |
 | Each transport and live product | Adapter-specific tests in steps 3 and 4 | Record local fault tests separately from authorized testnet results. |
 
 The session check runs before subscriptions. It verifies account, symbol,

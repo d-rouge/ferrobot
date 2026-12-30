@@ -8,6 +8,7 @@
 //! loopback HTTP and WebSocket servers. No venue credentials or real orders
 //! are involved.
 use super::*;
+mod faults;
 use crate::{account::ReadToken, signing::Operation};
 use domain::model::{ClientOrderFill, ClientOrderId, Direction, MarketQuote, OrderId, Timestamp};
 use domain::Decimal;
@@ -56,6 +57,8 @@ struct FakeState {
     position: Decimal,
     orders: BTreeMap<u64, FakeOrder>,
     fills: BTreeMap<u64, FakeFill>,
+    /// Accept no new connection and drop the open ones.
+    offline: bool,
 }
 
 impl FakeState {
@@ -68,6 +71,7 @@ impl FakeState {
             position: Decimal::ZERO,
             orders: BTreeMap::new(),
             fills: BTreeMap::new(),
+            offline: false,
         }
     }
 
@@ -311,12 +315,16 @@ impl SubmissionJournal for FakeJournal {
         self.pending.as_ref()
     }
 
-    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, Error> {
+    async fn submit(&mut self, tx: SignedTransaction) -> Result<Submission, WriteError> {
         if self.pending.is_some() {
-            return Err(unknown());
+            return Err(WriteError::Refused(unknown()));
         }
         let record = tx.record().clone();
-        self.state.lock().unwrap().apply(&record)?;
+        self.state
+            .lock()
+            .unwrap()
+            .apply(&record)
+            .map_err(WriteError::Refused)?;
         self.pending = Some(record);
         Ok(Submission::Acknowledged)
     }
@@ -338,6 +346,9 @@ impl SubmissionJournal for FakeJournal {
 }
 
 async fn serve_http(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
+    if state.lock().unwrap().offline {
+        return;
+    }
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     if reader.read_line(&mut request).await.is_err() {
@@ -373,6 +384,9 @@ async fn serve_http(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
 }
 
 async fn serve_ws(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
+    if state.lock().unwrap().offline {
+        return;
+    }
     let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
@@ -394,7 +408,17 @@ async fn serve_ws(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             return;
         }
     }
-    while let Some(Ok(message)) = socket.next().await {
+    loop {
+        let message = tokio::select! {
+            message = socket.next() => message,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                if state.lock().unwrap().offline {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else { return };
         match message {
             Message::Text(text) if text.contains("\"ping\"") => {
                 let _ = socket.send(Message::text(r#"{"type":"pong"}"#)).await;
@@ -452,12 +476,11 @@ fn contract_quote() -> MarketQuote {
     }
 }
 
-#[tokio::test]
-async fn offline_execution_contract_covers_ioc_protection_cancellation_and_position_sync() {
-    let state = Arc::new(Mutex::new(FakeState::new()));
-    let (rest, stream) = fake_venue(state.clone()).await;
-    let market = contract_market();
-    let symbol = market.pair.symbol.clone();
+fn contract_client(
+    journal: Box<dyn SubmissionJournal>,
+    rest: String,
+    stream: String,
+) -> TestnetExecution {
     let key = df_lighter_core::utils::sign::SecretKey::generate().unwrap();
     let signer = TestnetSigner::new(ACCOUNT, 4, &key.public_key().to_hex()).unwrap();
     let token = ReadToken::new(
@@ -465,22 +488,30 @@ async fn offline_execution_contract_covers_ioc_protection_cancellation_and_posit
         Timestamp(now().unwrap() + 120_000),
     )
     .unwrap();
-    let journal = FakeJournal {
-        state: state.clone(),
-        pending: None,
-    };
-    let client = TestnetExecution::with_urls(
-        market,
+    TestnetExecution::with_urls(
+        contract_market(),
         signer,
         SecretString::new(key.to_hex().as_str().to_owned()),
         token,
-        Box::new(journal),
+        journal,
         10,
         120_000,
         rest,
         stream,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn offline_execution_contract_covers_ioc_protection_cancellation_and_position_sync() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    let (rest, stream) = fake_venue(state.clone()).await;
+    let journal = FakeJournal {
+        state: state.clone(),
+        pending: None,
+    };
+    let symbol = contract_market().pair.symbol;
+    let client = contract_client(Box::new(journal), rest, stream);
 
     let account = client.get_account_state().await.unwrap();
     assert!(account.equity > Decimal::ZERO);

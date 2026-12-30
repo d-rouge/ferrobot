@@ -166,7 +166,7 @@ async fn provider_v1_contract_and_incomplete_history() {
             .await
             .is_err());
     }
-    assert!(provider.details().websocket_connected);
+    assert_eq!(provider.details().link, domain::model::LinkState::Live);
     assert_eq!(server.http_requests(), 0);
 }
 
@@ -565,7 +565,7 @@ async fn impossible_fill_quantities_require_reconciliation() {
             assert_eq!(result.unwrap().fill.quantity, Decimal::new(5, 3));
         } else {
             assert!(
-                matches!(result, Err(exchange_port::ExchangeError::Ambiguous { .. })),
+                matches!(result, Err(exchange_port::WriteError::Unknown(_))),
                 "{filled}: {result:?}"
             );
         }

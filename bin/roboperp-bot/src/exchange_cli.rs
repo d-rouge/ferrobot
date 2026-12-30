@@ -701,8 +701,8 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         let mut server = spawn_controller_server(&listen, controller.clone())?;
         eprintln!("controller HTTP listening on {}", server.local_url());
         eprintln!(
-            "hyperliquid websocket connected: {}",
-            adapter.details().websocket_connected
+            "hyperliquid connection: {:?}",
+            adapter.details().link
         );
         // Independent, cancellable read path. Never wait for history on a
         // protection, reduction or shutdown path.

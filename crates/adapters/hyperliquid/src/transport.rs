@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
-use exchange_port::ExchangeError;
+use exchange_port::{ExchangeError, WriteError};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +154,36 @@ impl TransportError {
 
     fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout { .. })
+    }
+
+    /// Classify a failed `send_action`. Only failures that prove the action was
+    /// never queued, or that the venue refused it, are definitive.
+    pub fn into_write_error(self) -> WriteError {
+        let refused = match &self {
+            Self::NotConnected
+            | Self::Busy { .. }
+            | Self::Signing { .. }
+            | Self::Shutdown
+            | Self::Venue { .. } => true,
+            Self::Http { status, .. } => *status != 429 && (400..500).contains(status),
+            Self::Ambiguous { .. }
+            | Self::Disconnected
+            | Self::Timeout { .. }
+            | Self::Network { .. }
+            | Self::Malformed { .. } => false,
+        };
+        let cause = match self.into_exchange_error() {
+            // An order was refused, whatever words the venue used.
+            ExchangeError::Http4xx { message } if refused => {
+                ExchangeError::InvalidOrder { message }
+            }
+            cause => cause,
+        };
+        if refused {
+            WriteError::Refused(cause)
+        } else {
+            WriteError::Unknown(cause)
+        }
     }
 
     /// Map the transport failure onto the broker-agnostic error taxonomy.
@@ -312,6 +342,9 @@ pub struct ConnectionHealth {
     pub pending_requests: usize,
     pub last_error: Option<String>,
     pub last_error_class: Option<domain::model::ConnectionFailure>,
+    /// Distinct venue messages missing from the known-message table, oldest
+    /// first and bounded. They are classified as plain refusals.
+    pub unrecognized_errors: Vec<String>,
 }
 impl ConnectionHealth {
     pub fn snapshot(&self, as_of_ms: i64) -> domain::model::ConnectionSnapshot {
@@ -328,6 +361,7 @@ impl ConnectionHealth {
             throttled: self.throttled,
             pending_requests: self.pending_requests as u64,
             last_error: self.last_error_class,
+            unrecognized_errors: self.unrecognized_errors.len() as u64,
         }
     }
 }
@@ -344,6 +378,7 @@ struct Stats {
     throttled: AtomicU64,
     consecutive_timeouts: AtomicU64,
     last_error: Mutex<Option<(domain::model::ConnectionFailure, String)>>,
+    unrecognized_errors: Mutex<Vec<String>>,
 }
 
 struct Route {
@@ -612,7 +647,13 @@ impl HyperliquidConnection {
             pending_requests: lock(&self.inner.pending).len(),
             last_error_class: error.as_ref().map(|e| e.0),
             last_error: error.map(|e| e.1),
+            unrecognized_errors: lock(&self.inner.stats.unrecognized_errors).clone(),
         }
+    }
+
+    /// Remember a venue refusal whose wording is not in the known table.
+    pub(crate) fn note_venue_error(&self, message: &str) {
+        note_unrecognized(&self.inner, message);
     }
 
     /// Wait up to `timeout` for the socket to become ready.
@@ -650,7 +691,9 @@ impl HyperliquidConnection {
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
         let _ = self.inner.shutdown_tx.send(true);
-        fail_all_pending(&self.inner, TransportError::Shutdown);
+        // These requests were already queued, so the venue may have seen them.
+        // `Shutdown` is reserved for requests that were never sent.
+        fail_all_pending(&self.inner, TransportError::Disconnected);
         lock(&self.inner.routes).clear();
     }
 
@@ -1631,6 +1674,8 @@ fn on_disconnected(weak: &Weak<Inner>) {
         return;
     };
     inner.stats.disconnects.fetch_add(1, Ordering::Relaxed);
+    let cause = TransportError::Disconnected;
+    *lock(&inner.stats.last_error) = Some((cause.category(), cause.to_string()));
     set_state(&inner, ConnectionState::Disconnected);
     fail_all_pending(&inner, TransportError::Disconnected);
 }
@@ -1686,7 +1731,27 @@ fn fail_all_pending(inner: &Inner, error: TransportError) {
     }
 }
 
+fn note_unrecognized(inner: &Inner, message: &str) {
+    const MAX_KEPT: usize = 32;
+    let message = structured_venue_message(message);
+    if venue_reason(&message).is_some() {
+        return;
+    }
+    let message = summarize(&message);
+    let mut kept = lock(&inner.stats.unrecognized_errors);
+    if kept.len() < MAX_KEPT && !kept.contains(&message) {
+        kept.push(message);
+    }
+}
+
 fn record_failure(inner: &Inner, error: &TransportError) {
+    match error {
+        TransportError::Venue { message } => note_unrecognized(inner, message),
+        TransportError::Http { status, body } if (400..500).contains(status) && *status != 429 => {
+            note_unrecognized(inner, body);
+        }
+        _ => {}
+    }
     inner.stats.requests_failed.fetch_add(1, Ordering::Relaxed);
     *lock(&inner.stats.last_error) = Some((error.category(), error.to_string()));
 
@@ -1704,6 +1769,10 @@ fn record_failure(inner: &Inner, error: &TransportError) {
 }
 
 fn force_reconnect(inner: &Inner) {
+    // The current socket is condemned: a request queued on it could be dropped
+    // unsent and still look delivered. Mark it before signalling, so that a
+    // rebuilt socket can never be marked down by a late update.
+    set_state(inner, ConnectionState::Disconnected);
     let generation = *inner.force_tx.borrow();
     let _ = inner.force_tx.send(generation.saturating_add(1));
 }
@@ -1828,39 +1897,86 @@ fn structured_venue_message(message: &str) -> String {
     }
 }
 
-fn is_rate_limit_message(lower: &str) -> bool {
-    lower.contains("rate limit")
-        || lower.contains("rate-limit")
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|token| token == "429")
-        || lower.contains("too many requests")
-        || lower.contains("too many cumulative requests")
-        || lower.contains("request weight")
-        || lower.contains("place taker orders to free up")
+/// Venue messages with a known meaning, matched in order as lowercase
+/// fragments. Source: the "Error responses" and "Rate limits" pages of the
+/// Hyperliquid API documentation, plus messages observed on testnet. Add a row
+/// for each new message reported in [`ConnectionHealth::unrecognized_errors`].
+const VENUE_MESSAGES: &[(&str, VenueReason)] = &[
+    ("rate limit", VenueReason::RateLimit),
+    ("rate-limit", VenueReason::RateLimit),
+    ("too many requests", VenueReason::RateLimit),
+    ("too many cumulative requests", VenueReason::RateLimit),
+    ("request weight", VenueReason::RateLimit),
+    ("place taker orders to free up", VenueReason::RateLimit),
+    ("insufficient margin", VenueReason::Margin),
+    ("not enough margin", VenueReason::Margin),
+    ("margin is insufficient", VenueReason::Margin),
+    ("insufficient spot balance", VenueReason::Margin),
+    ("price must be divisible by tick size", VenueReason::Order),
+    ("order must have minimum value", VenueReason::Order),
+    (
+        "reduce only order would increase position",
+        VenueReason::Order,
+    ),
+    (
+        "post only order would have immediately matched",
+        VenueReason::Order,
+    ),
+    (
+        "could not immediately match against any resting orders",
+        VenueReason::Order,
+    ),
+    ("invalid tp/sl price", VenueReason::Order),
+    (
+        "no liquidity available for market order",
+        VenueReason::Order,
+    ),
+    ("order would increase open interest", VenueReason::Order),
+    (
+        "order rejected due to price more aggressive than oracle",
+        VenueReason::Order,
+    ),
+    ("order price too far from oracle", VenueReason::Order),
+    (
+        "order would cause position to exceed margin tier limit",
+        VenueReason::Order,
+    ),
+    (
+        "order was never placed, already canceled, or filled",
+        VenueReason::Order,
+    ),
+    ("order has invalid", VenueReason::Order),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VenueReason {
+    RateLimit,
+    Margin,
+    Order,
 }
 
+fn venue_reason(message: &str) -> Option<VenueReason> {
+    let lower = message.to_ascii_lowercase();
+    let is_status_429 = || {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == "429")
+    };
+    VENUE_MESSAGES
+        .iter()
+        .find(|(fragment, _)| lower.contains(fragment))
+        .map(|(_, reason)| *reason)
+        .or_else(|| is_status_429().then_some(VenueReason::RateLimit))
+}
+
+/// An unlisted message is a plain, fatal refusal. Its wording is not guessed.
 fn classify_venue(message: &str) -> ExchangeError {
     let message = structured_venue_message(message);
-    let lower = message.to_ascii_lowercase();
-    if is_rate_limit_message(&lower) {
-        ExchangeError::RateLimit { message }
-    } else if lower.contains("insufficient margin")
-        || lower.contains("not enough margin")
-        || lower.contains("margin is insufficient")
-    {
-        ExchangeError::InsufficientMargin { message }
-    } else if lower.contains("invalid")
-        || lower.contains("reject")
-        || lower.contains("cloid")
-        || lower.contains("order")
-        || lower.contains("price")
-        || lower.contains("size")
-        || lower.contains("asset")
-    {
-        ExchangeError::InvalidOrder { message }
-    } else {
-        ExchangeError::Http4xx { message }
+    match venue_reason(&message) {
+        Some(VenueReason::RateLimit) => ExchangeError::RateLimit { message },
+        Some(VenueReason::Margin) => ExchangeError::InsufficientMargin { message },
+        Some(VenueReason::Order) => ExchangeError::InvalidOrder { message },
+        None => ExchangeError::Http4xx { message },
     }
 }
 

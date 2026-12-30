@@ -21,7 +21,7 @@ use domain::trace::{
     AccountSource, CandleSnapshot, ExitPriceSource, MarketId, PriceSource, Timeframe, TimestampMs,
 };
 use domain::Decimal;
-use exchange_port::{ExchangeError, ExecutionClient};
+use exchange_port::{ExchangeError, ExecutionClient, WriteError};
 use journal::RiskAccounting;
 
 use crate::fill::{
@@ -907,6 +907,148 @@ impl exchange_port::PaperExecution for PaperVenue {
     }
 }
 
+impl PaperVenue {
+    async fn execute_ioc_inner(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quote: &MarketQuote,
+        quantity: Decimal,
+        reduce_only: bool,
+        client_order_id: ClientOrderId,
+    ) -> Result<Fill, ExchangeError> {
+        if let Some(minimum) = self.minimum_size.filter(|_| !reduce_only) {
+            let price = if direction == Direction::Long {
+                quote.ask
+            } else {
+                quote.bid
+            };
+            if quantity < minimum
+                || quantity.trunc_with_scale(self.config.size_decimals.into()) != quantity
+                || quantity
+                    .checked_mul(price)
+                    .is_none_or(|value| value < to_decimal(self.config.min_order_value_usd))
+            {
+                return Err(ExchangeError::InvalidOrder {
+                    message: "invalid paper entry size or notional".into(),
+                });
+            }
+        }
+        let fill_quote = self.to_fill_quote(quote, &symbol.market);
+        let quantity = quantity.as_f64();
+        let order_id = self
+            .alloc_order_id()
+            .map_err(|e| ExchangeError::InvalidOrder { message: e.0 })?;
+        let synthetic = fill::execute_ioc(
+            direction,
+            &fill_quote,
+            quantity,
+            self.slippage_rate(),
+            self.fee_rate(),
+            order_id,
+            client_order_id.0.clone(),
+        )
+        .map_err(|e| ExchangeError::InvalidOrder { message: e.0 })?;
+        let price = to_checked_decimal(synthetic.price, "paper entry price")?;
+        let filled_quantity = to_checked_decimal(synthetic.quantity, "paper entry quantity")?;
+        let fee = to_checked_decimal(synthetic.fee, "paper entry fee")?;
+        let notional = price
+            .checked_mul(filled_quantity)
+            .ok_or_else(paper_overflow)?;
+        let leverage = {
+            let state = self.lock();
+            state.leverage.unwrap_or(self.config.leverage).max(1.0)
+        };
+        let leverage = to_checked_decimal(leverage, "paper leverage")?;
+        let required_margin = notional.checked_div(leverage).ok_or_else(paper_overflow)?;
+        if !reduce_only {
+            let available = self.account_figures().await?.available_margin;
+            let required = required_margin
+                .checked_add(fee)
+                .ok_or_else(paper_overflow)?;
+            if required > available {
+                return Err(ExchangeError::InsufficientMargin {
+                    message: format!(
+                        "paper entry requires {required} margin and fees but only {available} is available"
+                    ),
+                });
+            }
+        }
+        let mut state = self.lock();
+        state.synthetic_fills.insert(order_id, synthetic.clone());
+        if reduce_only {
+            state.pending_entry = None;
+        } else {
+            state.pending_entry = Some(PendingEntry {
+                market: symbol.market.clone(),
+                direction,
+                quantity: synthetic.quantity,
+                reserved_notional: notional,
+                reserved_margin: required_margin,
+                reserved_fee: fee,
+            });
+        }
+
+        Ok(Fill {
+            order_id: synthetic.order_id,
+            client_order_id: Some(client_order_id),
+            price,
+            quantity: filled_quantity,
+            fee: Some(fee),
+            realized_pnl: None,
+        })
+    }
+}
+
+impl PaperVenue {
+    async fn place_protection_orders_inner(
+        &self,
+        symbol: &Symbol,
+        direction: Direction,
+        quantity: Decimal,
+        request: ProtectionRequest,
+        _size_decimals: u8,
+        trade_id: &str,
+    ) -> Result<ProtectionOrderIds, ExchangeError> {
+        let invalid = || ExchangeError::InvalidOrder {
+            message: "invalid paper protection request".to_string(),
+        };
+        if symbol.market != self.config.market
+            || quantity <= Decimal::ZERO
+            || request.stop.price <= Decimal::ZERO
+            || request.target.as_ref().is_some_and(|target| {
+                target.price <= Decimal::ZERO
+                    || match direction {
+                        Direction::Long => target.price <= request.stop.price,
+                        Direction::Short => target.price >= request.stop.price,
+                    }
+            })
+        {
+            return Err(invalid());
+        }
+        let ids = ProtectionOrderIds {
+            stop: request
+                .stop
+                .client_order_id
+                .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}:stop"))),
+            target: request.target.map(|target| {
+                target
+                    .client_order_id
+                    .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}:target")))
+            }),
+        };
+        if ids.stop.0.is_empty()
+            || ids
+                .target
+                .as_ref()
+                .is_some_and(|id| id.0.is_empty() || *id == ids.stop)
+        {
+            return Err(invalid());
+        }
+        Ok(ids)
+    }
+}
+
 #[async_trait]
 impl ExecutionClient for PaperVenue {
     fn broker_name(&self) -> &'static str {
@@ -1060,87 +1202,18 @@ impl ExecutionClient for PaperVenue {
         quantity: Decimal,
         reduce_only: bool,
         client_order_id: ClientOrderId,
-    ) -> Result<Fill, ExchangeError> {
-        if let Some(minimum) = self.minimum_size.filter(|_| !reduce_only) {
-            let price = if direction == Direction::Long {
-                quote.ask
-            } else {
-                quote.bid
-            };
-            if quantity < minimum
-                || quantity.trunc_with_scale(self.config.size_decimals.into()) != quantity
-                || quantity
-                    .checked_mul(price)
-                    .is_none_or(|value| value < to_decimal(self.config.min_order_value_usd))
-            {
-                return Err(ExchangeError::InvalidOrder {
-                    message: "invalid paper entry size or notional".into(),
-                });
-            }
-        }
-        let fill_quote = self.to_fill_quote(quote, &symbol.market);
-        let quantity = quantity.as_f64();
-        let order_id = self
-            .alloc_order_id()
-            .map_err(|e| ExchangeError::InvalidOrder { message: e.0 })?;
-        let synthetic = fill::execute_ioc(
+    ) -> Result<Fill, WriteError> {
+        // A simulated failure applies nothing, so it is always a refusal.
+        self.execute_ioc_inner(
+            symbol,
             direction,
-            &fill_quote,
+            quote,
             quantity,
-            self.slippage_rate(),
-            self.fee_rate(),
-            order_id,
-            client_order_id.0.clone(),
+            reduce_only,
+            client_order_id,
         )
-        .map_err(|e| ExchangeError::InvalidOrder { message: e.0 })?;
-        let price = to_checked_decimal(synthetic.price, "paper entry price")?;
-        let filled_quantity = to_checked_decimal(synthetic.quantity, "paper entry quantity")?;
-        let fee = to_checked_decimal(synthetic.fee, "paper entry fee")?;
-        let notional = price
-            .checked_mul(filled_quantity)
-            .ok_or_else(paper_overflow)?;
-        let leverage = {
-            let state = self.lock();
-            state.leverage.unwrap_or(self.config.leverage).max(1.0)
-        };
-        let leverage = to_checked_decimal(leverage, "paper leverage")?;
-        let required_margin = notional.checked_div(leverage).ok_or_else(paper_overflow)?;
-        if !reduce_only {
-            let available = self.account_figures().await?.available_margin;
-            let required = required_margin
-                .checked_add(fee)
-                .ok_or_else(paper_overflow)?;
-            if required > available {
-                return Err(ExchangeError::InsufficientMargin {
-                    message: format!(
-                        "paper entry requires {required} margin and fees but only {available} is available"
-                    ),
-                });
-            }
-        }
-        let mut state = self.lock();
-        state.synthetic_fills.insert(order_id, synthetic.clone());
-        if reduce_only {
-            state.pending_entry = None;
-        } else {
-            state.pending_entry = Some(PendingEntry {
-                market: symbol.market.clone(),
-                direction,
-                quantity: synthetic.quantity,
-                reserved_notional: notional,
-                reserved_margin: required_margin,
-                reserved_fee: fee,
-            });
-        }
-
-        Ok(Fill {
-            order_id: synthetic.order_id,
-            client_order_id: Some(client_order_id),
-            price,
-            quantity: filled_quantity,
-            fee: Some(fee),
-            realized_pnl: None,
-        })
+        .await
+        .map_err(WriteError::Refused)
     }
 
     async fn order_fills(
@@ -1275,43 +1348,18 @@ impl ExecutionClient for PaperVenue {
         request: ProtectionRequest,
         _size_decimals: u8,
         trade_id: &str,
-    ) -> Result<ProtectionOrderIds, ExchangeError> {
-        let invalid = || ExchangeError::InvalidOrder {
-            message: "invalid paper protection request".to_string(),
-        };
-        if symbol.market != self.config.market
-            || quantity <= Decimal::ZERO
-            || request.stop.price <= Decimal::ZERO
-            || request.target.as_ref().is_some_and(|target| {
-                target.price <= Decimal::ZERO
-                    || match direction {
-                        Direction::Long => target.price <= request.stop.price,
-                        Direction::Short => target.price >= request.stop.price,
-                    }
-            })
-        {
-            return Err(invalid());
-        }
-        let ids = ProtectionOrderIds {
-            stop: request
-                .stop
-                .client_order_id
-                .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}:stop"))),
-            target: request.target.map(|target| {
-                target
-                    .client_order_id
-                    .unwrap_or_else(|| ClientOrderId::new(format!("{trade_id}:target")))
-            }),
-        };
-        if ids.stop.0.is_empty()
-            || ids
-                .target
-                .as_ref()
-                .is_some_and(|id| id.0.is_empty() || *id == ids.stop)
-        {
-            return Err(invalid());
-        }
-        Ok(ids)
+    ) -> Result<ProtectionOrderIds, WriteError> {
+        // A simulated failure applies nothing, so it is always a refusal.
+        self.place_protection_orders_inner(
+            symbol,
+            direction,
+            quantity,
+            request,
+            _size_decimals,
+            trade_id,
+        )
+        .await
+        .map_err(WriteError::Refused)
     }
 
     async fn protective_fills(
@@ -1876,7 +1924,9 @@ mod tests {
             .await;
         assert!(matches!(
             too_large,
-            Err(ExchangeError::InsufficientMargin { .. })
+            Err(WriteError::Refused(
+                ExchangeError::InsufficientMargin { .. }
+            ))
         ));
 
         let fill = venue

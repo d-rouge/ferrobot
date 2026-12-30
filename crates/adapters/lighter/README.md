@@ -69,7 +69,7 @@ clock. Only `pause` and `next_wakeup` commands are accepted after startup.
   one-second intervals. Watchdogs continue while REST calls are pending.
   The paper model still checks protective fills against closed 5m candles.
 - If the quote stream stays down, the session reports `lighter_book_unavailable`
-  and keeps reconnecting, waiting 5 to 60 seconds between rounds. New entries
+  with the connection state and the latest failure cause, and keeps reconnecting, waiting 5 to 60 seconds between rounds. New entries
   and book reviews wait for a fresh book. An error that cannot be retried ends
   the session.
 - The oldest missing settlement takes priority. Missing funding is reported
@@ -385,6 +385,10 @@ and signed payloads.
 2. Check `pending()`. If clear, sign and pass the signed transaction to the journal's
    `submit` method. It syncs the reservation before sending, then records
    the sequencer reply. A refusal leaves the nonce and client ID reserved.
+   If the venue did not consume that nonce, the client stops signing instead
+   of reusing it. An internal server error (5xx, 29500) or an exhausted rate
+   limit (429, 23000) is not a refusal: the attempt stays pending until step 3
+   or 4 resolves it.
    An acknowledgement still requires reconciliation.
 3. On restart or uncertain delivery, call `request_history()` on the same
    testnet account and market feed before requesting a fresh view. Pass

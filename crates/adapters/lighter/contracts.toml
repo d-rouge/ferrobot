@@ -12,3 +12,4 @@ protection = "lib:signing::tests::both_requested_legs_must_cover_the_same_live_p
 cancel = "lib:signing::tests::cancel_by_either_index_requires_terminal_evidence_and_detects_fill_race"
 execution = false
 recovery = "bot-lib:lighter_testnet::tests::replay_blocks_reuse_and_waits_for_matching_terminal_fills"
+faults = "lib:execution::contract_tests::faults::write_faults_are_never_reported_as_refusals_or_resent"

@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use domain::model::{
-    Candle, ClientOrderId, Direction, Fill, MarketQuote, OpenOrderSnapshot, OrderSide, Protection,
-    Symbol, Timeframe, Timestamp,
+    Candle, ClientOrderId, ConnectionFailure, Direction, Fill, LinkState, MarketQuote,
+    OpenOrderSnapshot, OrderSide, Protection, Symbol, Timeframe, Timestamp,
 };
 use domain::Decimal;
 
-use crate::{ExchangeError, ExecutionClient, MarketDataStream};
+use crate::{ExchangeError, ExecutionClient, MarketDataStream, WriteError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Market {
@@ -51,7 +51,10 @@ pub struct ConnectionDetails {
     pub provider: &'static str,
     pub symbol: Symbol,
     pub account: String,
-    pub websocket_connected: bool,
+    pub link: LinkState,
+    /// Most recent known failure. It may outlive a recovery, so it explains
+    /// `link` only while that is not [`LinkState::Live`].
+    pub last_failure: Option<ConnectionFailure>,
     pub reconnects: u64,
     pub http_fallbacks: u64,
     pub mode: Mode,
@@ -135,11 +138,11 @@ pub trait Provider: MarketDataStream {
         intent: Intent,
         quantity: Decimal,
         id: ClientOrderId,
-    ) -> Result<ExecutionReport, ExchangeError> {
+    ) -> Result<ExecutionReport, WriteError> {
         let details = self.details();
         let spot = details.symbol.product == "spot";
         if quantity <= Decimal::ZERO || id.0.is_empty() {
-            return Err(input(
+            return Err(refused(
                 "positive quantity and a client order id are required",
             ));
         }
@@ -149,7 +152,7 @@ pub trait Provider: MarketDataStream {
                 Intent::Open(Direction::Short) | Intent::Close(Direction::Short)
             )
         {
-            return Err(input("cash spot has no short positions"));
+            return Err(refused("cash spot has no short positions"));
         }
         let side = match intent {
             Intent::Open(side) => side,
@@ -161,30 +164,31 @@ pub trait Provider: MarketDataStream {
         if spot
             && closing
             && details.mode == Mode::Paper
-            && client.position_size(&details.symbol).await? < quantity
+            && client
+                .position_size(&details.symbol)
+                .await
+                .map_err(WriteError::Refused)?
+                < quantity
         {
-            return Err(input("insufficient paper spot inventory"));
+            return Err(refused("insufficient paper spot inventory"));
         }
-        let (quote, quoted_at) = self.quote().await?;
+        let (quote, quoted_at) = self.quote().await.map_err(WriteError::Refused)?;
         let reduce_only = closing && (!spot || details.mode == Mode::Paper);
         let fill = client
             .execute_ioc(&details.symbol, side, &quote, quantity, reduce_only, id)
             .await?;
         if fill.quantity <= Decimal::ZERO || fill.quantity > quantity {
-            return Err(ExchangeError::Ambiguous {
-                message: format!(
-                    "order {} acknowledged with an impossible quantity {}; reconcile before retry",
-                    fill.order_id, fill.quantity
-                ),
-            });
+            return Err(WriteError::unknown(format!(
+                "order {} acknowledged with an impossible quantity {}; reconcile before retry",
+                fill.order_id, fill.quantity
+            )));
         }
-        let slippage_bps =
-            slippage_bps(side, &quote, &fill).map_err(|_| ExchangeError::Ambiguous {
-                message: format!(
-                    "order {} acknowledged with invalid execution prices; reconcile before retry",
-                    fill.order_id
-                ),
-            })?;
+        let slippage_bps = slippage_bps(side, &quote, &fill).map_err(|_| {
+            WriteError::unknown(format!(
+                "order {} acknowledged with invalid execution prices; reconcile before retry",
+                fill.order_id
+            ))
+        })?;
         Ok(ExecutionReport {
             fill,
             quoted_at,
@@ -232,6 +236,10 @@ pub trait Provider: MarketDataStream {
             .and_then(|trigger| find(target_id, trigger));
         Ok([stop, target])
     }
+}
+
+fn refused(message: &str) -> WriteError {
+    WriteError::Refused(input(message))
 }
 
 fn input(message: &str) -> ExchangeError {

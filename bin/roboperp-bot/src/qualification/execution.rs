@@ -355,7 +355,7 @@ pub(super) async fn place_and_verify_protection(
                 &position.trade_id,
             )
             .await
-            .inspect_err(|error| scope.failure("place_protection", error));
+            .inspect_err(|error| scope.write_failure("place_protection", error));
         orders = venue
             .open_orders(&symbol)
             .await
@@ -553,7 +553,7 @@ async fn reconcile_protection_generation(
                     &position.trade_id,
                 )
                 .await
-                .inspect_err(|error| scope.failure("place_protection", error));
+                .inspect_err(|error| scope.write_failure("place_protection", error));
             orders = venue
                 .open_orders(&symbol)
                 .await

@@ -177,6 +177,77 @@ though it names the default venue.
 
 **Test:** `provider_selection_never_falls_back_to_another_venue`.
 
+## Second round
+
+These changes make the first round's rules structural. The shared fault suite
+and the new error type exposed PC-13 to PC-15.
+
+### PC-13 · Closing the client turns an order in flight into a refusal
+
+`close()` answered every pending request with `Shutdown`, which order
+submission treats as "never sent". The order may already be on the venue.
+
+**Fix:** pending requests fail as `Disconnected`, so the outcome is unknown.
+`Shutdown` is reserved for requests refused locally.
+
+**Test:** `closing_with_an_order_in_flight_leaves_its_outcome_unknown`.
+
+### PC-14 · An order can be queued on a socket that is being replaced
+
+After a failed action the Hyperliquid client requests a reconnect but reports
+itself connected until the supervisor reacts. The next order could be queued on
+the old socket, dropped unsent and reported as unknown.
+
+**Fix:** mark the connection down before requesting the reconnect.
+
+**Test:** the Hyperliquid `write_faults_are_never_reported_as_refusals_or_resent`.
+
+### PC-15 · Lighter server errors and rate limits count as refusals
+
+Any coded error reply released the submission, including an internal server
+error (29500, 5xx), after which the sequencer may have accepted the order. A
+rate limit reply (23000, 429) also released it. If the venue did not consume
+that nonce, the client could not sign again.
+
+**Fix:** keep these attempts pending and let recovery prove the outcome.
+
+**Tests:** `lost_or_uncorrelated_reply_is_ambiguous` and the Lighter
+`write_faults_are_never_reported_as_refusals_or_resent`.
+
+### PC-16 · Exchange audit history loses funding coverage at 500 rows
+
+`venue_history` read one funding page and reported no coverage when it was full.
+
+**Fix:** one paging helper serves fills, funding and the ledger. A range that
+cannot be covered is still reported as incomplete.
+
+**Tests:** `venue_history_pages_funding_and_flags_an_uncovered_range` and the
+unit tests in `adapter/paging.rs`.
+
+### Structural changes
+
+- Order writes return `WriteError::Refused` or `WriteError::Unknown`. A plain
+  error does not convert into either, so adapters must decide at each failure.
+- `run_write_fault_tests` is mandatory for adapters that submit orders. The
+  `faults` entry in `contracts.toml` is enforced by `cargo xtask adapters`.
+- `ConnectionDetails` reports `Connecting`, `Live` or `Degraded` with the latest
+  failure cause, instead of `websocket_connected`.
+- Hyperliquid messages are matched against a table based on its API
+  documentation. Other messages are plain refusals and are listed in
+  `ConnectionHealth::unrecognized_errors`.
+- The Hyperliquid adapter and transport are split by area. The split only moved
+  code: a token comparison found no loss and only `mod`, `use` and `impl`
+  additions.
+- `cargo xtask ci` runs off Linux without `roboperp-mcp` and ends with
+  `PARTIAL`, naming the unchecked crate.
+
+### Known limitation
+
+After an ordinary Lighter refusal the client never reuses the nonce. If the
+venue did not consume it, signing stops until the state is inspected. The local
+fault venue assumes that a refused transaction consumes its nonce. This was not
+verified on testnet.
+
 ## Reviewed without a finding
 
 - Spot and perpetual catalogs: no duplicate or invalid active market on
@@ -190,11 +261,10 @@ though it names the default venue.
 
 Run on macOS on 2026-12-30, without credentials or live orders:
 
-- Passed: formatting, Clippy and tests for the workspace without
-  `roboperp-mcp`; Clippy, library and binary tests with `lighter-testnet`;
-  `cargo xtask roots`, `layers` and `adapters`; the corpus; and the parity
-  comparison (`gap: 0`).
-- `cargo xtask ci` as a whole fails on macOS because `roboperp-mcp` supports
-  Linux only. That crate was not checked here.
+- `cargo xtask ci` passed for everything it can run off Linux: 507 tests, the
+  corpus and the parity comparison (`gap: 0`). It ends with `PARTIAL` because
+  `roboperp-mcp` supports Linux only. That crate was not checked here.
+- Clippy and tests with `testnet-signing` and `lighter-testnet` passed.
+- PC-13 to PC-15 were reverted in a temporary copy and their tests failed.
 - The ignored testnet tests were not run. The behaviour of a real signed
-  action during a venue failure is covered only by the local mock server.
+  action during a venue failure is covered only by the local fault venues.

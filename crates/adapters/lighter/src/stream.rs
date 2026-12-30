@@ -1,13 +1,13 @@
 use super::{positive, protocol, transport, Error, Network};
 use domain::{
-    model::{BookLevel, MarketQuote, Timestamp},
+    model::{BookLevel, ConnectionFailure, MarketQuote, Timestamp},
     Decimal,
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::{collections::BTreeMap, time::Duration};
 use tokio::{
@@ -24,6 +24,8 @@ use tokio_tungstenite::{
 /// the entire session, so a subsequent call always starts with a snapshot.
 pub struct Quotes {
     pub(super) connections: Arc<AtomicU64>,
+    /// Latest failed attempt, including those retried here.
+    pub(super) last_failure: Arc<Mutex<Option<ConnectionFailure>>>,
     url: String,
     id: u32,
     session: Option<Session>,
@@ -37,6 +39,7 @@ impl Quotes {
     pub(super) fn at(url: String, id: u32) -> Self {
         Self {
             connections: Arc::default(),
+            last_failure: Arc::default(),
             url,
             id,
             session: None,
@@ -70,7 +73,12 @@ impl Quotes {
             })
             .await
             .unwrap_or_else(|_| Err(transport("quote timeout")));
-            if result.is_err() {
+            if let Err(error) = &result {
+                *self
+                    .last_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(error.connection_failure());
                 reset();
             }
             match result {
