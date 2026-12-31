@@ -63,9 +63,17 @@ pub(super) struct Plan {
     entry: i64,
     consumed: i64,
     max_age: i64,
+    stop_on_eof: bool,
 }
 
 impl Plan {
+    /// Let the parent process end the session by closing standard input. It
+    /// also ends when the parent dies, so no unattended bot is left behind.
+    pub(super) fn stop_on_eof(mut self, stop: bool) -> Self {
+        self.stop_on_eof = stop;
+        self
+    }
+
     pub(super) fn new(
         source: PaperSource,
         config: &PaperRuntimeConfig,
@@ -109,6 +117,7 @@ impl Plan {
             entry,
             consumed: boundary(now, entry)?,
             max_age: config.max_data_age_ms,
+            stop_on_eof: false,
         })
     }
 
@@ -232,6 +241,7 @@ pub(super) async fn run(
         };
         let now = Utc::now().timestamp_millis();
         match wake {
+            Wake::Input(None) if plan.stop_on_eof => break,
             Wake::Input(None) => input_open = false,
             Wake::Input(Some((_, line))) => {
                 let line = line?;
@@ -294,6 +304,7 @@ pub(super) async fn run(
                 }
             },
             Wake::Tick => {
+                rt.mark_loop(now);
                 if let Some(timer) = session.wake_due(now, persist).await? {
                     emit(timer)?
                 }

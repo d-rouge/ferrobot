@@ -742,3 +742,61 @@ mod ipc {
         );
     }
 }
+
+#[test]
+fn a_supervised_paper_process_starts_paused_and_owns_its_state() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let start = include_str!("../../../../deploy/paper.example.ndjson")
+        .lines()
+        .next()
+        .unwrap();
+    let launch = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
+            .env_clear()
+            .args(["--mode", "paper", "--clock", "event", "--start-paused"])
+            .args(["--listen", "127.0.0.1:0", "--state"])
+            .arg(dir.path().join("state.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The refused process may exit before reading its input.
+        let _ = writeln!(stdin, "{start}");
+        (child, stdin)
+    };
+    let (mut first, stdin) = launch();
+    let mut line = String::new();
+    BufReader::new(first.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let started: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let address = started["controller"].as_str().unwrap()["http://".len()..].to_owned();
+    let request = |method: &str, path: &str| {
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: bot\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    assert_eq!(request("GET", "/health")["pauseReason"], "controller_stop");
+
+    let (second, _stdin) = launch();
+    let refused = second.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("in use"));
+
+    assert_eq!(request("POST", "/start")["started"], true);
+    assert_ne!(request("GET", "/health")["pauseReason"], "controller_stop");
+    drop(stdin);
+    assert!(first.wait().unwrap().success());
+}

@@ -7,6 +7,7 @@
 //! independently of Play/Pause.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -630,6 +631,8 @@ pub struct PaperRuntime {
     symbol: Symbol,
     strategy_store: LocalCheckpoints,
     strategy_cache: tokio::sync::Mutex<EmaAtrCache>,
+    /// Unix milliseconds of the last automatic loop iteration, 0 before it.
+    last_loop_ms: AtomicI64,
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -694,7 +697,17 @@ impl PaperRuntime {
             symbol,
             strategy_store: LocalCheckpoints::default(),
             strategy_cache: tokio::sync::Mutex::default(),
+            last_loop_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Mark one iteration of the loop that drives this runtime.
+    pub fn mark_loop(&self, now_ms: i64) {
+        self.last_loop_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    pub fn last_loop_ms(&self) -> Option<i64> {
+        Some(self.last_loop_ms.load(Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
     fn lock(&self) -> MutexGuard<'_, SharedState> {

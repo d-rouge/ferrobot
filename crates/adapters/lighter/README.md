@@ -58,6 +58,9 @@ cargo run -p roboperp-bot -- --mode paper --provider lighter --auto \
 The process stays active after EOF. Ctrl+C saves state and shuts down the
 session. Reuse the same state file to resume. Keep the default monotonic
 clock. Only `pause` and `next_wakeup` commands are accepted after startup.
+A parent process can add `--stop-on-eof`, so closing standard input ends the
+session, and `--start-paused`, so entries wait for `POST /start`. One process
+at a time can use a state file.
 
 - REST history fills the configured entry and trend windows, plus the 5m
   bars needed for protection and funding. Catch-up runs in chronological

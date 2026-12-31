@@ -285,7 +285,9 @@ impl ControllerRouter {
             json!({"live": true, "online": Self::exchange_online(&state, now_ms),
                 "heartbeat": Self::live_at(&state, now_ms)})
         } else {
-            json!({"live": true})
+            // This thread answers even when the session loop is stuck.
+            let last_loop = self.paper.as_ref().and_then(|paper| paper.last_loop_ms());
+            json!({"live": true, "lastLoopMs": last_loop})
         }
     }
 

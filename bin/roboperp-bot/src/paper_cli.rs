@@ -11,9 +11,9 @@ mod automatic;
 pub(crate) mod lighter_feed;
 use crate::providers::PaperSource;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,16 @@ fn save_state(runtime: &PaperRuntime, state_path: &Option<PathBuf>) -> Result<()
     Ok(())
 }
 
+/// Keep a second process from writing the same state. The lock is a separate
+/// file because every save replaces the state file.
+fn lock_state(path: &Path) -> Result<File, String> {
+    let lock = File::create(path.with_extension("lock"))
+        .map_err(|error| format!("create state lock: {error}"))?;
+    lock.try_lock()
+        .map_err(|error| format!("state is in use by another process: {error}"))?;
+    Ok(lock)
+}
+
 fn load_state(config: &PaperRuntimeConfig, path: &Option<PathBuf>) -> Result<PaperRuntime, String> {
     if let Some(path) = path {
         if path.is_file() {
@@ -164,10 +174,16 @@ async fn run_async(
     source: Option<PaperSource>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let automatic = args.iter().any(|arg| arg == "--auto");
+    let start_paused = args.iter().any(|arg| arg == "--start-paused");
+    let stop_on_eof = args.iter().any(|arg| arg == "--stop-on-eof");
+    if stop_on_eof && !automatic {
+        return Err("--stop-on-eof requires --auto".into());
+    }
     let mut plan = None;
     let mut provider: Option<Arc<dyn exchange_port::PaperFeed>> = None;
     let mut live_result = Ok(());
     let state_path = flag_value(args, "--state").map(PathBuf::from);
+    let _state_lock = state_path.as_deref().map(lock_state).transpose()?;
     #[cfg(target_os = "linux")]
     let demo = {
         let count = |flag: &str| args.iter().filter(|arg| arg.as_str() == flag).count();
@@ -325,12 +341,15 @@ async fn run_async(
                     config.account = format!("{}:{}", source.name(), config.account);
                 }
                 if automatic {
-                    plan = Some(automatic::Plan::new(
-                        source.ok_or("missing automatic source")?,
-                        &config,
-                        strategy.as_ref(),
-                        chrono::Utc::now().timestamp_millis(),
-                    )?);
+                    plan = Some(
+                        automatic::Plan::new(
+                            source.ok_or("missing automatic source")?,
+                            &config,
+                            strategy.as_ref(),
+                            chrono::Utc::now().timestamp_millis(),
+                        )?
+                        .stop_on_eof(stop_on_eof),
+                    );
                 }
                 let mut loaded = load_state(&config, &state_path)?;
                 if let Some(source) = source {
@@ -369,6 +388,9 @@ async fn run_async(
                     None
                 };
                 let loaded = Arc::new(loaded.with_audit(audit.clone()));
+                if start_paused {
+                    loaded.set_entries_paused(true, Some("controller_stop"));
+                }
                 let scope = loaded.scope_id();
                 let controller =
                     ControllerRouter::new(&config.bot_name, settings, None, Some(loaded.clone()))
@@ -379,6 +401,7 @@ async fn run_async(
                     "mainnet" => Some(telemetry::Network::Mainnet),
                     _ => None,
                 };
+                controller.restore_operator_pause(start_paused);
                 let controller = Arc::new(match network {
                     Some(network) => {
                         controller
