@@ -9,6 +9,7 @@ use control_contract::{
     Request, Response,
 };
 use control_socket::{current_uid, DirectoryPolicy, SocketPath};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -38,11 +39,24 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    /// The revision is the digest of the projection returned to the caller.
+    fn provenance(&self, view: &impl Serialize, now_ms: i64) -> io::Result<Provenance> {
+        let encoded = serde_json::to_vec(view).map_err(io::Error::other)?;
+        Ok(Provenance {
+            instance_id: self.instance_id.clone(),
+            generation: self.generation.clone(),
+            revision: OpaqueId::new(hex::encode(Sha256::digest(encoded)))
+                .map_err(io::Error::other)?,
+            source: DataSource::SyntheticRuntime,
+            observed_at_ms: now_ms,
+        })
+    }
+
     fn read_at(&self, request: Request, now_ms: i64) -> io::Result<Response> {
         let requested_id = match &request.request {
-            ReadRequest::BotLive { instance_id } | ReadRequest::BotHealth { instance_id } => {
-                instance_id
-            }
+            ReadRequest::BotLive { instance_id }
+            | ReadRequest::BotHealth { instance_id }
+            | ReadRequest::PortfolioGet { instance_id } => instance_id,
         };
         let outcome = if requested_id != &self.instance_id {
             Outcome::Failed {
@@ -50,29 +64,35 @@ impl Endpoint {
                 retryable: false,
             }
         } else {
-            let status = self.service.status(now_ms);
-            let encoded = serde_json::to_vec(&status).map_err(io::Error::other)?;
-            let revision =
-                OpaqueId::new(hex::encode(Sha256::digest(encoded))).map_err(io::Error::other)?;
-            let provenance = Provenance {
-                instance_id: self.instance_id.clone(),
-                generation: self.generation.clone(),
-                revision,
-                source: DataSource::SyntheticRuntime,
-                observed_at_ms: now_ms,
-            };
             let data = match request.request {
-                ReadRequest::BotLive { .. } => ReadData::BotLive {
-                    provenance,
-                    process_live: status.process_live,
-                    online: status.owner_online,
-                },
-                ReadRequest::BotHealth { .. } => ReadData::BotHealth {
-                    provenance,
-                    ready: status.ready,
-                    entries_allowed: status.entries_allowed,
-                    operator_paused: status.operator_paused,
-                },
+                ReadRequest::BotLive { .. } => {
+                    let status = self.service.status(now_ms);
+                    ReadData::BotLive {
+                        provenance: self.provenance(&status, now_ms)?,
+                        process_live: status.process_live,
+                        online: status.owner_online,
+                    }
+                }
+                ReadRequest::BotHealth { .. } => {
+                    let status = self.service.status(now_ms);
+                    ReadData::BotHealth {
+                        provenance: self.provenance(&status, now_ms)?,
+                        ready: status.ready,
+                        entries_allowed: status.entries_allowed,
+                        operator_paused: status.operator_paused,
+                    }
+                }
+                ReadRequest::PortfolioGet { .. } => {
+                    let portfolio = self.service.portfolio();
+                    ReadData::Portfolio {
+                        provenance: self.provenance(&portfolio, now_ms)?,
+                        allowed: portfolio.allowed,
+                        reason: portfolio.reason,
+                        fresh: portfolio.fresh,
+                        exposure_known: portfolio.exposure_known,
+                        protection_known: portfolio.protection_known,
+                    }
+                }
             };
             Outcome::Succeeded { data }
         };

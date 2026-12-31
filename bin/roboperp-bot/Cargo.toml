@@ -51,4 +51,5 @@ workspace = true
 
 [[example]]
 name = "lighter_testnet_guard"
+path = "examples/lighter_testnet_guard.rs"
 required-features = ["lighter-testnet"]

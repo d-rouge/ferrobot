@@ -338,6 +338,68 @@ mod ipc {
     }
 
     #[tokio::test]
+    async fn gateway_client_reads_portfolio_with_its_own_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("control.sock");
+        let router = Arc::new(ControllerRouter::new("demo", json!({}), None, None));
+        router.update_effective_state(json!({"health":{"ready":true},"entriesAllowed":true}));
+        let service = ControlService::new(router);
+        let listener =
+            roboperp_bot::control::ipc::listen(&path, id("demo"), service.clone()).unwrap();
+        let client = roboperp_mcp::runtime::RuntimeClient::new(
+            path,
+            id("demo"),
+            listener.generation().clone(),
+        );
+        let health = client.read(request("demo")).await.unwrap();
+        let result = client
+            .read(Request {
+                version: ChannelVersion::V1,
+                request_id: id("request-2"),
+                request: ReadRequest::PortfolioGet {
+                    instance_id: id("demo"),
+                },
+            })
+            .await
+            .unwrap();
+        let expected = service.portfolio();
+        match &result.outcome {
+            Outcome::Succeeded {
+                data:
+                    ReadData::Portfolio {
+                        provenance: observed,
+                        allowed,
+                        reason,
+                        fresh,
+                        exposure_known,
+                        protection_known,
+                    },
+            } => {
+                assert_eq!(
+                    (
+                        *allowed,
+                        *reason,
+                        *fresh,
+                        *exposure_known,
+                        *protection_known
+                    ),
+                    (
+                        expected.allowed,
+                        expected.reason,
+                        expected.fresh,
+                        expected.exposure_known,
+                        expected.protection_known,
+                    )
+                );
+                assert_ne!(&observed.revision, provenance(&health).1);
+            }
+            _ => panic!("expected a portfolio observation"),
+        }
+        listener.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn offline_paper_demo_exposes_only_filtered_status_and_stops_cleanly() {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();

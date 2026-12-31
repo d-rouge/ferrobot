@@ -31,6 +31,7 @@ async fn synthetic_demo_catalog_enforces_scope_and_returns_filtered_results() {
                 ReadRequest::BotHealth { .. } => {
                     json!({"kind":"bot_health","provenance":provenance,"ready":"yes","entries_allowed":"yes","operator_paused":"unknown"})
                 }
+                ReadRequest::PortfolioGet { .. } => panic!("the demo offers no portfolio tool"),
             };
             let result = json!({"schema":"ferrobot.control/v1","request_id":request.request_id,"as_of_ms":now,"status":"succeeded","data":data});
             write

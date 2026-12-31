@@ -6,5 +6,7 @@
 !crates/**/src/**/*.rs
 !bin/roboperp-bot/Cargo.toml
 !bin/roboperp-bot/src/**/*.rs
+!bin/roboperp-mcp/Cargo.toml
+!bin/roboperp-mcp/src/**/*.rs
 !xtask/Cargo.toml
 !xtask/src/**/*.rs

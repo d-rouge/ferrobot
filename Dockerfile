@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake \
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY bin/roboperp-bot/ bin/roboperp-bot/
+COPY bin/roboperp-mcp/ bin/roboperp-mcp/
 COPY xtask/ xtask/
 RUN cargo build --locked --release -p roboperp-bot --bin roboperp-bot
 

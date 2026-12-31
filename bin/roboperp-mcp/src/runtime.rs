@@ -69,9 +69,9 @@ impl RuntimeClient {
     /// One request per connection. Never retries or forwards arbitrary paths.
     pub async fn read(&self, request: Request) -> Result<Response, RuntimeError> {
         let requested_id = match &request.request {
-            ReadRequest::BotLive { instance_id } | ReadRequest::BotHealth { instance_id } => {
-                instance_id
-            }
+            ReadRequest::BotLive { instance_id }
+            | ReadRequest::BotHealth { instance_id }
+            | ReadRequest::PortfolioGet { instance_id } => instance_id,
         };
         if requested_id != &self.instance_id {
             return Err(RuntimeError::ScopeMismatch);
@@ -139,11 +139,13 @@ impl RuntimeClient {
         if let Outcome::Succeeded { data } = &response.outcome {
             let (provenance, kind_matches) = match (data, &request.request) {
                 (ReadData::BotLive { provenance, .. }, ReadRequest::BotLive { .. })
-                | (ReadData::BotHealth { provenance, .. }, ReadRequest::BotHealth { .. }) => {
+                | (ReadData::BotHealth { provenance, .. }, ReadRequest::BotHealth { .. })
+                | (ReadData::Portfolio { provenance, .. }, ReadRequest::PortfolioGet { .. }) => {
                     (provenance, true)
                 }
                 (ReadData::BotLive { provenance, .. }, _)
-                | (ReadData::BotHealth { provenance, .. }, _) => (provenance, false),
+                | (ReadData::BotHealth { provenance, .. }, _)
+                | (ReadData::Portfolio { provenance, .. }, _) => (provenance, false),
                 _ => return Err(RuntimeError::InvalidResponse),
             };
             if !kind_matches
