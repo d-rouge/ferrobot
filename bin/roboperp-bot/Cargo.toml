@@ -35,7 +35,7 @@ telemetry = { workspace = true }
 hyperliquid = { workspace = true }
 lighter.workspace = true
 mock-exchange = { workspace = true }
-secrecy = "0.8"
+secrecy = { version = "0.8", features = ["serde"] }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

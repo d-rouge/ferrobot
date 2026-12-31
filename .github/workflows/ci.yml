@@ -45,6 +45,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p telemetry --test it -- --ignored
       - run: cargo test --locked -p roboperp-bot --test it -- --ignored
+      # The controller's tests also launch the real bot, on a simulated venue.
+      - run: cargo build --locked -p roboperp-bot
       - run: cargo test --locked -p roboperp-controller --test it -- --ignored
 
   container:
@@ -52,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose --env-file .env.example --profile '*' config --quiet
+      - run: docker compose --env-file .env.example -f compose.yaml -f compose.testnet.yaml --profile '*' config --quiet
       - run: docker compose build replay
       - name: Compare offline container replay with the checked-in trace
         run: |

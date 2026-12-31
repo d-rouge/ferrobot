@@ -22,6 +22,7 @@
 //! reproduced locally so they match the reference exactly.
 
 mod adapter;
+mod public;
 mod transport;
 
 use core::fmt;
@@ -32,6 +33,7 @@ use sha2::{Digest, Sha256};
 use domain::trace::Direction;
 
 pub use adapter::{HyperliquidAdapter, MarketDataState};
+pub use public::{normalized_address, signer_address, AddressRole, PerpListing, PublicApi};
 pub use transport::{
     backoff_delay, format_cloid, parse_cloid, ConnectionConfig, ConnectionHealth, ConnectionState,
     Endpoints, HyperliquidConnection, SubscriptionLease, TransportError,

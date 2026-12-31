@@ -57,6 +57,43 @@ impl HyperliquidAdapter {
 
         Ok((receiver, state_rx))
     }
+
+    /// The last `bars` closed candles, oldest first and without holes. The
+    /// stream starts with a few candles only, too few to warm up indicators.
+    pub async fn closed_candles(
+        &self,
+        symbol: &Symbol,
+        timeframe: &Timeframe,
+        bars: u64,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.validate_symbol(symbol)?;
+        let (interval, duration_ms) = candle_interval(timeframe)?;
+        let now = now_ms();
+        let from = now.saturating_sub(duration_ms.saturating_mul(bars.saturating_add(1)));
+        let mut candles = self
+            .connection
+            .candle_snapshot(&self.market, interval, from, now)
+            .await
+            .map_err(TransportError::into_exchange_error)?;
+        candles.retain(|candle| candle.open_time >= from && candle.close_time <= now);
+        candles.sort_by_key(|candle| candle.open_time);
+        let mut previous = None;
+        for candle in &candles {
+            validate_bar(candle, &self.market, timeframe, duration_ms)?;
+            if previous
+                .is_some_and(|open: u64| open.saturating_add(duration_ms) != candle.open_time)
+            {
+                return Err(ExchangeError::Protocol {
+                    message: format!("candle history has a gap before {}", candle.open_time),
+                });
+            }
+            previous = Some(candle.open_time);
+        }
+        Ok(candles
+            .into_iter()
+            .map(|candle| domain_candle(symbol, timeframe, candle))
+            .collect())
+    }
 }
 
 pub(super) fn candle_interval(

@@ -445,8 +445,8 @@ impl QualificationVenue for HyperliquidAdapter {
         quote_ts: i64,
         now_ms: i64,
     ) -> Result<Option<FundingForecast>, ExchangeError> {
-        use exchange_port::{Carry, Provider};
-        let carry = <Self as Provider>::carry(self).await?;
+        use exchange_port::Carry;
+        let carry = self.recent_carry().await?;
         let Carry::Funding {
             rate,
             interval_seconds,
@@ -1658,6 +1658,7 @@ async fn run_entry_cycle(
             &position,
             funding,
             review_slippage,
+            None,
             tracker,
         )
         .await?;

@@ -5,6 +5,18 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::transport::lock;
+use std::time::Instant;
+
+const CARRY_AGE: Duration = Duration::from_secs(60);
+const INTERVAL_AGE: Duration = Duration::from_secs(3_600);
+
+#[derive(Clone, Copy)]
+pub(super) struct RecentCarry {
+    carry: Carry,
+    read: Instant,
+    interval_read: Instant,
+}
 use domain::model::LinkState;
 
 pub(super) struct Spot {
@@ -37,7 +49,7 @@ struct SpotMeta {
 }
 
 #[derive(Deserialize)]
-struct PerpMeta {
+pub(crate) struct PerpMeta {
     universe: Vec<Perp>,
 }
 
@@ -53,11 +65,34 @@ struct Perp {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Rates {
+pub(crate) struct Rates {
     user_add_rate: Decimal,
-    user_cross_rate: Decimal,
+    pub(crate) user_cross_rate: Decimal,
     user_spot_add_rate: Decimal,
     user_spot_cross_rate: Decimal,
+}
+
+impl PerpMeta {
+    fn validate(&self) -> Result<(), ExchangeError> {
+        let mut names = HashSet::new();
+        for row in self.universe.iter().filter(|row| !row.is_delisted) {
+            if row.name.is_empty()
+                || !names.insert(&row.name)
+                || row.max_leverage == 0
+                || !(0..=6).contains(&row.sz_decimals)
+            {
+                return Err(protocol("invalid perpetual metadata"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Name and maximum leverage of every perpetual that is not delisted.
+pub(crate) fn active_perps(meta: PerpMeta) -> Result<Vec<(String, u64)>, ExchangeError> {
+    meta.validate()?;
+    let active = meta.universe.into_iter().filter(|row| !row.is_delisted);
+    Ok(active.map(|row| (row.name, row.max_leverage)).collect())
 }
 
 fn protocol(message: &str) -> ExchangeError {
@@ -223,16 +258,7 @@ impl HyperliquidAdapter {
 
     async fn perp_meta(&self) -> Result<PerpMeta, ExchangeError> {
         let meta: PerpMeta = self.read(json!({"type":"meta"})).await?;
-        let mut names = HashSet::new();
-        for row in meta.universe.iter().filter(|row| !row.is_delisted) {
-            if row.name.is_empty()
-                || !names.insert(&row.name)
-                || row.max_leverage == 0
-                || !(0..=6).contains(&row.sz_decimals)
-            {
-                return Err(protocol("invalid perpetual metadata"));
-            }
-        }
+        meta.validate()?;
         Ok(meta)
     }
 
@@ -262,6 +288,78 @@ impl HyperliquidAdapter {
             .await
             .map_err(TransportError::into_exchange_error)?;
         parse_funding_interval_hours(&payload, &self.market)
+    }
+
+    /// The carry as of at most a minute ago. The rate of the running hour moves
+    /// slowly, and its interval practically never changes: that is read once an
+    /// hour, from a reply with every market of every venue.
+    pub async fn recent_carry(&self) -> Result<Carry, ExchangeError> {
+        let known = *lock(&self.recent_carry);
+        if let Some(known) = known.filter(|known| known.read.elapsed() < CARRY_AGE) {
+            return Ok(known.carry);
+        }
+        let interval = known.filter(|known| known.interval_read.elapsed() < INTERVAL_AGE);
+        let hours = interval.and_then(|known| match known.carry {
+            Carry::Funding {
+                interval_seconds, ..
+            } => u32::try_from(interval_seconds / 3_600).ok(),
+            _ => None,
+        });
+        let carry = self.read_carry(hours).await?;
+        let read = Instant::now();
+        *lock(&self.recent_carry) = Some(RecentCarry {
+            carry,
+            read,
+            interval_read: interval.map_or(read, |known| known.interval_read),
+        });
+        Ok(carry)
+    }
+
+    async fn read_carry(&self, known_interval_hours: Option<u32>) -> Result<Carry, ExchangeError> {
+        if self.spot.is_some() {
+            return Ok(Carry::None);
+        }
+        let (meta, contexts): (PerpMeta, Vec<Value>) =
+            self.read(json!({"type":"metaAndAssetCtxs"})).await?;
+        if meta.universe.len() != contexts.len() {
+            return Err(protocol("funding contexts do not match the universe"));
+        }
+        let index = meta
+            .universe
+            .iter()
+            .position(|row| row.name == self.market && !row.is_delisted)
+            .ok_or_else(|| invalid("no funding market"))?;
+        let context = contexts
+            .get(index)
+            .ok_or_else(|| protocol("missing funding context"))?;
+        let rate: Decimal = context
+            .get("funding")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| protocol("missing or invalid funding rate"))?;
+        // Hyperliquid clamps funding well below this bound; a larger value is
+        // a malformed or hostile response, not a tradable rate.
+        if rate.abs() > Decimal::new(5, 2) {
+            return Err(protocol("implausible funding rate"));
+        }
+        let interval_hours = match context.get("fundingIntervalHours") {
+            Some(value) => validate_funding_interval_hours(
+                value
+                    .as_u64()
+                    .and_then(|hours| u32::try_from(hours).ok())
+                    .ok_or_else(|| protocol("invalid funding interval"))?,
+            )?,
+            None => match known_interval_hours {
+                Some(hours) => hours,
+                None => self.funding_interval_hours().await?,
+            },
+        };
+        Ok(Carry::Funding {
+            rate,
+            interval_seconds: u64::from(interval_hours)
+                .checked_mul(3_600)
+                .ok_or_else(|| protocol("funding interval overflow"))?,
+        })
     }
 
     pub(super) async fn spot_available(&self, coin: &str) -> Result<Decimal, ExchangeError> {
@@ -380,6 +478,7 @@ impl Provider for HyperliquidAdapter {
         self.market = coin;
         self.spot = spot;
         self.spec = OnceCell::new_with(spec);
+        self.recent_carry = Mutex::default();
         Ok(())
     }
 
@@ -401,47 +500,7 @@ impl Provider for HyperliquidAdapter {
     }
 
     async fn carry(&self) -> Result<Carry, ExchangeError> {
-        if self.spot.is_some() {
-            return Ok(Carry::None);
-        }
-        let (meta, contexts): (PerpMeta, Vec<Value>) =
-            self.read(json!({"type":"metaAndAssetCtxs"})).await?;
-        if meta.universe.len() != contexts.len() {
-            return Err(protocol("funding contexts do not match the universe"));
-        }
-        let index = meta
-            .universe
-            .iter()
-            .position(|row| row.name == self.market && !row.is_delisted)
-            .ok_or_else(|| invalid("no funding market"))?;
-        let context = contexts
-            .get(index)
-            .ok_or_else(|| protocol("missing funding context"))?;
-        let rate: Decimal = context
-            .get("funding")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| protocol("missing or invalid funding rate"))?;
-        // Hyperliquid clamps funding well below this bound; a larger value is
-        // a malformed or hostile response, not a tradable rate.
-        if rate.abs() > Decimal::new(5, 2) {
-            return Err(protocol("implausible funding rate"));
-        }
-        let interval_hours = match context.get("fundingIntervalHours") {
-            Some(value) => validate_funding_interval_hours(
-                value
-                    .as_u64()
-                    .and_then(|hours| u32::try_from(hours).ok())
-                    .ok_or_else(|| protocol("invalid funding interval"))?,
-            )?,
-            None => self.funding_interval_hours().await?,
-        };
-        Ok(Carry::Funding {
-            rate,
-            interval_seconds: u64::from(interval_hours)
-                .checked_mul(3_600)
-                .ok_or_else(|| protocol("funding interval overflow"))?,
-        })
+        self.read_carry(None).await
     }
 
     async fn quote(&self) -> Result<(MarketQuote, Timestamp), ExchangeError> {

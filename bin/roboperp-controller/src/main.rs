@@ -13,10 +13,12 @@
 //!
 //! ```text
 //! roboperp-controller migrate
-//! roboperp-controller --state-dir DIR [--bot PATH] [--listen ADDR] [--max-lighter-bots N]
+//! roboperp-controller --state-dir DIR [--bot PATH] [--listen ADDR]
+//!     [--max-lighter-bots N] [--max-hyperliquid-bots N] [--hyperliquid-testnet-url URL]
 //! ```
 
 use roboperp_controller::api::{router, MIN_TOKEN_LENGTH};
+use roboperp_controller::exchange::Exchange;
 use roboperp_controller::launch::{Catalog, Config, Source, Timing};
 use roboperp_controller::store::{migrate, Store};
 use roboperp_controller::supervisor::Supervisor;
@@ -34,6 +36,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// minute and 50 connections from one address.
 const DEFAULT_LIGHTER_BOTS: usize = 10;
 const MAX_LIGHTER_BOTS: usize = 50;
+/// Hyperliquid allows a request weight of 1,200 a minute from one address. A bot
+/// at rest spends about 150, and an entry 300 at once.
+const DEFAULT_HYPERLIQUID_BOTS: usize = 3;
+const MAX_HYPERLIQUID_BOTS: usize = 4;
 
 /// Read a one-line secret from `NAME` or from the file in `NAME_FILE`.
 fn secret(name: &str) -> Result<SecretString> {
@@ -52,11 +58,39 @@ fn secret(name: &str) -> Result<SecretString> {
     Ok(SecretString::new(value.to_owned()))
 }
 
+/// Like `secret`, for one that may be absent.
+fn optional_secret(name: &str) -> Result<Option<SecretString>> {
+    let set = |name: &str| env::var_os(name).is_some();
+    if set(name) || set(&format!("{name}_FILE")) {
+        return secret(name).map(Some);
+    }
+    Ok(None)
+}
+
+/// Both secrets of the exchange bots, or neither: paper needs none.
+fn exchange(options: &Options) -> Result<Option<Exchange>> {
+    let key = optional_secret("ROBOPER_CONTROLLER_KEY")?;
+    let database = optional_secret("ROBOPER_BOT_DATABASE_URL")?;
+    match (key, database) {
+        (Some(key), Some(database)) => Ok(Some(Exchange::new(
+            &key,
+            database,
+            options.hyperliquid_url.clone(),
+            options.max_hyperliquid_bots,
+            &options.state_dir,
+        )?)),
+        (None, None) => Ok(None),
+        _ => Err("set both ROBOPER_CONTROLLER_KEY and ROBOPER_BOT_DATABASE_URL, or neither".into()),
+    }
+}
+
 struct Options {
     listen: String,
     state_dir: PathBuf,
     program: PathBuf,
     max_lighter_bots: usize,
+    max_hyperliquid_bots: usize,
+    hyperliquid_url: Option<String>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -64,6 +98,8 @@ fn options(args: &[String]) -> Result<Options> {
     let mut state_dir = None;
     let mut program = env::current_exe()?.with_file_name("roboperp-bot");
     let mut max_lighter_bots = DEFAULT_LIGHTER_BOTS;
+    let mut max_hyperliquid_bots = DEFAULT_HYPERLIQUID_BOTS;
+    let mut hyperliquid_url = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -72,8 +108,14 @@ fn options(args: &[String]) -> Result<Options> {
             "--state-dir" => state_dir = Some(PathBuf::from(value)),
             "--bot" => program = PathBuf::from(value),
             "--max-lighter-bots" => max_lighter_bots = value.parse()?,
+            "--max-hyperliquid-bots" => max_hyperliquid_bots = value.parse()?,
+            "--hyperliquid-testnet-url" => hyperliquid_url = Some(value.clone()),
             _ => return Err(format!("unknown option {flag}").into()),
         }
+    }
+    if !(1..=MAX_HYPERLIQUID_BOTS).contains(&max_hyperliquid_bots) {
+        let range = format!("between 1 and {MAX_HYPERLIQUID_BOTS}");
+        return Err(format!("--max-hyperliquid-bots must be {range}").into());
     }
     if !(1..=MAX_LIGHTER_BOTS).contains(&max_lighter_bots) {
         return Err(format!("--max-lighter-bots must be between 1 and {MAX_LIGHTER_BOTS}").into());
@@ -84,6 +126,8 @@ fn options(args: &[String]) -> Result<Options> {
         state_dir: std::path::absolute(state_dir.ok_or("--state-dir is required")?)?,
         program: std::path::absolute(program)?,
         max_lighter_bots,
+        max_hyperliquid_bots,
+        hyperliquid_url,
     })
 }
 
@@ -105,12 +149,16 @@ async fn serve(options: Options) -> Result<()> {
         )
         .into());
     }
+    let exchange = exchange(&options)?;
     if !options.program.is_file() {
         return Err(format!("no bot executable at {}", options.program.display()).into());
     }
     let _lock = lock(&options.state_dir)?;
     let store = Store::new(database.expose_secret())?;
     store.check_schema().await?;
+    if let Some(exchange) = &exchange {
+        exchange.check(&store).await?;
+    }
     // Subscribed before the first launch, so a signal always stops the bots.
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -121,6 +169,7 @@ async fn serve(options: Options) -> Result<()> {
         max_lighter_bots: options.max_lighter_bots,
         timing: Timing::default(),
         catalog: Catalog::new(Source::Lighter),
+        exchange,
     };
     let supervisor = Supervisor::new(config, store);
     let restored = supervisor
@@ -131,6 +180,8 @@ async fn serve(options: Options) -> Result<()> {
         "controller listening on {}, {restored} bots to restore",
         listener.local_addr()?
     );
+    let auditing = supervisor.clone();
+    let audits = tokio::spawn(async move { auditing.audit_daily().await });
     let served = axum::serve(listener, router(supervisor.clone(), token.expose_secret()))
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -139,6 +190,7 @@ async fn serve(options: Options) -> Result<()> {
             }
         })
         .await;
+    audits.abort();
     supervisor.shutdown().await;
     Ok(served?)
 }
@@ -150,6 +202,15 @@ fn run() -> Result<()> {
         .build()?;
     if args.first().map(String::as_str) == Some("migrate") {
         let uri = secret("ROBOPER_DATABASE_MIGRATION_URL")?;
+        // The controller reads the tables of the bots, which own their schema.
+        let bot = env::current_exe()?.with_file_name("roboperp-bot");
+        if !std::process::Command::new(bot)
+            .arg("migrate")
+            .status()?
+            .success()
+        {
+            return Err("the schema of the bots was not updated".into());
+        }
         runtime.block_on(migrate(uri.expose_secret()))?;
         eprintln!("controller schema is up to date");
         return Ok(());

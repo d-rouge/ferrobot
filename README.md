@@ -767,8 +767,8 @@ allowlist. Protect the spool as operational data.
 
 ## Bot controller
 
-`roboperp-controller` starts, pauses, stops and watches one paper bot process
-per bot, and returns their trades and results. The LabController panel is its
+`roboperp-controller` starts, pauses, stops and watches one bot process per bot,
+on paper or on Hyperliquid testnet with the encrypted API keys of its users, and returns their trades and results. The LabController panel is its
 only client. See [the controller guide](docs/CONTROLLER.md) for setup, limits
 and the HTTP API.
 
@@ -792,6 +792,7 @@ ROBOPER_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_test' \
   cargo test --locked --offline -p roboperp-bot --test it -- --ignored --test-threads=1
 ROBOPER_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_test' \
   cargo test --locked --offline -p telemetry --test it -- --ignored
+cargo build --locked --offline -p roboperp-bot   # launched by the next one
 ROBOPER_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_test' \
   cargo test --locked --offline -p roboperp-controller --test it -- --ignored
 ```

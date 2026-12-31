@@ -62,7 +62,7 @@ mod supervisor;
 
 pub use error::TransportError;
 use info::*;
-use limits::*;
+pub(crate) use limits::*;
 use messages::*;
 pub use routing::SubscriptionLease;
 use routing::*;
@@ -125,6 +125,8 @@ pub struct ConnectionConfig {
     pub rate_limit_capacity: f64,
     /// Token-bucket refill per second (request weight).
     pub rate_limit_refill_per_second: f64,
+    /// Share that bucket with every process that names the same file.
+    pub rate_limit_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ConnectionConfig {
@@ -147,6 +149,7 @@ impl Default for ConnectionConfig {
             route_buffer: 256,
             rate_limit_capacity: 120.0,
             rate_limit_refill_per_second: 20.0,
+            rate_limit_file: None,
         }
     }
 }
@@ -174,6 +177,30 @@ impl Endpoints {
                 websocket: hypercore::testnet_websocket_url(),
             }
         }
+    }
+
+    /// Testnet at its public address.
+    pub fn testnet() -> Self {
+        Self::for_chain(Chain::Testnet)
+    }
+
+    /// The API at another HTTP address, with the WebSocket under `/ws`.
+    pub fn at(base: &str) -> Result<Self, ExchangeError> {
+        let invalid = || ExchangeError::MalformedInput {
+            message: "the API address must be http://HOST or https://HOST".into(),
+        };
+        let base: Url = base.parse().map_err(|_| invalid())?;
+        let scheme = match base.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => return Err(invalid()),
+        };
+        if base.path() != "/" || base.query().is_some() {
+            return Err(invalid());
+        }
+        let mut websocket = base.join("ws").map_err(|_| invalid())?;
+        websocket.set_scheme(scheme).map_err(|()| invalid())?;
+        Ok(Self { base, websocket })
     }
 
     /// Explicit endpoints (custom node, proxy or test server).
@@ -355,8 +382,17 @@ impl HyperliquidConnection {
         let (force_tx, _force_rx) = watch::channel(0_u64);
         let max_inflight = config.max_inflight_requests.max(1);
         let max_actions = (max_inflight / 4).max(1);
-        let rate_capacity = config.rate_limit_capacity;
-        let rate_refill = config.rate_limit_refill_per_second;
+        let mut bucket = TokenBucket::new(
+            config.rate_limit_capacity,
+            config.rate_limit_refill_per_second,
+        );
+        if let Some(file) = &config.rate_limit_file {
+            bucket = bucket
+                .share(file)
+                .map_err(|error| ExchangeError::Transport {
+                    message: format!("unable to open the shared request budget: {error}"),
+                })?;
+        }
 
         let inner = Arc::new(Inner {
             chain,
@@ -381,7 +417,7 @@ impl HyperliquidConnection {
             generation: AtomicU64::new(0),
             inflight: tokio::sync::Semaphore::new(max_inflight),
             action_inflight: tokio::sync::Semaphore::new(max_actions),
-            bucket: Mutex::new(TokenBucket::new(rate_capacity, rate_refill)),
+            bucket: Mutex::new(bucket),
         });
 
         spawn_supervisor(&inner);
@@ -517,6 +553,23 @@ impl HyperliquidConnection {
                 message: "too many in-flight requests".to_string(),
             }),
         }
+    }
+
+    /// How much of the request budget is left, from 0 to 1.
+    pub fn request_budget(&self) -> f64 {
+        lock(&self.inner.bucket).available()
+    }
+
+    /// Set part of the request budget aside, so that the requests that follow are
+    /// not held up. False when it is not there yet. Give back the rest with
+    /// [`Self::release_budget`].
+    pub fn reserve_budget(&self, weight: f64) -> bool {
+        lock(&self.inner.bucket).prepay(weight)
+    }
+
+    /// Give back what is left of [`Self::reserve_budget`].
+    pub fn release_budget(&self) {
+        lock(&self.inner.bucket).refund();
     }
 
     /// Consume venue request weight, waiting for the bucket to refill.
@@ -967,7 +1020,7 @@ fn with_path(base: &Url, path: &str) -> Url {
     url
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         // A poisoned lock only means another thread panicked while holding it;

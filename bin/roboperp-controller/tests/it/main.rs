@@ -6,19 +6,22 @@
     clippy::indexing_slicing
 )]
 
+mod exchange;
 mod results;
 mod supervision;
+#[path = "../support/venue.rs"]
+mod venue;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use lighter::{Network, Perpetual};
 use roboperp_bot::paper_session::PaperEvent;
 use roboperp_controller::launch::{Catalog, Config, Source, Timing};
-use roboperp_controller::settings::{start_event, Settings};
+use roboperp_controller::settings::{exchange_config, start_event, Settings};
 use roboperp_controller::store::Store;
 use roboperp_controller::supervisor::Supervisor;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +53,12 @@ fn settings() -> Value {
 }
 
 fn supervisor(store: Store, state_dir: &Path, max_lighter_bots: usize) -> Arc<Supervisor> {
+    let program = env!("CARGO_BIN_EXE_stub-bot").into();
+    Supervisor::new(config(program, state_dir, max_lighter_bots), store)
+}
+
+/// With short waits, so that every recovery fits in a test.
+fn config(program: PathBuf, state_dir: &Path, max_lighter_bots: usize) -> Config {
     let timing = Timing {
         launch_gap: Duration::from_millis(1),
         startup: Duration::from_secs(10),
@@ -60,15 +69,18 @@ fn supervisor(store: Store, state_dir: &Path, max_lighter_bots: usize) -> Arc<Su
         longest_retry: Duration::from_millis(50),
         max_failures: 3,
         stable: Duration::from_secs(600),
+        exchange_stall: Duration::from_secs(20),
+        exchange_stop: Duration::from_secs(10),
+        exchange_longest_retry: Duration::from_millis(100),
     };
-    let config = Config {
-        program: env!("CARGO_BIN_EXE_stub-bot").into(),
+    Config {
+        program,
         state_dir: state_dir.into(),
         max_lighter_bots,
         timing,
         catalog: Catalog::new(Source::Fixed(markets())),
-    };
-    Supervisor::new(config, store)
+        exchange: None,
+    }
 }
 
 #[test]
@@ -171,4 +183,22 @@ async fn every_route_requires_the_panel_token() {
         status("GET", &escape, Some(&bearer)).await,
         StatusCode::NOT_FOUND
     );
+}
+
+#[test]
+fn the_exchange_bot_gets_the_limits_of_the_user() {
+    let id = "0".repeat(32);
+    let settings: Settings = serde_json::from_value(settings()).unwrap();
+    let fee = |text: &str| {
+        let config = exchange_config(&id, &settings, text.parse().unwrap()).unwrap();
+        config["risk"]["fee_bps"].as_f64().unwrap()
+    };
+    // The bot refuses a fee below the one the account pays.
+    assert!(fee("0.0006") > fee("0.0002"));
+    let config = exchange_config(&id, &settings, "0.00045".parse().unwrap()).unwrap();
+    assert_eq!(config["network"], "testnet");
+    assert_eq!(config["risk"]["max_daily_trades"], 4);
+    let mut weekly = settings.clone();
+    weekly.strategy.trend_timeframe = "1w".into();
+    assert!(exchange_config(&id, &weekly, "0.00045".parse().unwrap()).is_err());
 }

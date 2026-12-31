@@ -1,5 +1,7 @@
 //! Launch policy and limits shared by every bot.
+use crate::exchange::Exchange;
 use chrono::{DateTime, Utc};
+use hyperliquid::PublicApi;
 use lighter::{Network, Perpetual};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +26,14 @@ pub struct Timing {
     pub max_failures: u32,
     /// Running this long forgets the earlier failures.
     pub stable: Duration,
+    /// For exchange bots. One turn of their loop may wait for several slow
+    /// answers, and killing the process would not make the venue faster.
+    pub exchange_stall: Duration,
+    /// Time to finish an operation with the venue before the process is killed.
+    pub exchange_stop: Duration,
+    /// An exchange bot may hold a position, so the controller never gives up
+    /// and never waits longer than this between two attempts.
+    pub exchange_longest_retry: Duration,
 }
 
 impl Default for Timing {
@@ -38,11 +48,46 @@ impl Default for Timing {
             longest_retry: Duration::from_secs(300),
             max_failures: 8,
             stable: Duration::from_secs(600),
+            exchange_stall: Duration::from_secs(180),
+            exchange_stop: Duration::from_secs(45),
+            exchange_longest_retry: Duration::from_secs(60),
         }
     }
 }
 
+/// The limits that apply to one kind of bot.
+pub(crate) struct Policy {
+    pub(crate) stall: Duration,
+    pub(crate) stop: Duration,
+    first_retry: Duration,
+    longest_retry: Duration,
+    /// `None`: never give up.
+    pub(crate) max_failures: Option<u32>,
+}
+
 impl Timing {
+    pub(crate) fn policy(&self, exchange: bool) -> Policy {
+        if exchange {
+            Policy {
+                stall: self.exchange_stall,
+                stop: self.exchange_stop,
+                first_retry: self.first_retry,
+                longest_retry: self.exchange_longest_retry,
+                max_failures: None,
+            }
+        } else {
+            Policy {
+                stall: self.stall,
+                stop: self.stop,
+                first_retry: self.first_retry,
+                longest_retry: self.longest_retry,
+                max_failures: Some(self.max_failures),
+            }
+        }
+    }
+}
+
+impl Policy {
     pub(crate) fn retry_after(&self, failures: u32) -> Duration {
         let factor = 2_u32.saturating_pow(failures.saturating_sub(1).min(16));
         self.first_retry
@@ -59,7 +104,10 @@ pub struct Config {
     /// Every paper bot keeps one WebSocket open to Lighter.
     pub max_lighter_bots: usize,
     pub timing: Timing,
+    /// Markets of the paper bots.
     pub catalog: Catalog,
+    /// Absent when the controller has no master key.
+    pub exchange: Option<Exchange>,
 }
 
 impl Config {
@@ -69,20 +117,51 @@ impl Config {
     }
 }
 
+/// A market that a bot can trade.
+#[derive(Clone)]
+pub(crate) struct Listed {
+    /// As the user names it, for example `BTC`.
+    pub(crate) market: String,
+    pub(crate) max_leverage: u64,
+    /// Terms that a paper bot simulates. An exchange bot reads its own.
+    pub(crate) paper: Option<Perpetual>,
+}
+
+impl From<Perpetual> for Listed {
+    fn from(perpetual: Perpetual) -> Self {
+        Self {
+            market: perpetual.pair.base.clone(),
+            max_leverage: perpetual.pair.max_leverage,
+            paper: Some(perpetual),
+        }
+    }
+}
+
 /// Where the list of markets comes from.
 pub enum Source {
     Lighter,
+    Hyperliquid(PublicApi),
     Fixed(Vec<Perpetual>),
 }
 
 impl Source {
-    async fn read(&self) -> Result<Vec<Perpetual>, String> {
+    async fn read(&self) -> Result<Vec<Listed>, String> {
         match self {
-            Self::Fixed(markets) => Ok(markets.clone()),
+            Self::Fixed(markets) => Ok(markets.iter().cloned().map(Listed::from).collect()),
             // Public prices only. Paper orders never leave the bot.
             Self::Lighter => {
                 let markets = Network::Mainnet.markets().await;
-                markets.map_err(|error| error.message().to_owned())
+                let markets = markets.map_err(|error| error.message().to_owned())?;
+                Ok(markets.into_iter().map(Listed::from).collect())
+            }
+            Self::Hyperliquid(api) => {
+                let markets = api.perps().await.map_err(|error| error.to_string())?;
+                let listed = |market: hyperliquid::PerpListing| Listed {
+                    market: market.coin,
+                    max_leverage: market.max_leverage,
+                    paper: None,
+                };
+                Ok(markets.into_iter().map(listed).collect())
             }
         }
     }
@@ -94,7 +173,7 @@ const MARKETS_MAX_AGE: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub(crate) struct Reading {
     pub(crate) read_at: DateTime<Utc>,
-    pub(crate) markets: Arc<Vec<Perpetual>>,
+    pub(crate) markets: Arc<Vec<Listed>>,
     expires: Instant,
 }
 
@@ -127,13 +206,9 @@ impl Catalog {
         Ok(reading)
     }
 
-    pub(crate) async fn find(&self, base: &str) -> Result<Option<Perpetual>, String> {
+    pub(crate) async fn find(&self, name: &str) -> Result<Option<Listed>, String> {
         let reading = self.markets().await?;
-        Ok(reading
-            .markets
-            .iter()
-            .find(|m| m.pair.base == base)
-            .cloned())
+        Ok(reading.markets.iter().find(|m| m.market == name).cloned())
     }
 }
 

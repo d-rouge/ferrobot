@@ -1,7 +1,10 @@
 //! One running `roboperp-bot` process.
 use crate::launch::Config;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,6 +24,53 @@ const INHERITED: &[&str] = &[
     "no_proxy",
 ];
 
+/// How to launch a bot. No `Debug`: the input may hold a key.
+pub(crate) struct Program {
+    pub(crate) args: Vec<OsString>,
+    pub(crate) envs: Vec<(&'static str, OsString)>,
+    /// First line of its standard input.
+    pub(crate) input: SecretString,
+}
+
+/// Only the public variables of the controller, for any child process.
+pub(crate) fn command(config: &Config, dir: &Path) -> Command {
+    let mut command = Command::new(&config.program);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .envs(
+            INHERITED
+                .iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .kill_on_drop(true);
+    command
+}
+
+impl Program {
+    pub(crate) fn paper(config: &Config, id: &str, launch: &Value) -> Self {
+        let mut args: Vec<OsString> = [
+            "--mode",
+            "paper",
+            "--provider",
+            "lighter",
+            "--auto",
+            "--start-paused",
+            "--stop-on-eof",
+            "--state",
+        ]
+        .iter()
+        .map(Into::into)
+        .collect();
+        args.push(config.state_file(id).into());
+        Self {
+            args,
+            envs: Vec::new(),
+            input: SecretString::new(format!("{launch}\n")),
+        }
+    }
+}
+
 pub(crate) struct Process {
     pub(crate) child: Child,
     /// Closing it asks the bot to save its state and exit.
@@ -38,26 +88,16 @@ pub(crate) struct Probe {
 }
 
 impl Process {
-    pub(crate) async fn spawn(config: &Config, id: &str, launch: &Value) -> Result<Self, String> {
-        let state = config.state_file(id);
+    pub(crate) async fn spawn(config: &Config, id: &str, program: Program) -> Result<Self, String> {
         let dir = config.state_dir.join(id);
         std::fs::create_dir_all(&dir).map_err(|e| format!("create the bot directory: {e}"))?;
-        let mut child = Command::new(&config.program)
-            .args(["--mode", "paper", "--provider", "lighter", "--auto"])
-            .args(["--start-paused", "--stop-on-eof"])
-            .args(["--listen", "127.0.0.1:0", "--state"])
-            .arg(state)
-            .current_dir(&dir)
-            .env_clear()
-            .envs(
-                INHERITED
-                    .iter()
-                    .filter_map(|k| Some((k, std::env::var_os(k)?))),
-            )
+        let mut child = command(config, &dir)
+            .args(&program.args)
+            .args(["--listen", "127.0.0.1:0"])
+            .envs(program.envs)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("launch the bot: {e}"))?;
         let (Some(mut stdin), Some(stdout), Some(stderr)) =
@@ -66,7 +106,9 @@ impl Process {
             return Err("launch the bot: missing pipes".into());
         };
         // A bot that exits at once closes the pipe. Its own message explains why.
-        let _ = stdin.write_all(format!("{launch}\n").as_bytes()).await;
+        let _ = stdin
+            .write_all(program.input.expose_secret().as_bytes())
+            .await;
 
         // Both outputs must be drained, or a full pipe would block the bot.
         let (send, address) = oneshot::channel();

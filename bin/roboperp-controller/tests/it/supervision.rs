@@ -8,13 +8,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const FIRST: &str = "11111111111111111111111111111111";
-const SECOND: &str = "22222222222222222222222222222222";
+pub(crate) const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(crate) const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(crate) const FIRST: &str = "11111111111111111111111111111111";
+pub(crate) const SECOND: &str = "22222222222222222222222222222222";
 
 /// Restoring launches every saved bot, so each test needs its own database.
-async fn database() -> String {
+pub(crate) async fn database() -> String {
     let uri = std::env::var("ROBOPER_TEST_DATABASE_URL").expect("isolated PostgreSQL URI");
     let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap();
     let name = format!("controller_{}_{nanos}", std::process::id());
@@ -26,6 +26,29 @@ async fn database() -> String {
     let uri = format!("{}/{name}", uri.rsplit_once('/').unwrap().0);
     migrate(&uri).await.unwrap();
     uri
+}
+
+/// Create the roles of `deploy/`, with the schema of the bots.
+pub(crate) async fn roles(uri: &str) {
+    telemetry::migrate(uri).await.unwrap();
+    let mut connection = PgConnection::connect(uri).await.unwrap();
+    // The tests share the roles of the server, and run at the same time.
+    for role in ["roboperp_bot", "roboperp_auditor", "roboperp_controller"] {
+        let create = format!(
+            "DO $$ BEGIN CREATE ROLE {role} NOLOGIN;
+             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
+        );
+        connection
+            .execute(sqlx::AssertSqlSafe(create))
+            .await
+            .unwrap();
+    }
+    for grants in [
+        include_str!("../../../../deploy/postgres-roles.sql"),
+        include_str!("../../../../deploy/postgres-controller-role.sql"),
+    ] {
+        connection.execute(grants).await.unwrap();
+    }
 }
 
 fn start(revision: i64, settings: &Value) -> Start {
@@ -48,12 +71,12 @@ async fn until(bots: &Supervisor, id: &str, state: &str) -> Value {
 }
 
 /// How many times the stub wrote this line.
-fn count(dir: &Path, id: &str, line: &str) -> usize {
+pub(crate) fn count(dir: &Path, id: &str, line: &str) -> usize {
     let journal = std::fs::read_to_string(dir.join(id).join("journal")).unwrap_or_default();
     journal.lines().filter(|l| l.starts_with(line)).count()
 }
 
-async fn relaunched(dir: &Path, id: &str, times: usize) {
+pub(crate) async fn relaunched(dir: &Path, id: &str, times: usize) {
     for _ in 0..400 {
         if count(dir, id, "start") == times {
             return;
@@ -232,22 +255,9 @@ async fn commands_respect_owner_limit_and_saved_ledger() {
 #[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn the_bots_role_cannot_read_the_controller_schema() {
     let uri = database().await;
+    roles(&uri).await;
     let mut connection = PgConnection::connect(&uri).await.unwrap();
-    connection
-        .execute(include_str!(
-            "../../../../deploy/postgres-controller-role.sql"
-        ))
-        .await
-        .unwrap();
-    // Same name and rights as in deploy/postgres-roles.sql for this schema: none.
-    connection
-        .execute(
-            "DO $$ BEGIN CREATE ROLE roboperp_bot NOLOGIN;
-             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
-        )
-        .await
-        .unwrap();
-    let read = "SELECT count(*) FROM controller.bots";
+    let read = "SELECT count(*) FROM controller.exchange_keys";
     connection
         .execute("SET ROLE roboperp_controller")
         .await

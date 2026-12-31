@@ -5,6 +5,7 @@
 //! router with body limits and graceful shutdown.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,6 +55,8 @@ pub struct ControllerRouter {
     exchange: bool,
     description: Option<BotDescription>,
     audit: Option<Recorder>,
+    /// Last turn of the exchange loop. Zero before the first one.
+    last_loop_ms: AtomicI64,
 }
 
 impl ControllerRouter {
@@ -76,6 +79,7 @@ impl ControllerRouter {
             exchange: false,
             description: None,
             audit: None,
+            last_loop_ms: AtomicI64::new(0),
         }
     }
 
@@ -119,6 +123,11 @@ impl ControllerRouter {
     pub fn with_audit(mut self, audit: Option<Recorder>) -> Self {
         self.audit = audit;
         self
+    }
+
+    /// Called by the exchange loop, which this server outlives when it hangs.
+    pub fn record_loop(&self, now_ms: i64) {
+        self.last_loop_ms.store(now_ms, Ordering::Relaxed);
     }
 
     pub fn audit_blocked(&self) -> bool {
@@ -282,7 +291,11 @@ impl ControllerRouter {
     fn control_live(&self, now_ms: i64) -> Value {
         if self.exchange {
             let state = self.lock();
+            // `online` is also false when the exchange is down. Only the loop
+            // tells whether the bot itself is stuck.
+            let last_loop = self.last_loop_ms.load(Ordering::Relaxed);
             json!({"live": true, "online": Self::exchange_online(&state, now_ms),
+                "lastLoopMs": Some(last_loop).filter(|at| *at > 0),
                 "heartbeat": Self::live_at(&state, now_ms)})
         } else {
             // This thread answers even when the session loop is stuck.

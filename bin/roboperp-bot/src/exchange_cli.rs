@@ -8,7 +8,7 @@ use domain::strategy::Readiness;
 use domain::Decimal;
 use exchange_port::{Fees, Provider};
 use hyperliquid::{HyperliquidAdapter, MarketDataState};
-use risk_engine::{AccountRiskLimits, RiskConfig};
+use risk_engine::{AccountRiskLimits, RiskConfig, RiskSignal};
 use roboperp_bot::controller_http::{spawn_controller_server, ControllerRouter};
 use roboperp_bot::exchange_policy::validate_execution_costs;
 use roboperp_bot::qualification::{
@@ -26,6 +26,8 @@ use strategies::{EmaAtrParameters, EmaAtrPullback};
 use telemetry::{ExecutionMode, Network, PgStore};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
+
+mod supervised;
 
 struct SystemClock;
 impl Clock for SystemClock {
@@ -53,7 +55,7 @@ struct SavedExecution {
     mode: ExecutionMode,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StrategySettings {
     entry_timeframe: String,
@@ -117,6 +119,9 @@ fn duration_ms(timeframe: &str) -> Result<i64, String> {
         .ok_or_else(|| "invalid strategy timeframe".into())
 }
 
+/// As many as the strategy looks at.
+const HISTORY_BARS: u64 = 500;
+
 struct CandleFeed {
     rx: mpsc::Receiver<Candle>,
     state: watch::Receiver<MarketDataState>,
@@ -134,12 +139,22 @@ impl CandleFeed {
             .subscribe_candles_with_state(symbol, Timeframe(timeframe.into()))
             .await
             .map_err(|error| error.to_string())?;
-        Ok(Self {
+        let mut feed = Self {
             rx,
             state,
             history: BTreeMap::new(),
             interval_ms: duration_ms(timeframe)?,
-        })
+        };
+        // Without it every restart would wait for the slowest average to fill
+        // up from live candles, which takes hours or days.
+        let history = adapter
+            .closed_candles(symbol, &Timeframe(timeframe.into()), HISTORY_BARS)
+            .await
+            .map_err(|error| format!("candle history: {error}"))?;
+        for candle in history {
+            feed.insert(candle, None)?;
+        }
+        Ok(feed)
     }
 
     fn is_live(&self) -> bool {
@@ -186,7 +201,7 @@ impl CandleFeed {
                 volume: Some(candle.volume.as_f64()),
             },
         );
-        if self.history.len() > 500 {
+        if self.history.len() as u64 > HISTORY_BARS {
             self.history.pop_first();
         }
         Ok(())
@@ -278,6 +293,67 @@ async fn signal_for(
     .map_err(|error| error.0)
 }
 
+/// A review reads the venue, whose request limit counts every bot of the host.
+/// The entry gate needs a review of the last 15 seconds.
+const IDLE_REVIEW: Duration = Duration::from_secs(10);
+/// The stop of an open position rests on the venue between two reviews, but
+/// after 15 seconds the bot counts as offline.
+const POSITION_REVIEW: Duration = Duration::from_secs(12);
+/// With this much of the request budget left, a position is reviewed more often.
+const SPARE_BUDGET: f64 = 0.5;
+/// What an entry spends with its protection and checks, rounded up. It starts
+/// only when all of it is there: a quote would not survive a wait halfway.
+const ENTRY_BUDGET: f64 = 300.0;
+const MIN_REVIEW: Duration = Duration::from_secs(5);
+
+/// When the venue must be read again.
+struct Pace {
+    last: Instant,
+    settled: bool,
+    candle: Option<i64>,
+    paused: bool,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            settled: false,
+            candle: None,
+            paused: true,
+        }
+    }
+
+    fn start(&mut self, candle: Option<i64>, paused: bool) {
+        self.last = Instant::now();
+        self.candle = candle;
+        self.paused = paused;
+    }
+
+    fn due(
+        &self,
+        position_open: bool,
+        candle: Option<i64>,
+        paused: bool,
+        budget: impl FnOnce() -> f64,
+    ) -> bool {
+        let elapsed = self.last.elapsed();
+        // A new closed candle can bring a signal, and a command of the operator
+        // must show at once.
+        if self.candle != candle || self.paused != paused {
+            return true;
+        }
+        if !self.settled {
+            return elapsed >= MIN_REVIEW;
+        }
+        if position_open {
+            elapsed >= POSITION_REVIEW || (elapsed >= MIN_REVIEW && budget() >= SPARE_BUDGET)
+        } else {
+            elapsed >= IDLE_REVIEW
+        }
+    }
+}
+
 /// Venue clock-skew evidence for operators: latest `venue - local` estimate,
 /// the configured tolerance, whether the latest observation exceeded it and
 /// how many observations have exceeded it since start.
@@ -337,6 +413,7 @@ async fn serve_exchange(
     settings: &Settings,
     controller: &ControllerRouter,
     venue_fees: Fees,
+    supervisor: Option<supervised::Stopped>,
 ) -> Result<(), String> {
     let symbol = Symbol::from(scope.market);
     let mut entry =
@@ -348,15 +425,28 @@ async fn serve_exchange(
         .map_err(|error| error.to_string())?;
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
     watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_book_review = Instant::now();
+    let mut pace = Pace::new();
     let mut connection_sample = None;
     let mut last_evaluated = None;
+    let mut waiting: Option<(StrategySettings, RiskSignal)> = None;
     let mut strategy_cache = EmaAtrCache::default();
     strategy_cache.set_audit(scope.audit.clone());
     let mut position_open = false;
     let mut last_error = None;
     let clock = SystemClock;
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = async {
+        let released = async {
+            match supervisor {
+                // An error means that the watching thread is gone: stop as well.
+                Some(ended) => drop(ended.await),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            () = released => Ok(()),
+        }
+    };
     tokio::pin!(shutdown);
     loop {
         let review = tokio::select! {
@@ -375,13 +465,19 @@ async fn serve_exchange(
                 if trend.rx.is_closed() {
                     trend = CandleFeed::subscribe(adapter, &symbol, &settings.strategy.trend_timeframe).await?;
                 }
-                true
+                let now = clock.now_ms();
+                pace.due(position_open, entry.latest_closed(now), controller.operator_paused(), || {
+                    adapter.connection().request_budget()
+                })
             }
             update = book.changed() => {
                 if update.is_err() {
                     book = adapter.subscribe_book_updates().map_err(|error| error.to_string())?;
                 }
-                position_open && last_book_review.elapsed() >= Duration::from_millis(500)
+                // Price moves matter to an open position, as far as the budget allows.
+                position_open
+                    && pace.last.elapsed() >= MIN_REVIEW
+                    && adapter.connection().request_budget() >= SPARE_BUDGET
             }
             candle = entry.rx.recv(), if !entry.rx.is_closed() || !entry.rx.is_empty() => {
                 if let Some(candle) = candle {
@@ -400,6 +496,7 @@ async fn serve_exchange(
                 false
             }
         };
+        controller.record_loop(clock.now_ms());
         let active = match active_settings(controller, settings, adapter.slippage_bps(), venue_fees)
         {
             Ok(active) => active,
@@ -414,8 +511,9 @@ async fn serve_exchange(
         if !review {
             continue;
         }
-        last_book_review = Instant::now();
         let now = clock.now_ms();
+        let paused = controller.operator_paused();
+        pace.start(entry.latest_closed(now), paused);
         let scope_id = scope.scope_id();
         if matches!(
             store
@@ -430,7 +528,6 @@ async fn serve_exchange(
                 scope.epoch = lease.epoch;
             }
         }
-        let paused = controller.operator_paused();
         let status = match maintain_exchange(
             adapter,
             store,
@@ -444,6 +541,7 @@ async fn serve_exchange(
         {
             Ok(status) => {
                 last_error = None;
+                pace.settled = true;
                 status
             }
             Err(error) => {
@@ -451,6 +549,7 @@ async fn serve_exchange(
                     eprintln!("exchange reconciliation pending: {error}");
                 }
                 last_error = Some(error);
+                pace.settled = false;
                 reconciliation_pending(clock.now_ms())
             }
         };
@@ -493,7 +592,11 @@ async fn serve_exchange(
             fields.insert("clockSkew".into(), clock_skew_status(adapter));
         }
         publish(store, controller, scope.bot, status, now).await?;
-        if controller.entries_allowed_at(clock.now_ms()) {
+        // Also while entries are blocked: the first evaluation works through the
+        // whole history, too long a wait once a signal is there.
+        if position_open {
+            waiting = None;
+        } else {
             let checkpoints = PgStrategyCheckpoints {
                 store,
                 lease_id: &scope_id,
@@ -516,31 +619,42 @@ async fn serve_exchange(
                     if evaluation.readiness == Readiness::Ready {
                         last_evaluated = Some(close);
                     }
-                    if let Some(signal) = evaluation
+                    waiting = evaluation
                         .signal
-                        .filter(|_| controller.entries_allowed_at(clock.now_ms()))
-                    {
-                        let mut tracker = RunTracker::default();
-                        let entry = ExchangeEntry {
-                            signal: &signal,
-                            config: &active.risk,
-                            capital: active.capital,
-                            portfolio_limits: active.portfolio_limits,
-                            entries_paused: !controller.entries_allowed_at(clock.now_ms()),
-                            operator_paused: Some(&|| {
-                                !controller.entries_allowed_at(clock.now_ms())
-                            }),
-                        };
-                        if let Err(error) =
-                            run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
-                                .await
-                        {
-                            eprintln!("exchange entry cycle: {error}");
-                        }
-                    }
+                        .map(|signal| (active.strategy.clone(), signal));
                 }
                 Ok(None) => {}
                 Err(error) => eprintln!("exchange strategy pending: {error}"),
+            }
+            // A signal found while entries are blocked waits for them, until its
+            // candle is no longer the last one or the strategy changes.
+            waiting = waiting.filter(|(strategy, signal)| {
+                *strategy == active.strategy
+                    && clock.now_ms() - signal.candle_close_time < signal.entry_interval_ms
+            });
+            if waiting.is_some()
+                && controller.entries_allowed_at(clock.now_ms())
+                && adapter.connection().reserve_budget(ENTRY_BUDGET)
+            {
+                if let Some((_, signal)) = waiting.take() {
+                    let mut tracker = RunTracker::default();
+                    let entry = ExchangeEntry {
+                        signal: &signal,
+                        config: &active.risk,
+                        capital: active.capital,
+                        portfolio_limits: active.portfolio_limits,
+                        entries_paused: !controller.entries_allowed_at(clock.now_ms()),
+                        operator_paused: Some(&|| !controller.entries_allowed_at(clock.now_ms())),
+                    };
+                    if let Err(error) =
+                        run_exchange_entry(adapter, store, &clock, scope, &mut tracker, &entry)
+                            .await
+                    {
+                        eprintln!("exchange entry cycle: {error}");
+                    }
+                    pace.settled = false;
+                }
+                adapter.connection().release_budget();
             }
         }
     }
@@ -592,11 +706,23 @@ fn credential(name: &str) -> Result<SecretString, String> {
 }
 
 async fn run_async(args: &[String]) -> Result<(), String> {
-    let config_file =
-        super::flag_value(args, "--config").ok_or("exchange mode requires --config <path>")?;
-    let settings: Settings =
-        serde_json::from_str(&fs::read_to_string(config_file).map_err(|error| error.to_string())?)
-            .map_err(|error| format!("invalid exchange configuration: {error}"))?;
+    let supervised = args.iter().any(|arg| arg == "--supervised");
+    let (launch, supervisor) = if supervised {
+        let (launch, stopped) = supervised::read()?;
+        (Some(launch), Some(stopped))
+    } else {
+        (None, None)
+    };
+    let settings: Settings = match &launch {
+        Some(launch) => launch.config.clone(),
+        None => {
+            let config_file = super::flag_value(args, "--config")
+                .ok_or("exchange mode requires --config <path>")?;
+            let text = fs::read_to_string(config_file).map_err(|error| error.to_string())?;
+            serde_json::from_str(&text)
+                .map_err(|error| format!("invalid exchange configuration: {error}"))?
+        }
+    };
     settings.strategy.build(&settings.market)?;
     risk_engine::PerpetualRisk::new(settings.risk.clone(), 30_000)
         .map_err(|error| error.to_string())?;
@@ -607,22 +733,36 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         return Err("invalid exchange scope or capital".into());
     }
     validate_instance(&settings)?;
-    let account = credential("ROBOPER_HYPERLIQUID_ACCOUNT")?
-        .expose_secret()
-        .to_ascii_lowercase();
-    let secret = credential("ROBOPER_HYPERLIQUID_SECRET")?;
-    let database_url = credential("ROBOPER_DATABASE_URL")?;
-    let adapter = HyperliquidAdapter::new(
-        &account,
-        secret,
-        settings.network == Network::Testnet,
-        &settings.market,
-    )
-    .map_err(|_| "invalid exchange credentials or market")?
-    .with_slippage_bps(settings.risk.slippage_bps)
-    .map_err(|error| error.to_string())?
-    .with_max_clock_skew_ms(settings.risk.max_clock_skew_ms)
-    .map_err(|error| error.to_string())?;
+    let (account, database_url, adapter) = match launch {
+        Some(launch) => {
+            let adapter = launch.adapter()?;
+            (
+                launch.account.to_ascii_lowercase(),
+                launch.database_url,
+                adapter,
+            )
+        }
+        None => {
+            let account = credential("ROBOPER_HYPERLIQUID_ACCOUNT")?
+                .expose_secret()
+                .to_ascii_lowercase();
+            let secret = credential("ROBOPER_HYPERLIQUID_SECRET")?;
+            let database_url = credential("ROBOPER_DATABASE_URL")?;
+            let adapter = HyperliquidAdapter::new(
+                &account,
+                secret,
+                settings.network == Network::Testnet,
+                &settings.market,
+            )
+            .map_err(|_| "invalid exchange credentials or market")?;
+            (account, database_url, adapter)
+        }
+    };
+    let adapter = adapter
+        .with_slippage_bps(settings.risk.slippage_bps)
+        .map_err(|error| error.to_string())?
+        .with_max_clock_skew_ms(settings.risk.max_clock_skew_ms)
+        .map_err(|error| error.to_string())?;
     let fees = adapter
         .fees()
         .await
@@ -653,6 +793,10 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     scope.epoch = lease.epoch;
     let result = async {
+        adapter
+            .prepare()
+            .await
+            .map_err(|error| format!("exchange account check failed: {error}"))?;
         let configured = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
         store
             .register_bot_settings(scope.bot, &configured, now)
@@ -666,8 +810,14 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             .and_then(|bot| bot.get("settings").cloned())
             .unwrap_or_else(|| configured.clone());
         let mut effective = current.clone();
-        merge_missing_settings(&mut effective, &configured);
-        if effective != current
+        if supervised {
+            supervised::adopt_settings(&store, scope.bot, &current, &configured).await?;
+            effective = configured;
+        } else {
+            merge_missing_settings(&mut effective, &configured);
+        }
+        if !supervised
+            && effective != current
             && !store
                 .update_bot_settings_guarded(scope.bot, &current, &effective, SystemClock.now_ms())
                 .await
@@ -700,6 +850,12 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         let listen = super::flag_value(args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
         let mut server = spawn_controller_server(&listen, controller.clone())?;
         eprintln!("controller HTTP listening on {}", server.local_url());
+        if supervised {
+            println!(
+                "{}",
+                json!({"event": "started", "controller": server.local_url()})
+            );
+        }
         eprintln!(
             "hyperliquid connection: {:?}",
             adapter.details().link
@@ -726,7 +882,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             }
         };
         let result = tokio::select! {
-            result = serve_exchange(&adapter, &store, &mut scope, &settings, &controller, fees) => result,
+            result = serve_exchange(&adapter, &store, &mut scope, &settings, &controller, fees, supervisor) => result,
             _ = capture => Err("exchange history worker stopped".into()),
         };
         server.shutdown();

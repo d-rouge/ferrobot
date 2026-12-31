@@ -1,8 +1,9 @@
 # Bot controller
 
-`roboperp-controller` runs one `roboperp-bot` process per bot, for paper bots on
-public Lighter data. It is the only component that starts or stops them. It
-holds no exchange key and cannot place a real order.
+`roboperp-controller` runs one `roboperp-bot` process per bot: paper bots on
+public Lighter data, and bots that trade on Hyperliquid testnet. It is the only
+component that starts or stops them. It has no mainnet mode, and refuses mainnet
+accounts and bots.
 
 The panel owns users and bot settings. The controller owns what each bot should
 be doing (running, paused, stopped), its process and its results.
@@ -19,8 +20,11 @@ It uses the [execution database](../README.md#execution-database), in its own
    ROBOPER_DATABASE_MIGRATION_URL='postgres://owner@127.0.0.1:5432/ferrobot' roboperp-controller migrate
    ```
 
-2. Apply [the role](../deploy/postgres-controller-role.sql) with the same role,
-   and create a login in `roboperp_controller`. Never use the bots' login.
+   This also updates the schema of the bots.
+2. Apply [the bots' roles](../deploy/postgres-roles.sql) and [the controller's
+   role](../deploy/postgres-controller-role.sql) with the same role, and create a
+   login in `roboperp_controller`. Never use the bots' login. Repeat after an
+   upgrade that adds a table.
 3. Create the token that the panel will present, 32 characters or more:
    `openssl rand -hex 32`.
 4. Start it:
@@ -38,6 +42,37 @@ It uses the [execution database](../README.md#execution-database), in its own
 With Docker, put `database-url` and `token` in `secrets/controller/`, readable
 by UID 10001, and run `docker compose --profile controller up -d controller`.
 Docker restarts the controller, and the controller brings the bots back.
+
+### Exchange bots
+
+Without these two secrets the controller runs paper bots only. Each accepts the
+plain or the `_FILE` form, and one without the other is an error.
+
+| Variable | Content |
+| --- | --- |
+| `ROBOPER_CONTROLLER_KEY` | Master key that encrypts the API keys: `openssl rand -hex 32` |
+| `ROBOPER_BOT_DATABASE_URL` | Execution database, with a login in `roboperp_bot` |
+
+**Keep a copy of the master key apart from the database backups.** Without it the
+saved API keys are lost, and with both anyone can read them. The controller
+refuses to start with a master key that did not encrypt the saved ones. There is
+no tool to change it: remove the API keys, change it, add them again.
+
+With Docker, put `key` and `bot-database-url` in `secrets/controller/` too and
+add the second file:
+
+```bash
+docker compose -f compose.yaml -f compose.testnet.yaml --profile controller up -d controller
+```
+
+`--max-hyperliquid-bots` is 3 by default and 4 at most, see [below](#exchange-bots-1).
+`--hyperliquid-testnet-url` points to another address of the testnet API. To try
+everything without an account, run the simulated venue of the tests and pass
+`--hyperliquid-testnet-url http://127.0.0.1:8091`:
+
+```bash
+cargo run -p roboperp-controller --example fake-hyperliquid
+```
 
 Traffic is plain HTTP with a bearer token. Keep it on the loopback interface or
 a private network.
@@ -60,8 +95,44 @@ a private network.
   Each bot holds one connection, and launches are 6 seconds apart. A start over
   `--max-lighter-bots` is refused. Other programs behind the same address are
   not counted.
-- **Files.** `STATE_DIR/BOT_ID/state.json` is the bot's ledger and the source of
-  its results. Back it up: it is not in the database.
+- **Files.** `STATE_DIR/BOT_ID/state.json` is the ledger of a paper bot and the
+  source of its results. Back it up: it is not in the database. Exchange bots keep
+  theirs in the database.
+
+### Exchange bots
+
+- **Accounts and keys.** A user saves the public address of a testnet account and
+  the private key of an API wallet for each bot. The controller derives the
+  wallet's address, asks Hyperliquid whether that account approved it, and refuses
+  the key otherwise. It also refuses the key of the account itself, which could
+  withdraw. No answer, log or error ever contains a key.
+- **Where a key is.** Encrypted (XChaCha20-Poly1305, bound to its owner, account
+  and wallet) in the `controller` schema, which the bots' role cannot read. At
+  each launch the controller decrypts the one key of that bot and writes it to the
+  standard input of its process: never in arguments, environment or files.
+- **One bot per key, one per market.** The database refuses a second active bot
+  with the same key, or on the same market of the same address, whoever owns it.
+- **First start.** Always paused. The user resumes it after checking it.
+- **After a restart** the bot first reads its orders and position on the exchange,
+  and opens nothing until they agree with its ledger. A pause holds.
+- **Never abandoned.** A position may be open, so the controller keeps restarting
+  an exchange bot, at most a minute apart, and never marks it `failed`. An
+  exchange that does not answer is not a reason to restart: the bot stays up and
+  opens nothing. Only a loop without progress for 3 minutes is.
+- **Stop.** The position stays open on the exchange with its stop and target.
+  Nobody watches it until the next start. Pause to keep it watched.
+- **Fixed after the first start.** Mode, account, market and capital. The key can
+  be replaced by stopping the bot and starting it with another.
+- **Request limit.** Hyperliquid allows [a weight of 1,200 a minute per IP
+  address](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits).
+  Controller and bots count together, in `STATE_DIR/hyperliquid-request-budget`.
+  A bot spends about 150 a minute and an entry about 300 at once. When less is
+  left the entry waits, as long as its candle is the last one. Other programs
+  behind the same address are not counted.
+- **Daily audit.** After 00:15 UTC the controller runs `roboperp-bot audit daily`
+  for each bot that was active on the day just ended, one at a time, with up to 3
+  attempts. If the controller is down for a whole day, that day is not audited:
+  run the command by hand.
 
 ## HTTP API
 
@@ -81,8 +152,9 @@ Request bodies are at most 16 KiB and unknown fields are refused.
 | `GET /{botId}/trades?limit=50&before=N` | `{"items": [Trade], "next": N or null}` |
 | `GET /{botId}/trades/{tradeId}` | `Trade`, or `404 trade_not_found` |
 
-`GET /v1/markets` returns the markets a bot can trade, read from Lighter at most
-a minute earlier, or `502 venue_unavailable`. It never returns an older reading.
+`GET /v1/markets?mode=paper` returns the markets a bot can trade, read from
+Lighter, or from Hyperliquid testnet with `mode=testnet`, at most a minute
+earlier, or `502 venue_unavailable`. It never returns an older reading.
 
 ```json
 {"readAt": "2026-12-31T19:50:00Z", "items": [{"market": "BTC", "maxLeverage": 50}]}
@@ -91,6 +163,25 @@ a minute earlier, or `502 venue_unavailable`. It never returns an older reading.
 Commands return at once with the bot as it is at that moment. Read the bot again
 to follow its `state`. Repeating a command is harmless. A bot that was never
 started is unknown here: `404 not_found`.
+
+### Accounts
+
+| Request, under `/v1/owners/{ownerId}/accounts` | Answer |
+| --- | --- |
+| `GET` (no suffix) | `{"enabled": true, "items": [Account]}`. `enabled` is false when the controller runs paper bots only |
+| `POST` (no suffix) | `Account`. Body `{"name", "venue": "hyperliquid", "network": "testnet", "address"}` |
+| `DELETE /{accountId}` | `{}`. Not while a bot uses it, or has used it |
+| `POST /{accountId}/keys` | `Key`. Body `{"label", "secret"}` |
+| `DELETE /{accountId}/keys/{keyId}` | `{}`. Not while an active bot uses it |
+
+`Account` has `accountId`, `name`, `venue`, `network`, `address`, `createdAt` and
+`keys`. `Key` has `keyId`, `label`, `agentAddress` (public), `createdAt` and
+`usedByBot` (the ID of the active bot, or `null`). A key can never be read back. A
+user has at most 20 accounts and an account 50 keys.
+
+`GET /v1/owners/{ownerId}/bots/{botId}/audit` returns the last daily audit,
+`{"last": {"day", "verdict", "summary"}}`, or `{"last": null}`. Verdicts:
+`conforme`, `conforme_con_rilievi`, `non_determinabile`, `non_conforme`.
 
 ### Start
 
@@ -111,10 +202,13 @@ started. A paused bot is started again with `resume`, not `start`.
 }
 ```
 
+An exchange bot has `"mode": "testnet"` and
+`"exchange": {"accountId": "...", "keyId": "..."}`. Its first start is paused.
+
 `riskPerTrade`, `maxDailyLoss` and `maxDrawdown` are fractions. The controller
 sets no maximum of its own on them: fractions go up to 1, `riskPerTrade` cannot
 exceed `maxDailyLoss`, and `leverage` goes up to what Lighter allows on that
-market. It adds the rest: fee, precision and minimum order from Lighter's public
+market, or Hyperliquid for an exchange bot. It adds the rest: fee, precision and minimum order from Lighter's public
 catalogue; 2 basis points of slippage; a cooldown of 2 candles; no entry while
 the spread is above 10 basis points or the ATR above 5% of the price.
 
@@ -183,13 +277,25 @@ Newest first. `number` counts from 1 and never changes. `limit` is between 1 and
 | 409 `bot_active` | Stop the bot before starting it with other settings |
 | 409 `bot_stopping` | Still stopping, try again in a few seconds |
 | 409 `bot_stopped` | Pause and resume need an active bot |
-| 409 `ledger_conflict` | Market and capital cannot change after the first start. Create another bot |
-| 409 `connection_limit` | The controller runs as many Lighter bots as it is allowed to |
+| 409 `ledger_conflict` | Mode, account, market and capital cannot change after the first start. Create another bot |
+| 409 `connection_limit` | The controller runs as many bots on that venue as it is allowed to |
+| 400 `invalid_request` | The body is not what the route expects. It is never quoted |
+| 400 `invalid_name`, `invalid_venue`, `invalid_network`, `invalid_address` | Wrong field of an account or key |
+| 400 `invalid_key` | Not a private key |
+| 400 `account_key_refused` | The key of the account itself. Use an API wallet |
+| 400 `key_not_authorized` | The account has not approved this API wallet on testnet |
+| 403 `mainnet_disabled` | Mainnet accounts and bots are refused |
+| 404 `account_not_found`, `key_not_found` | Unknown, or of another owner |
+| 409 `exchange_disabled` | The controller runs paper bots only |
+| 409 `account_exists`, `key_exists` | Already saved |
+| 409 `account_in_use`, `key_in_use` | A bot uses it |
+| 409 `market_in_use` | Another active bot trades this market on this account |
+| 409 `limit_reached` | Too many accounts or keys |
 | 500 `ledger_unreadable` | The saved results cannot be read. Nothing is guessed |
-| 502 `venue_unavailable` | Lighter's catalogue cannot be read, try again |
+| 502 `venue_unavailable` | The exchange cannot be read, or its request limit is reached. Try again |
 | 503 `database_unavailable` | The controller's database does not answer |
 
 ## Not here yet
 
-Exchange bots, backtest jobs and notifications. A `failed` bot is visible only
-through its `state`.
+Backtest jobs, mainnet and notifications. A `failed` bot is visible only through
+its `state`.

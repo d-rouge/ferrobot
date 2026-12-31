@@ -439,6 +439,7 @@ pub(super) fn protection_order_roles(
     ids
 }
 
+/// Whether the orders on the venue were touched, so must be read again.
 async fn reconcile_protection_generation(
     venue: &dyn QualificationVenue,
     persistence: &dyn QualificationPersistence,
@@ -446,7 +447,7 @@ async fn reconcile_protection_generation(
     scope: &QualificationScope<'_>,
     state: &mut LiveState,
     position: &OpenPosition,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let entry = state
         .safety
         .intents
@@ -478,7 +479,7 @@ async fn reconcile_protection_generation(
         }
     }
     if generation <= entry.protection_generation && entry.retired_protection.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let exposure = venue
@@ -663,7 +664,7 @@ async fn reconcile_protection_generation(
         state.observe(now, scope, snapshot)?;
         state.save(persistence, scope, now).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn signed_quantity(position: &OpenPosition) -> Decimal {
@@ -745,6 +746,8 @@ pub(super) async fn review_exchange_open(
     position: &OpenPosition,
     funding: Option<&FundingForecast>,
     review_slippage: Option<f64>,
+    // Position and orders just read by the caller, with their time.
+    observed: Option<(Decimal, Vec<DomainOpenOrder>, i64)>,
     tracker: &mut RunTracker,
 ) -> Result<PositionRiskDecision, String> {
     let symbol = venue.scoped_symbol(scope)?;
@@ -759,19 +762,25 @@ pub(super) async fn review_exchange_open(
         .inspect_err(|error| scope.failure("risk_book_quote", error))
         .map_err(|error| error.to_string())?;
     let quoted_at_ms = observation_time(quoted_at, clock, max_clock_skew_ms)?;
-    let exposure = venue
-        .position_size(&symbol)
-        .await
-        .inspect_err(|error| scope.failure("position_size", error))
-        .map_err(|error| error.to_string())?;
-    let orders = venue
-        .open_orders(&symbol)
-        .await
-        .inspect_err(|error| scope.failure("open_orders", error))
-        .map_err(|error| error.to_string())?;
+    let (exposure, orders, protected_at) = match observed {
+        Some(observed) => observed,
+        None => {
+            let exposure = venue
+                .position_size(&symbol)
+                .await
+                .inspect_err(|error| scope.failure("position_size", error))
+                .map_err(|error| error.to_string())?;
+            let orders = venue
+                .open_orders(&symbol)
+                .await
+                .inspect_err(|error| scope.failure("open_orders", error))
+                .map_err(|error| error.to_string())?;
+            (exposure, orders, clock.now_ms())
+        }
+    };
     let verified_at = clock.now_ms();
     let snapshot = protection.check(exposure, position, &orders);
-    state.observe(verified_at, scope, snapshot.clone())?;
+    state.observe(protected_at, scope, snapshot.clone())?;
     if exposure != signed_quantity(position) || snapshot.status != ExposureStatus::Protected {
         state.save(persistence, scope, verified_at).await?;
         return Err(format!(
@@ -838,7 +847,7 @@ pub(super) async fn review_exchange_open(
                 trigger: RiskTrigger::Book,
                 now_ms: verified_at,
                 quote_as_of_ms: quoted_at_ms,
-                protection_as_of_ms: verified_at,
+                protection_as_of_ms: protected_at,
                 mark_price: mark,
                 executable_close_price: executable,
                 stop_trigger: protection.stop_trigger,
@@ -1268,22 +1277,31 @@ pub async fn maintain_exchange(
         .inspect_err(|error| scope.failure("open_orders", error))
         .map_err(|error| error.to_string())?;
     if let Some(position) = state.position() {
+        let settled = exposure == signed_quantity(&position)
+            && !state
+                .safety
+                .risk_intents
+                .values()
+                .any(|intent| intent.is_unresolved());
         reconcile_exchange_exits(
             venue, clock, scope, &mut state, &symbol, &position, exposure,
         )
         .await?;
         // Save known executions before attempting any subsequent mutation.
         state.save(persistence, scope, clock.now_ms()).await?;
-        exposure = venue
-            .position_size(&symbol)
-            .await
-            .inspect_err(|error| scope.failure("position_size", error))
-            .map_err(|error| error.to_string())?;
-        orders = venue
-            .open_orders(&symbol)
-            .await
-            .inspect_err(|error| scope.failure("open_orders", error))
-            .map_err(|error| error.to_string())?;
+        // Nothing to account for means nothing new to read.
+        if !settled {
+            exposure = venue
+                .position_size(&symbol)
+                .await
+                .inspect_err(|error| scope.failure("position_size", error))
+                .map_err(|error| error.to_string())?;
+            orders = venue
+                .open_orders(&symbol)
+                .await
+                .inspect_err(|error| scope.failure("open_orders", error))
+                .map_err(|error| error.to_string())?;
+        }
     }
     if let Some(position) = state.position() {
         if exposure == signed_quantity(&position)
@@ -1293,7 +1311,7 @@ pub async fn maintain_exchange(
                 .values()
                 .any(|intent| intent.is_unresolved())
         {
-            if reconcile_protection_generation(
+            let renewed = reconcile_protection_generation(
                 venue,
                 persistence,
                 clock,
@@ -1301,9 +1319,8 @@ pub async fn maintain_exchange(
                 &mut state,
                 &position,
             )
-            .await
-            .is_err()
-            {
+            .await;
+            if renewed.is_err() {
                 let proof = ProtectionEvidence::load(venue, &symbol, &state, &position).await?;
                 if proof.check(exposure, &position, &orders).status != ExposureStatus::Protected {
                     let mut tracker = RunTracker::default();
@@ -1319,16 +1336,18 @@ pub async fn maintain_exchange(
                     .await?;
                 }
             }
-            exposure = venue
-                .position_size(&symbol)
-                .await
-                .inspect_err(|error| scope.failure("position_size", error))
-                .map_err(|error| error.to_string())?;
-            orders = venue
-                .open_orders(&symbol)
-                .await
-                .inspect_err(|error| scope.failure("open_orders", error))
-                .map_err(|error| error.to_string())?;
+            if renewed != Ok(false) {
+                exposure = venue
+                    .position_size(&symbol)
+                    .await
+                    .inspect_err(|error| scope.failure("position_size", error))
+                    .map_err(|error| error.to_string())?;
+                orders = venue
+                    .open_orders(&symbol)
+                    .await
+                    .inspect_err(|error| scope.failure("open_orders", error))
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     let position = state.position();
@@ -1433,6 +1452,7 @@ pub async fn maintain_exchange(
                 &position,
                 None,
                 None,
+                Some((exposure, orders, now)),
                 &mut tracker,
             )
             .await?;
@@ -1515,14 +1535,23 @@ pub async fn maintain_exchange(
         })
         .and_then(|as_of| state.runtime.accounting(as_of, state.verified_mark).ok())
         .map(|accounting| accounting.equity);
-    crate::runtime_status::build_effective_state(&crate::runtime_status::RuntimeStatusInput {
-        runtime: &state.runtime,
-        safety: &state.safety,
-        now_ms: now,
-        safety_config: &crate::runtime_status::EXCHANGE_FRESHNESS,
-        equity,
-        portfolio_decision: None,
-    })
+    let mut status =
+        crate::runtime_status::build_effective_state(&crate::runtime_status::RuntimeStatusInput {
+            runtime: &state.runtime,
+            safety: &state.safety,
+            now_ms: now,
+            safety_config: &crate::runtime_status::EXCHANGE_FRESHNESS,
+            equity,
+            portfolio_decision: None,
+        })?;
+    // Price of the open position, for readers of the saved state.
+    if let (Some(price), Some(fields)) = (state.verified_mark, status.as_object_mut()) {
+        fields.insert(
+            "mark".into(),
+            serde_json::json!({"price": price, "observedAtMs": now}),
+        );
+    }
+    Ok(status)
 }
 
 pub(super) async fn release_verified_entry_reservation(

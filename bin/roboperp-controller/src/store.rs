@@ -10,7 +10,8 @@ use std::time::Duration;
 
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
-const COLUMNS: &str = "bot_id, owner_id, revision, settings, launch, desired, failure";
+const COLUMNS: &str = "bot_id, owner_id, revision, settings, launch, desired, failure,
+    account_id, key_id, exchange_address, exchange_market";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +31,16 @@ impl Desired {
     }
 }
 
+/// The part of an exchange account that one bot uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub account_id: String,
+    /// `None` after the user removed the key.
+    pub key_id: Option<String>,
+    pub address: String,
+    pub market: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Bot {
     pub id: String,
@@ -39,10 +50,48 @@ pub struct Bot {
     pub launch: Value,
     pub desired: Desired,
     pub failure: Option<String>,
+    /// Only for a bot that trades on an exchange.
+    pub exchange: Option<Binding>,
+}
+
+/// Why a bot could not be saved.
+#[derive(Debug)]
+pub enum SaveError {
+    /// The ID belongs to another owner.
+    OtherOwner,
+    KeyInUse,
+    MarketInUse,
+    /// Removed while the bot was starting.
+    KeyRemoved,
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for SaveError {
+    fn from(error: sqlx::Error) -> Self {
+        let constraint = error
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::constraint);
+        match constraint {
+            Some("bots_active_key") => Self::KeyInUse,
+            Some("bots_active_market") => Self::MarketInUse,
+            Some(name) if name.starts_with("bots_key_id") => Self::KeyRemoved,
+            _ => Self::Database(error),
+        }
+    }
 }
 
 fn decode(row: &PgRow) -> Result<Bot, sqlx::Error> {
     let desired: String = row.try_get("desired")?;
+    let account: Option<String> = row.try_get("account_id")?;
+    let exchange = match account {
+        Some(account_id) => Some(Binding {
+            account_id,
+            key_id: row.try_get("key_id")?,
+            address: row.try_get("exchange_address")?,
+            market: row.try_get("exchange_market")?,
+        }),
+        None => None,
+    };
     Ok(Bot {
         id: row.try_get("bot_id")?,
         owner: row.try_get("owner_id")?,
@@ -56,6 +105,7 @@ fn decode(row: &PgRow) -> Result<Bot, sqlx::Error> {
             other => return Err(sqlx::Error::Decode(format!("desired state {other}").into())),
         },
         failure: row.try_get("failure")?,
+        exchange,
     })
 }
 
@@ -93,6 +143,10 @@ impl Store {
                 .acquire_timeout(Duration::from_secs(5))
                 .connect_lazy_with(options),
         ))
+    }
+
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.0
     }
 
     pub async fn check_schema(&self) -> Result<(), String> {
@@ -142,15 +196,38 @@ impl Store {
         row.as_ref().map(decode).transpose()
     }
 
-    /// Save a bot about to start. False if the ID belongs to another owner.
-    pub async fn save(&self, bot: &Bot) -> Result<bool, sqlx::Error> {
+    /// Stopped bots that traded this market of this exchange account.
+    pub async fn stopped_on(
+        &self,
+        address: &str,
+        market: &str,
+        except: &str,
+    ) -> Result<Vec<Bot>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM controller.bots WHERE exchange_address = $1
+             AND exchange_market = $2 AND bot_id <> $3 AND desired = 'stopped'"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(address)
+            .bind(market)
+            .bind(except)
+            .fetch_all(&self.0)
+            .await?;
+        rows.iter().map(decode).collect()
+    }
+
+    /// Save a bot about to start.
+    pub async fn save(&self, bot: &Bot) -> Result<(), SaveError> {
+        let exchange = bot.exchange.as_ref();
         let result = sqlx::query(
             "INSERT INTO controller.bots
-                 (bot_id, owner_id, revision, settings, launch, desired, failure)
-             VALUES ($1, $2, $3, $4, $5, $6, NULL)
+                 (bot_id, owner_id, revision, settings, launch, desired, failure,
+                  account_id, key_id, exchange_address, exchange_market)
+             VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10)
              ON CONFLICT (bot_id) DO UPDATE SET revision = excluded.revision,
                  settings = excluded.settings, launch = excluded.launch,
-                 desired = excluded.desired, failure = NULL, updated_at = now()
+                 desired = excluded.desired, failure = NULL, updated_at = now(),
+                 key_id = excluded.key_id
              WHERE bots.owner_id = excluded.owner_id",
         )
         .bind(&bot.id)
@@ -159,9 +236,79 @@ impl Store {
         .bind(Json(&bot.settings))
         .bind(Json(&bot.launch))
         .bind(bot.desired.as_str())
+        .bind(exchange.map(|e| &e.account_id))
+        .bind(exchange.and_then(|e| e.key_id.as_ref()))
+        .bind(exchange.map(|e| &e.address))
+        .bind(exchange.map(|e| &e.market))
         .execute(&self.0)
         .await?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(SaveError::OtherOwner)
+        }
+    }
+
+    /// Exchange bots that may have worked on this day.
+    pub(crate) async fn to_audit(
+        &self,
+        day: chrono::NaiveDate,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT bot_id FROM controller.bots
+             WHERE account_id IS NOT NULL
+               AND created_at < ($1 + 1)::timestamp AT TIME ZONE 'UTC'
+               AND (desired <> 'stopped' OR updated_at >= $1::timestamp AT TIME ZONE 'UTC')
+             ORDER BY bot_id",
+        )
+        .bind(day)
+        .fetch_all(&self.0)
+        .await
+    }
+
+    /// What an exchange bot saved: its journal, then its last status.
+    pub(crate) async fn exchange_ledger(
+        &self,
+        id: &str,
+        binding: &Binding,
+    ) -> Result<Option<(Option<Value>, Value)>, sqlx::Error> {
+        // The bot names its lease this way.
+        let lease = format!(
+            "{id}:testnet:{}:exchange:{}",
+            binding.market, binding.address
+        );
+        let row = sqlx::query(
+            "SELECT l.checkpoint -> 'risk' AS risk, b.runtime FROM bot.bots b
+             LEFT JOIN bot.execution_leases l ON l.lease_id = $2 WHERE b.bot_id = $1",
+        )
+        .bind(id)
+        .bind(lease)
+        .fetch_optional(&self.0)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some((row.try_get("risk")?, row.try_get("runtime")?)))
+    }
+
+    /// The controller must be able to read what the bots save, and to open the
+    /// keys it saved earlier.
+    pub(crate) async fn check_exchange(&self, master_key: &str) -> Result<(), String> {
+        sqlx::query("SELECT FROM bot.bots, bot.execution_leases LIMIT 1")
+            .execute(&self.0)
+            .await
+            .map_err(|error| format!("the tables of the bots cannot be read: {error}"))?;
+        let other: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM controller.exchange_keys WHERE master_key <> $1)",
+        )
+        .bind(master_key)
+        .fetch_one(&self.0)
+        .await
+        .map_err(|error| error.to_string())?;
+        if other {
+            return Err("the saved keys were encrypted with another master key".into());
+        }
+        Ok(())
     }
 
     pub async fn set_desired(&self, id: &str, desired: Desired) -> Result<(), sqlx::Error> {

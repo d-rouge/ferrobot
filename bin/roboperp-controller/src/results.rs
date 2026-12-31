@@ -1,10 +1,12 @@
-//! Trades and totals, computed from the ledger that the paper bot saves.
+//! Trades and totals, computed from the journal that each bot saves: a file for
+//! a paper bot, the shared database for an exchange bot.
 use chrono::{DateTime, Utc};
 use domain::model::{Direction, Timestamp};
 use domain::trace::Mode;
 use domain::Decimal;
 use journal::{trades, EventType, JournalEvent, ReplayEpoch, RiskJournal, SettledFunding, Trade};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -39,6 +41,14 @@ struct Scope {
 struct Quote {
     bid: Decimal,
     ask: Decimal,
+    observed_at_ms: i64,
+}
+
+/// Price of the open position in the status of an exchange bot.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Mark {
+    price: Decimal,
     observed_at_ms: i64,
 }
 
@@ -204,6 +214,64 @@ impl Ledger {
             Err(error) => return Err(error.to_string()),
         };
         Ok(Self { saved, capital })
+    }
+
+    /// From the journal and the last status that an exchange bot saved.
+    pub(crate) fn from_exchange(
+        risk: Option<Value>,
+        runtime: &Value,
+        capital: Decimal,
+    ) -> Result<Self, String> {
+        let decode = |error: serde_json::Error| error.to_string();
+        let risk: Option<SavedRisk> = risk
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(decode)?;
+        // Before its first order the bot has saved no scope yet.
+        let Some(risk) = risk.filter(|risk| risk.scope.is_some() || !risk.events.is_empty()) else {
+            return Ok(Self {
+                saved: None,
+                capital,
+            });
+        };
+        let mark = match runtime.get("mark") {
+            Some(mark) => {
+                let mark: Mark = serde_json::from_value(mark.clone()).map_err(decode)?;
+                Some((mark.price, mark.observed_at_ms))
+            }
+            None => None,
+        };
+        // An older price would hide what happened since the last execution.
+        let executed = risk.events.last().map(|event| {
+            let at = i64::try_from(event.timestamp.0).unwrap_or(i64::MAX);
+            (event.price, at)
+        });
+        let last_quote = mark
+            .filter(|(_, at)| executed.is_none_or(|(_, executed)| *at >= executed))
+            .or(executed)
+            .map(|(price, observed_at_ms)| Quote {
+                bid: price,
+                ask: price,
+                observed_at_ms,
+            });
+        let now_ms = runtime.get("asOf").and_then(Value::as_i64).unwrap_or(0);
+        Ok(Self {
+            saved: Some(Saved {
+                risk,
+                last_quote,
+                now_ms,
+            }),
+            capital,
+        })
+    }
+
+    /// Whether a position is still open.
+    pub(crate) fn is_open(&self) -> Result<bool, String> {
+        let Some(saved) = &self.saved else {
+            return Ok(false);
+        };
+        let trades = trades(&saved.risk.events, &saved.risk.funding).map_err(|error| error.0)?;
+        Ok(trades.last().is_some_and(|trade| trade.exit().is_none()))
     }
 
     pub fn results(&self) -> Result<Results, String> {

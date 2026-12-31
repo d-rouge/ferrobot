@@ -9,9 +9,11 @@
 //! The private key is held process-local via [`secrecy`] and never logged.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use provider::Spot;
+pub(crate) use provider::{active_perps, PerpMeta, Rates};
 
 use async_trait::async_trait;
 use domain::model::{
@@ -95,6 +97,7 @@ pub struct HyperliquidAdapter {
     spec: OnceCell<MarketSpec>,
     identity: OnceCell<()>,
     unified_usdc: OnceCell<usize>,
+    recent_carry: Mutex<Option<provider::RecentCarry>>,
 }
 
 impl HyperliquidAdapter {
@@ -197,6 +200,24 @@ impl HyperliquidAdapter {
         Ok(Self::from_connection(connection, market.into(), None))
     }
 
+    /// Build a testnet adapter against another address of the testnet API.
+    pub fn testnet_at(
+        account_address: impl AsRef<str>,
+        agent_secret: SecretString,
+        market: impl Into<String>,
+        endpoints: Endpoints,
+        config: ConnectionConfig,
+    ) -> Result<Self, ExchangeError> {
+        Self::with_endpoints(
+            account_address,
+            agent_secret,
+            Chain::Testnet,
+            market,
+            endpoints,
+            config,
+        )
+    }
+
     fn from_connection(
         connection: HyperliquidConnection,
         market: String,
@@ -217,6 +238,7 @@ impl HyperliquidAdapter {
             spec: OnceCell::new(),
             identity: OnceCell::new(),
             unified_usdc: OnceCell::new(),
+            recent_carry: Mutex::new(None),
         }
     }
 
@@ -277,6 +299,12 @@ impl HyperliquidAdapter {
             };
         }
         validate_market_symbol(&self.market, self.connection.chain().is_mainnet(), symbol)
+    }
+
+    /// Read once what every order needs, before there is one to send.
+    pub async fn prepare(&self) -> Result<(), ExchangeError> {
+        self.ensure_identity().await?;
+        self.resolve_market().await.map(|_| ())
     }
 
     /// Verify once that the signing key may act for the configured account.

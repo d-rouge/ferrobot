@@ -68,6 +68,10 @@ pub struct AccountGuardOutcome {
     pub snapshot: Option<PortfolioSnapshot>,
 }
 
+/// Longer than a reservation takes, and well within the life of a quote.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(100);
+
 /// Deterministic reservation ID for a bot scope and entry signal.
 pub fn reservation_id(scope_id: &str, signal_id: &str) -> String {
     format!("{scope_id}:{signal_id}")
@@ -110,10 +114,19 @@ pub(crate) async fn reserve_using_snapshot(
     }
     let started = Instant::now();
     let account_key = request.scope.account_key();
-    let lock = store
-        .acquire_account_risk_lock(&account_key, request.lock_ttl_ms, request.now_ms)
-        .await
-        .map_err(|error| error.to_string())?;
+    // Bots of one account often see a signal at the same candle close. The
+    // second one waits for its turn instead of losing the signal.
+    let lock = loop {
+        let now = elapsed_time(request.now_ms, started);
+        let lock = store
+            .acquire_account_risk_lock(&account_key, request.lock_ttl_ms, now)
+            .await
+            .map_err(|error| error.to_string())?;
+        if lock.is_some() || started.elapsed() >= LOCK_WAIT {
+            break lock;
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    };
     let Some(lock) = lock else {
         let outcome = blocked("account_guard_busy");
         publish_decision(store, request, &outcome, request.now_ms).await;

@@ -281,6 +281,7 @@ fn test_config() -> ConnectionConfig {
         route_buffer: 64,
         rate_limit_capacity: 10_000.0,
         rate_limit_refill_per_second: 10_000.0,
+        rate_limit_file: None,
     }
 }
 

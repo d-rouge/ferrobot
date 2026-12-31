@@ -1,0 +1,15 @@
+# Adds Hyperliquid testnet to the controller of compose.yaml:
+#   docker compose -f compose.yaml -f compose.testnet.yaml --profile controller up -d controller
+# See "Exchange bots" in docs/CONTROLLER.md for the two secrets.
+services:
+  controller:
+    environment:
+      ROBOPER_CONTROLLER_KEY_FILE: /run/secrets/controller_key
+      ROBOPER_BOT_DATABASE_URL_FILE: /run/secrets/bot_database_url
+    secrets: [controller_key, bot_database_url]
+
+secrets:
+  controller_key:
+    file: ${BOT_CONTROLLER_DIR:-./secrets/controller}/key
+  bot_database_url:
+    file: ${BOT_CONTROLLER_DIR:-./secrets/controller}/bot-database-url

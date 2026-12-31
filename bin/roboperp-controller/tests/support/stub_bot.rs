@@ -25,16 +25,42 @@ fn asked(name: &str) -> bool {
     std::fs::remove_file(name).is_ok()
 }
 
+fn audit(args: &[String]) {
+    note(&format!("audit {}", args.join(" ")));
+    if std::path::Path::new("bad-audit").exists() {
+        eprintln!("stub audit failure");
+        std::process::exit(1);
+    }
+    let bot = &args[args.iter().position(|arg| arg == "--bot").unwrap() + 1];
+    // The day that the test asks for.
+    let dir = format!("reports/audit/{bot}/2027-01-01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bundle = json!({"verdict": {"status": "conforme"}}).to_string();
+    std::fs::write(format!("{dir}/bundle.json"), bundle).unwrap();
+    std::fs::write(format!("{dir}/summary.md"), "# Audit").unwrap();
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "audit") {
+        return audit(&args);
+    }
     PAUSED.store(args.iter().any(|arg| arg == "--start-paused"), SeqCst);
     let mut start = String::new();
     std::io::stdin().lock().read_line(&mut start).unwrap();
     let start: Value = serde_json::from_str(&start).unwrap();
-    note(&format!("start {}", start["bot_name"].as_str().unwrap()));
-    for (name, _) in std::env::vars() {
-        note(&format!("env {name}"));
+    // An exchange bot receives its key next to its configuration.
+    let config = start.get("config").unwrap_or(&start);
+    note(&format!("start {}", config["bot_name"].as_str().unwrap()));
+    if let Some(secret) = start["secret"].as_str() {
+        note(&format!("secret of {} characters", secret.len()));
+    }
+    for arg in &args {
+        note(&format!("arg {arg}"));
+    }
+    for (name, value) in std::env::vars() {
+        note(&format!("env {name}={value}"));
     }
     if std::path::Path::new("crash").exists() {
         eprintln!("stub crash");

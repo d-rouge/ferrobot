@@ -253,6 +253,25 @@ fn token_bucket_enforces_weight_and_refills() {
 }
 
 #[test]
+fn processes_share_one_request_budget_and_can_set_part_of_it_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("budget");
+    let open = || TokenBucket::new(100.0, 0.001).share(&file).unwrap();
+    let (mut first, mut second) = (open(), open());
+    assert!(first.prepay(60.0));
+    // What one set aside is gone for the other, and at hand for the first.
+    assert!(!second.prepay(60.0));
+    assert!(second.try_take(35.0).is_none());
+    assert!(first.try_take(50.0).is_none());
+    assert!(second.try_take(10.0).is_some());
+    first.refund();
+    assert!(second.try_take(10.0).is_none());
+    // A damaged record does not lift the limit.
+    std::fs::write(&file, "damaged").unwrap();
+    assert!(first.try_take(100.0).is_some());
+}
+
+#[test]
 fn token_bucket_extreme_wait_returns_a_bounded_duration() {
     let mut bucket = TokenBucket::new(1.0, f64::MIN_POSITIVE);
     assert_eq!(bucket.try_take(2.0), Some(Duration::MAX));
