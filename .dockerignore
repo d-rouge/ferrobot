@@ -1,9 +1,10 @@
-# Allow only the locked workspace manifests and Rust sources.
+# Allow only the locked workspace manifests, Rust sources and SQL migrations.
 **
 !Cargo.toml
 !Cargo.lock
 !crates/**/Cargo.toml
 !crates/**/src/**/*.rs
+!crates/**/migrations/*.sql
 !bin/roboperp-bot/Cargo.toml
 !bin/roboperp-bot/src/**/*.rs
 !bin/roboperp-mcp/Cargo.toml
