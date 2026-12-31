@@ -245,6 +245,7 @@ impl Recorder {
                 | "daily_loss_limit"
                 | "risk_accounting_pending"
                 | "action_pending"
+                | "market_data_unavailable"
                 | "exchange_heartbeat_unverified"
                 | "exchange_reconciliation_pending"
                 | "runtime_state_invalid"

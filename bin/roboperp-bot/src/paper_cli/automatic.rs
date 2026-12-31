@@ -216,6 +216,7 @@ pub(super) async fn run(
 ) -> Result<()> {
     let name = feed.details().provider;
     let rt = session.runtime();
+    rt.set_without_prices(true);
     let mut jobs = JoinSet::new();
     let mut tick = interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -323,7 +324,11 @@ pub(super) async fn run(
                         }
                     });
                 }
-                let Some((book, time)) = feed.latest_quote()? else {
+                let quote = feed.latest_quote()?;
+                rt.set_without_prices(!quote.as_ref().is_some_and(|(_, time)| {
+                    i64::try_from(time.0).is_ok_and(|at| now - at <= plan.max_age)
+                }));
+                let Some((book, time)) = quote else {
                     if connected {
                         let details = feed.details();
                         emit(json!({

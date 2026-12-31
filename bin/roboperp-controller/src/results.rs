@@ -140,6 +140,11 @@ fn at(timestamp: Timestamp) -> Result<DateTime<Utc>, String> {
     time(i64::try_from(timestamp.0).map_err(|_| "time out of range")?)
 }
 
+/// Funding settles every hour, so only a passed hour can miss a payment.
+fn hour(timestamp: Timestamp) -> u64 {
+    timestamp.0 / 3_600_000
+}
+
 fn total(mut amounts: impl Iterator<Item = Decimal>) -> Result<Decimal, String> {
     amounts
         .try_fold(Decimal::ZERO, |sum, amount| sum.checked_add(amount))
@@ -270,7 +275,10 @@ impl Ledger {
             funding_usd: total(trades.iter().map(|trade| trade.funding))?,
             closed_trades: closed().count(),
             winning_trades: closed().filter(|trade| trade.pnl > Decimal::ZERO).count(),
-            funding_pending: risk.funding_complete_through < as_of,
+            funding_pending: trades.iter().any(|trade| {
+                let held_until = trade.exit().map_or(as_of, |exit| exit.timestamp);
+                hour(held_until) > hour(risk.funding_complete_through)
+            }),
             position,
         })
     }

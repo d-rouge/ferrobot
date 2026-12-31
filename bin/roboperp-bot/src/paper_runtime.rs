@@ -7,7 +7,7 @@
 //! independently of Play/Pause.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -633,6 +633,8 @@ pub struct PaperRuntime {
     strategy_cache: tokio::sync::Mutex<EmaAtrCache>,
     /// Unix milliseconds of the last automatic loop iteration, 0 before it.
     last_loop_ms: AtomicI64,
+    /// Set by a session that reads live prices while it has no fresh one.
+    without_prices: AtomicBool,
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -698,12 +700,18 @@ impl PaperRuntime {
             strategy_store: LocalCheckpoints::default(),
             strategy_cache: tokio::sync::Mutex::default(),
             last_loop_ms: AtomicI64::new(0),
+            without_prices: AtomicBool::new(false),
         })
     }
 
     /// Mark one iteration of the loop that drives this runtime.
     pub fn mark_loop(&self, now_ms: i64) {
         self.last_loop_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Without fresh prices no entry can open, whatever the other guards say.
+    pub fn set_without_prices(&self, missing: bool) {
+        self.without_prices.store(missing, Ordering::Relaxed);
     }
 
     pub fn last_loop_ms(&self) -> Option<i64> {
@@ -1120,6 +1128,9 @@ impl PaperRuntime {
         }
         if !self.strategy_exit_warmup_ready(&state, state.inner.now_ms) {
             return Some("strategy_exit_warmup".into());
+        }
+        if self.without_prices.load(Ordering::Relaxed) {
+            return Some("market_data_unavailable".into());
         }
         if state.runtime.day().is_some()
             && (!Self::accounting_ready(&state, state.inner.now_ms)
