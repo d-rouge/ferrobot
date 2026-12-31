@@ -1,11 +1,13 @@
 //! Immutable candle datasets for the lab and audit D6. All ranges are [start, end).
+mod funding;
 mod hyperliquid;
+pub use funding::{FundingManifest, FundingRate};
 pub use hyperliquid::{HyperliquidManifest, ObservationValue, Settlement};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDate, TimeDelta};
+use chrono::{DateTime, DurationRound, NaiveDate, TimeDelta};
 use domain::{Decimal, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,6 +95,8 @@ pub struct StreamManifest {
 pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperliquid: Option<HyperliquidManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding: Option<FundingManifest>,
     pub validator: String,
     pub streams: Vec<StreamManifest>,
 }
@@ -202,6 +206,44 @@ fn open_file(path: &Path) -> io::Result<BufReader<File>> {
         return Err(invalid("expected regular dataset file"));
     }
     Ok(BufReader::new(File::open(path)?))
+}
+
+/// Read one UTC day of hourly rows and the SHA-256 of its bytes.
+fn hourly_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    day: NaiveDate,
+    time: impl Fn(&T) -> Timestamp,
+) -> io::Result<(Vec<T>, String)> {
+    // At most 24 rows per UTC day.
+    const MAX: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    open_file(path)?.take(MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX {
+        return Err(invalid("empty or oversized hourly file"));
+    }
+    let mut previous = None;
+    let mut rows = Vec::new();
+    for line in std::str::from_utf8(&bytes)
+        .map_err(|_| invalid("invalid hourly file encoding"))?
+        .lines()
+    {
+        let row: T =
+            serde_json::from_str(line).map_err(|_| invalid("malformed hourly settlement"))?;
+        let at = time(&row);
+        if utc(at)? != day || at.0 == 0 || previous.is_some_and(|last| at <= last) {
+            return Err(invalid("duplicate, misplaced or unordered settlement"));
+        }
+        let instant = i64::try_from(at.0)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+            .ok_or_else(|| invalid("invalid settlement time"))?;
+        if instant.duration_trunc(TimeDelta::hours(1)).ok() != Some(instant) {
+            return Err(invalid("settlement off the hour"));
+        }
+        previous = Some(at);
+        rows.push(row);
+    }
+    Ok((rows, format!("{:x}", Sha256::digest(&bytes))))
 }
 
 // Both the initial scan and replay hash the exact bytes being decoded.
@@ -338,6 +380,7 @@ impl Manifest {
         }
         Ok(Self {
             hyperliquid: None,
+            funding: None,
             validator: "dataset/v1".into(),
             streams: streams
                 .into_iter()
@@ -367,6 +410,10 @@ impl Manifest {
         if let Some(inputs) = &manifest.hyperliquid {
             inputs.settlements(root)?;
             verified.hyperliquid = Some(inputs.clone());
+        }
+        if let Some(funding) = &manifest.funding {
+            funding.rates(root)?;
+            verified.funding = Some(funding.clone());
         }
         if verified != manifest {
             return Err(invalid("dataset content mismatch"));

@@ -6,8 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate};
 use domain::{Decimal, Timestamp};
 use market_data::dataset::{
-    CandleRecord, HyperliquidManifest, Manifest, Range, Requirement, Settlement, StreamId,
-    StreamManifest,
+    CandleRecord, FundingManifest, HyperliquidManifest, Manifest, Range, Requirement, Settlement,
+    StreamId, StreamManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -280,6 +280,26 @@ impl PaperSession {
                 }
             }
         }
+        if self.dataset_funding {
+            let funding = manifest
+                .funding
+                .ok_or("this profile requires hourly funding rates")?;
+            let id = &funding.stream;
+            if id.network != config.network
+                || id.market != config.market
+                || id.source != window.source
+            {
+                return Err("funding rates belong to another market".into());
+            }
+            let rates = funding.complete(window.root, range);
+            for (time, rate) in rates.map_err(|e| e.to_string())? {
+                let time = millis(time)?;
+                pending
+                    .entry(time)
+                    .or_default()
+                    .push(PaperEvent::FundingRate { time, rate });
+            }
+        }
         let mut bars = Vec::new();
         if self.zero_funding {
             let mut time = next_funding_hour(millis(range.start)?)?;
@@ -469,6 +489,11 @@ fn dataset_size(root: &Path, manifest: &Manifest) -> std::io::Result<u64> {
     if let Some(hl) = &manifest.hyperliquid {
         for day in hl.files.keys() {
             count(&hl.filename(*day)?)?;
+        }
+    }
+    if let Some(funding) = &manifest.funding {
+        for day in funding.files.keys() {
+            count(&FundingManifest::filename(&funding.stream, *day)?)?;
         }
     }
     Ok(total)

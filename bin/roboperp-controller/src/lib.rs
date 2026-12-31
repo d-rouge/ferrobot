@@ -15,6 +15,7 @@
 pub mod accounts;
 pub mod api;
 mod audits;
+pub mod backtests;
 pub mod exchange;
 pub mod launch;
 mod process;

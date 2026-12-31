@@ -20,3 +20,4 @@ TO roboperp_controller;
 -- Results of the exchange bots, which the bots write and the controller reads.
 GRANT USAGE ON SCHEMA bot TO roboperp_controller;
 GRANT SELECT ON bot.bots, bot.execution_leases TO roboperp_controller;
+GRANT INSERT, UPDATE ON controller.backtests TO roboperp_controller;

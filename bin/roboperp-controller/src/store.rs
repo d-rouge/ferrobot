@@ -150,15 +150,18 @@ impl Store {
     }
 
     pub async fn check_schema(&self) -> Result<(), String> {
-        let applied: Option<i64> = sqlx::query_scalar(
-            "SELECT max(version) FROM controller._sqlx_migrations WHERE success",
-        )
-        .fetch_one(&self.0)
-        .await
-        .map_err(|error| {
-            format!("schema unavailable, run `roboperp-controller migrate`: {error}")
-        })?;
-        if applied < MIGRATIONS.iter().map(|migration| migration.version).max() {
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM controller._sqlx_migrations WHERE success")
+                .fetch_all(&self.0)
+                .await
+                .map_err(|error| {
+                    format!("schema unavailable, run `roboperp-controller migrate`: {error}")
+                })?;
+        // Each one, because two of them may have been written side by side.
+        if MIGRATIONS
+            .iter()
+            .any(|migration| !applied.contains(&migration.version))
+        {
             return Err("schema is out of date, run `roboperp-controller migrate`".into());
         }
         Ok(())

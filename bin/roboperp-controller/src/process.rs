@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -127,16 +127,7 @@ impl Process {
                 }
             }
         });
-        let label = id.to_owned();
-        let stderr = tokio::spawn(async move {
-            let mut last = None;
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                log(&label, &line);
-                last = Some(line.chars().take(300).collect());
-            }
-            last
-        });
+        let stderr = tokio::spawn(last_line(id.to_owned(), stderr));
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(REQUEST_TIMEOUT)
@@ -222,6 +213,21 @@ impl Process {
     pub(crate) async fn kill(mut self) {
         let _ = self.child.kill().await;
     }
+}
+
+/// Log what a process writes on its standard error, and keep the last line as
+/// the reason of a bad end.
+pub(crate) async fn last_line(id: String, stderr: ChildStderr) -> Option<String> {
+    let mut last = None;
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        log(&id, &line);
+        // Rust ends a crash with a hint about backtraces.
+        if !line.starts_with("note: ") {
+            last = Some(line.chars().take(300).collect());
+        }
+    }
+    last
 }
 
 /// Logging must not fail the controller when its standard error is closed.

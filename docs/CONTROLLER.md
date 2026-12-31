@@ -3,7 +3,7 @@
 `roboperp-controller` runs one `roboperp-bot` process per bot: paper bots on
 public Lighter data, and bots that trade on Hyperliquid testnet. It is the only
 component that starts or stops them. It has no mainnet mode, and refuses mainnet
-accounts and bots.
+accounts and bots. It also runs the [backtests](#backtests) of the panel.
 
 The panel owns users and bot settings. The controller owns what each bot should
 be doing (running, paused, stopped), its process and its results.
@@ -37,7 +37,9 @@ It uses the [execution database](../README.md#execution-database), in its own
 
    Both secrets accept the plain or the `_FILE` form. Other options:
    `--listen` (default `127.0.0.1:8090`), `--bot` (default the `roboperp-bot`
-   next to the controller), `--max-lighter-bots` (default 10).
+   next to the controller), `--max-lighter-bots` (default 10), and for backtests
+   `--backtest-jobs` (at once, 0 to 2, default 1), `--backtest-memory-mib` (for
+   each, default 1024), `--backtest-dir` (default `STATE_DIR/backtests`).
 
 With Docker, put `database-url` and `token` in `secrets/controller/`, readable
 by UID 10001, and run `docker compose --profile controller up -d controller`.
@@ -261,7 +263,91 @@ Newest first. `number` counts from 1 and never changes. `limit` is between 1 and
 | `feesUsd`, `fundingUsd`, `pnlUsd` | `pnlUsd` is net of both. An open trade has already paid its entry fee |
 | `executions` | Oldest first: `id`, `kind` (`open`, `reduce`, `close`), `reason` (`SIGNAL` for the opening), `at`, `price`, `quantity`, `feeUsd` |
 
-### Errors
+## Backtests
+
+The panel adds a backtest to a queue in the database. The controller downloads
+the history from Lighter, starts `roboperp-bot --mode backtest` on it, and saves
+the result in the database. Only one runs at a time by default.
+
+- **Same result as the command line.** `BACKTEST_DIR/studies/OWNER/ID/` keeps the
+  job and its data. This repeats it, with the same `result_hash`:
+
+  ```bash
+  roboperp-bot --mode backtest --config STUDY/job.json --dataset STUDY
+  ```
+
+- **Bots first.** The process has the lowest CPU priority and a memory cap, on
+  Linux. One that exceeds the cap fails alone. Downloads use a third of the
+  requests that Lighter allows from one address.
+- **Duration.** On one core, about 2 seconds for each simulated day of
+  EMA/ATR with a 5 minute entry, and 45 MB of memory. The first backtest on a
+  period also downloads it: about 3 minutes for 90 days. `BACKTEST_DIR/lighter/`
+  keeps the days already downloaded, shared by all users.
+- **Interruptions.** `cancel` ends the process and discards partial results. When
+  the controller stops, the backtest returns to the queue and starts over, at
+  most 3 times. A failed backtest stays failed: send a new one to try again.
+- **Model.** 5 minute candles of Lighter, the real hourly funding rates, today's
+  taker fee, a spread of 2 basis points with unlimited depth, 2 basis points of
+  slippage. A stop and a target reached within the same candle count as a stop.
+  The period is made of whole UTC days, at most 366, and ends by yesterday.
+- **Strategies.** `emaAtrPullback` with the settings of a bot, and
+  `{"kind": "regimeRouter", "stopScale": 1.0}`, which has no paper or live bot.
+  Locked experiments with a hidden final period exist only on the
+  [command line](../README.md#offline-backtest).
+
+A second machine can take jobs from the same queue. This starts no bot, no API
+and needs no token:
+
+```bash
+ROBOPER_CONTROLLER_DATABASE_URL='postgres://controller@db/ferrobot' \
+  roboperp-controller backtests --backtest-dir /var/lib/roboperp-backtests
+```
+
+Each worker needs only its own directory. Set `--backtest-jobs 0` on the
+controller to leave all jobs to the others.
+
+| Request, under `/v1/owners/{ownerId}/backtests` | Answer |
+| --- | --- |
+| `GET ?limit=50&before=BACKTEST_ID` | `{"items": [Backtest], "next": ID or null}`, newest first |
+| `PUT /{backtestId}` | `Backtest`. Adds it to the queue. The panel assigns the ID; repeating the same request is harmless |
+| `GET /{backtestId}` | `Backtest` |
+| `POST /{backtestId}/cancel` | `Backtest`. No body |
+| `GET /{backtestId}/report` | `Report`, once `completed` |
+| `GET /{backtestId}/trades?limit=50&before=N` | As the trades of a bot, once `completed` |
+
+The body of `PUT` is `settings` of a bot without `mode`, with the period:
+
+```json
+{
+  "name": "Trend BTC", "market": "BTC", "capitalUsd": "1000.00",
+  "strategy": {"kind": "regimeRouter", "stopScale": 1.0},
+  "risk": {"riskPerTrade": 0.005, "maxDailyLoss": 0.02, "maxDrawdown": 0.05,
+    "maxDailyTrades": 4, "leverage": 1},
+  "from": "2026-10-01", "to": "2026-12-30"
+}
+```
+
+| Field of `Backtest` | Meaning |
+| --- | --- |
+| `backtestId`, `settings`, `createdAt`, `startedAt`, `finishedAt` | As sent, and its times |
+| `state` | `queued`, `preparing` (downloading), `running`, `completed`, `failed`, `cancelled` |
+| `progress` | From 0 to 1 within `preparing` or `running`, by simulated date. `null` otherwise |
+| `error` | `null`, or `code` and `message` of a failed one: `no_history` (Lighter lacks part of the period), `venue_unavailable`, `data_unusable`, `out_of_memory`, `engine_failed`, `worker_lost` |
+| `summary` | `null` until `completed` |
+
+`summary`: `capitalUsd`, `finalEquityUsd`, `netPnlUsd`, `feesUsd` and `fundingUsd`
+as amounts; `netReturn`, `marketReturn` (buy and hold), `maxDrawdown`, `exposure`
+(share of time in a position) and `winRate` as fractions; `closedTrades`,
+`winningTrades`; `profitFactor` and `expectancyR` (mean result of a trade in
+multiples of its initial risk). A ratio that cannot be computed, for example
+without trades, is `null`. `openAtEnd` says that a position was still open.
+
+`Report`: `curve`, at most 500 points of `at`, `equityUsd`, `drawdown`;
+`decisions`, the candles evaluated; `assumptions`; `engineVersion`; and the
+hashes `datasetHash`, `experimentHash`, `resultHash`. Two backtests can be
+compared fairly when period, capital and `assumptions` are equal.
+
+## Errors
 
 `{"code": "...", "message": "..."}`. Messages are in English.
 
@@ -291,11 +377,15 @@ Newest first. `number` counts from 1 and never changes. `limit` is between 1 and
 | 409 `account_in_use`, `key_in_use` | A bot uses it |
 | 409 `market_in_use` | Another active bot trades this market on this account |
 | 409 `limit_reached` | Too many accounts or keys |
+| 409 `backtest_exists` | The ID already belongs to a backtest with other settings |
+| 409 `queue_full` | The owner already has 20 backtests waiting or running |
+| 409 `backtest_finished` | Only a waiting or running backtest can be cancelled |
+| 409 `backtest_not_completed` | There is no report yet, or there will be none |
 | 500 `ledger_unreadable` | The saved results cannot be read. Nothing is guessed |
 | 502 `venue_unavailable` | The exchange cannot be read, or its request limit is reached. Try again |
 | 503 `database_unavailable` | The controller's database does not answer |
 
 ## Not here yet
 
-Backtest jobs, mainnet and notifications. A `failed` bot is visible only through
-its `state`.
+Mainnet, locked experiments from the panel, and notifications. A `failed` bot is
+visible only through its `state`.

@@ -42,6 +42,7 @@ axum = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", "macros", "signal"] }
 
 [dev-dependencies]
+roboperp-controller = { path = "../roboperp-controller" }
 roboperp-mcp = { path = "../roboperp-mcp" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net", "process"] }

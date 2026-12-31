@@ -10,8 +10,10 @@ description = "Runs and watches one roboperp-bot process per bot"
 [dependencies]
 domain.workspace = true
 hyperliquid.workspace = true
+exchange-port.workspace = true
 journal.workspace = true
 lighter.workspace = true
+market-data.workspace = true
 risk-engine.workspace = true
 strategies.workspace = true
 axum.workspace = true
@@ -26,6 +28,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 chacha20poly1305 = "0.10"
 getrandom = "0.4"
 hex = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }

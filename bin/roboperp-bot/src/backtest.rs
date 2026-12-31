@@ -1,4 +1,4 @@
-//! Offline common and Hyperliquid profiles. No controller, exchange client or persistent store.
+//! Offline common, Lighter and Hyperliquid profiles. No controller, exchange client or persistent store.
 pub(crate) mod lab;
 mod report;
 mod resources;
@@ -69,8 +69,9 @@ struct Job {
 
 impl Job {
     fn session(self, clock: &mut EventClock) -> Result<PaperSession, String> {
+        let lighter = self.profile == "lighter";
         let hyperliquid = match self.profile.as_str() {
-            "common" | "common-zero-funding" if !self.exploratory => false,
+            "lighter" | "common" | "common-zero-funding" if !self.exploratory => false,
             "hyperliquid" => true,
             _ => return Err("unsupported backtest profile or exploratory mode".into()),
         };
@@ -136,12 +137,17 @@ impl Job {
             if open - self.range.start.0 < history {
                 return Err("missing router warmup".into());
             }
-            return PaperSession::new(Arc::new(runtime), None, clock).with_router(
+            let session = PaperSession::new(Arc::new(runtime), None, clock).with_router(
                 params,
                 self.activation_open_ms,
                 self.anchor,
                 self.profile == "common-zero-funding",
-            );
+            )?;
+            return if lighter {
+                session.with_dataset_funding()
+            } else {
+                Ok(session)
+            };
         }
         let (strategy, execution) = configured.ok_or("missing built-in strategy")?;
         let block = EmaAtrBlock::new(
@@ -158,8 +164,13 @@ impl Job {
         {
             return Err("strategy requires unsupported execution capabilities".into());
         }
-        PaperSession::new(Arc::new(runtime), Some((strategy, execution)), clock)
-            .with_activation(self.activation_open_ms, self.anchor)
+        let session = PaperSession::new(Arc::new(runtime), Some((strategy, execution)), clock)
+            .with_activation(self.activation_open_ms, self.anchor)?;
+        if lighter {
+            session.with_dataset_funding()
+        } else {
+            Ok(session)
+        }
     }
 }
 
@@ -254,6 +265,9 @@ async fn simulate(
     let risk = session.runtime().persisted_risk();
     let funding = if profile == "common-zero-funding" {
         "assumed_zero"
+    } else if profile == "lighter" {
+        // The replay refuses a dataset with a missing hour.
+        "complete"
     } else if replay.hyperliquid.is_none() {
         "not_supplied"
     } else if replay.funding_gaps.is_empty() {
@@ -277,7 +291,11 @@ async fn simulate(
         "range":range,"scoring":scoring,"profile":profile,"exploratory":exploratory,"instrument":replay.hyperliquid,
         "ordering":replay.result.ordering,"quote_model":replay.model,"fill_model":fill_model,
         "mark_model":"observed-5m-close-or-newer-book-mid/v1","data_quality":"continuous/basic",
-        "funding_model":if replay.hyperliquid.is_some(){"hourly-oracle"}else{funding},
+        "funding_model":match profile.as_str() {
+            _ if replay.hyperliquid.is_some() => "hourly-oracle",
+            "lighter" => "hourly-rate/last-5m-close",
+            _ => funding,
+        },
         "seeds":[],"gates":[]});
     let experiment_hash = digest(&spec)?;
     let window_hash = digest(&json!({"experiment_hash":experiment_hash,"scoring":scoring}))?;

@@ -7,7 +7,9 @@ use axum::http::Request;
 use axum::Router;
 use domain::Decimal;
 use roboperp_controller::api::router;
+use roboperp_controller::backtests::Backtests;
 use roboperp_controller::exchange::Exchange;
+use roboperp_controller::launch::{Catalog, Source};
 use roboperp_controller::store::Store;
 use roboperp_controller::supervisor::Supervisor;
 use secrecy::SecretString;
@@ -77,7 +79,8 @@ async fn controller(
     let mut config = config(program.into(), state_dir, 1);
     config.exchange = Some(exchange);
     let bots = Supervisor::new(config, store.clone());
-    let app = router(bots.clone(), TOKEN);
+    let backtests = Backtests::new(store.clone(), Catalog::new(Source::Fixed(Vec::new())));
+    let app = router(bots.clone(), backtests, TOKEN);
     (bots, app)
 }
 

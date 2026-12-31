@@ -642,6 +642,13 @@ impl PaperVenue {
         Ok(Some(result))
     }
 
+    /// The ledger holds the last entry, so its reservation ends here. Waiting
+    /// for a read that sees the position would keep the margin reserved after
+    /// a trade that closes before any such read.
+    pub fn entry_recorded(&self) {
+        self.lock().pending_entry = None;
+    }
+
     fn fee_rate(&self) -> f64 {
         self.config.fee_bps / 10_000.0
     }

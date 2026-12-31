@@ -1,6 +1,7 @@
 //! Private HTTP API for the panel. The panel checks its users first; the
 //! controller compares the owner again on every request.
 use crate::accounts::{Account, ApiKey, NewAccount, NewKey};
+use crate::backtests::{self, Backtests};
 use crate::results::{Results, TradePage, TradeView};
 use crate::settings::BotMode;
 use crate::supervisor::{Refusal, Start, Supervisor, View};
@@ -22,7 +23,7 @@ const MAX_PAGE: usize = 200;
 pub const MIN_TOKEN_LENGTH: usize = 32;
 
 type Shared = Arc<Supervisor>;
-type Reply<T> = Result<Json<T>, Refusal>;
+pub(crate) type Reply<T> = Result<Json<T>, Refusal>;
 
 fn problem(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"code": code, "message": message}))).into_response()
@@ -31,7 +32,11 @@ fn problem(status: StatusCode, code: &str, message: &str) -> Response {
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         match self {
-            Self::NotFound => problem(StatusCode::NOT_FOUND, "not_found", "no such bot"),
+            Self::NotFound => problem(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no such bot or backtest",
+            ),
             Self::Leverage(max) => {
                 let message = format!("the venue allows leverage up to {max} on this market");
                 let body = json!({"code": "leverage_above_venue_max", "message": message,
@@ -108,7 +113,7 @@ fn is_id(id: &str) -> bool {
 }
 
 /// The ID also names a directory, so nothing else may reach the supervisor.
-fn identifiers(owner: &str, bot: &str) -> Result<(), Refusal> {
+pub(crate) fn identifiers(owner: &str, bot: &str) -> Result<(), Refusal> {
     if is_id(owner) && is_id(bot) {
         Ok(())
     } else {
@@ -159,9 +164,18 @@ async fn results(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
-    before: Option<usize>,
-    limit: Option<usize>,
+pub(crate) struct Page {
+    pub(crate) before: Option<usize>,
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn page_size(limit: Option<usize>) -> Result<usize, Refusal> {
+    let limit = limit.unwrap_or(DEFAULT_PAGE);
+    if !(1..=MAX_PAGE).contains(&limit) {
+        let message = format!("limit must be between 1 and {MAX_PAGE}");
+        return Err(Refusal::Page(message));
+    }
+    Ok(limit)
 }
 
 async fn trades(
@@ -170,12 +184,8 @@ async fn trades(
     page: Result<Query<Page>, QueryRejection>,
 ) -> Reply<TradePage> {
     identifiers(&owner, &bot)?;
-    let invalid = |message: String| Refusal::Page(message);
-    let Query(page) = page.map_err(|error| invalid(error.body_text()))?;
-    let limit = page.limit.unwrap_or(DEFAULT_PAGE);
-    if !(1..=MAX_PAGE).contains(&limit) {
-        return Err(invalid(format!("limit must be between 1 and {MAX_PAGE}")));
-    }
+    let Query(page) = page.map_err(|error| Refusal::Page(error.body_text()))?;
+    let limit = page_size(page.limit)?;
     let ledger = bots.ledger(&owner, &bot).await?;
     Ok(Json(
         ledger.trades(page.before, limit).map_err(Refusal::Ledger)?,
@@ -296,7 +306,7 @@ async fn stop(
     Ok(Json(bots.stop(&owner, &bot).await?))
 }
 
-pub fn router(bots: Shared, token: &str) -> Router {
+pub fn router(bots: Shared, backtests: Arc<Backtests>, token: &str) -> Router {
     let bot = "/v1/owners/{owner}/bots/{bot}";
     let accounts_path = "/v1/owners/{owner}/accounts";
     let account = format!("{accounts_path}/{{account}}");
@@ -316,6 +326,8 @@ pub fn router(bots: Shared, token: &str) -> Router {
         .route(&format!("{bot}/pause"), post(pause))
         .route(&format!("{bot}/resume"), post(resume))
         .route(&format!("{bot}/stop"), post(stop))
+        .with_state(bots)
+        .merge(backtests::api::routes(backtests))
         .fallback(|| async { problem(StatusCode::NOT_FOUND, "not_found", "no such route") })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Outermost, so an unauthenticated request learns nothing.
@@ -323,5 +335,4 @@ pub fn router(bots: Shared, token: &str) -> Router {
             <[u8; 32]>::from(Sha256::digest(token)),
             authenticate,
         ))
-        .with_state(bots)
 }

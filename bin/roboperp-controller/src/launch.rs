@@ -210,6 +210,11 @@ impl Catalog {
         let reading = self.markets().await?;
         Ok(reading.markets.iter().find(|m| m.market == name).cloned())
     }
+
+    /// The terms to simulate on this market.
+    pub(crate) async fn terms(&self, name: &str) -> Result<Option<Perpetual>, String> {
+        Ok(self.find(name).await?.and_then(|market| market.paper))
+    }
 }
 
 /// Spaces launches so that many bots do not reach the venue together.

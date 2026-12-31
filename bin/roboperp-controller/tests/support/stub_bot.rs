@@ -40,11 +40,37 @@ fn audit(args: &[String]) {
     std::fs::write(format!("{dir}/summary.md"), "# Audit").unwrap();
 }
 
+/// The market of the job chooses how the run ends.
+fn backtest(config: &str) {
+    let job: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    let start = job["range"]["start"].as_u64().unwrap();
+    let end = job["range"]["end"].as_u64().unwrap();
+    println!(
+        "{}",
+        json!({"event": "backtest_event", "at_ms": (start + end) / 2, "response": {}})
+    );
+    match job["risk"]["market"].as_str().unwrap() {
+        "SLOW-PERP" => std::thread::sleep(Duration::from_secs(60)),
+        "GREEDY-PERP" => {
+            let mut hoard = Vec::new();
+            loop {
+                hoard.push(vec![1_u8; 1 << 20]);
+            }
+        }
+        _ => {}
+    }
+    eprintln!("stub failure");
+    std::process::exit(1);
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "audit") {
         return audit(&args);
+    }
+    if let Some(config) = args.iter().position(|arg| arg == "--config") {
+        return backtest(&args[config + 1]);
     }
     PAUSED.store(args.iter().any(|arg| arg == "--start-paused"), SeqCst);
     let mut start = String::new();

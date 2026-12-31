@@ -188,6 +188,11 @@ An optional `strategy_exit` object configures the paper EMA-crossover exit;
 its timeframe must be present in the dataset and its parameters are bound to
 the experiment identity and fill-model label.
 
+The panel runs its backtests through the [controller](docs/CONTROLLER.md#backtests),
+which writes such a job and its dataset with the `lighter` profile. That profile
+applies the hourly funding rates named by `funding` in the manifest and refuses
+a dataset that lacks one.
+
 - Pin `dataset_sha256` independently of the dataset directory. The [dataset
   contract](STRATEGY-PROPOSAL.md#132-data) requires continuous primary, trend
   and 5m coverage. All timestamps are Unix milliseconds.

@@ -172,9 +172,11 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
         // It launches bots as processes and never links their code.
         "roboperp-controller" => [
             "domain",
+            "exchange-port",
             "hyperliquid",
             "journal",
             "lighter",
+            "market-data",
             "risk-engine",
             "strategies",
         ]

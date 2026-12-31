@@ -1,14 +1,9 @@
 //! Pinned perpetual instrument, fee tier and observed hourly settlements.
-use super::{decimal, invalid, open_file, utc, Observation, StreamId};
-use chrono::{DateTime, DurationRound, NaiveDate, TimeDelta};
+use super::{decimal, hourly_file, invalid, utc, Observation, StreamId};
+use chrono::NaiveDate;
 use domain::{Decimal, Timestamp};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    io::{self, Read},
-    path::Path,
-};
+use std::{collections::BTreeMap, io, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,38 +78,17 @@ impl HyperliquidManifest {
         let mut rows = BTreeMap::new();
         for (&day, hash) in &self.files {
             let path = root.join(self.filename(day)?);
-            // At most 24 hourly observations per UTC day.
-            let mut bytes = Vec::new();
-            const MAX: u64 = 64 * 1024;
-            open_file(&path)?.take(MAX + 1).read_to_end(&mut bytes)?;
-            if bytes.is_empty()
-                || bytes.len() as u64 > MAX
-                || format!("{:x}", Sha256::digest(&bytes)) != *hash
-            {
-                return Err(invalid("invalid funding file or SHA-256 mismatch"));
+            let (day_rows, actual) = hourly_file(&path, day, |row: &Settlement| row.time)?;
+            if &actual != hash {
+                return Err(invalid("funding file SHA-256 mismatch"));
             }
-            let mut previous = None;
-            for line in std::str::from_utf8(&bytes)
-                .map_err(|_| invalid("invalid funding file encoding"))?
-                .lines()
-            {
-                let row: Settlement = serde_json::from_str(line)
-                    .map_err(|_| invalid("malformed funding settlement"))?;
-                if utc(row.time)? != day
-                    || row.time.0 == 0
-                    || previous.is_some_and(|t| row.time <= t)
+            for row in day_rows {
+                if row
+                    .oracle
+                    .as_ref()
+                    .is_some_and(|p| p.value <= Decimal::ZERO)
                 {
-                    return Err(invalid("duplicate, misplaced or unordered settlement"));
-                }
-                let time = DateTime::from_timestamp_millis(row.time.0 as i64)
-                    .ok_or_else(|| invalid("invalid settlement time"))?;
-                if time.duration_trunc(TimeDelta::hours(1)).ok() != Some(time)
-                    || row
-                        .oracle
-                        .as_ref()
-                        .is_some_and(|p| p.value <= Decimal::ZERO)
-                {
-                    return Err(invalid("invalid hourly settlement or oracle price"));
+                    return Err(invalid("invalid oracle price"));
                 }
                 for value in row.rate.iter().chain(row.oracle.iter()) {
                     utc(value.observed_at)?;
@@ -122,7 +96,6 @@ impl HyperliquidManifest {
                         return Err(invalid("settled evidence observed before settlement"));
                     }
                 }
-                previous = Some(row.time);
                 rows.insert(row.time, row);
             }
         }

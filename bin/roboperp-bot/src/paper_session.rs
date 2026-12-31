@@ -290,6 +290,8 @@ impl PaperClock for EventClock {
 pub struct PaperSession {
     router: Option<tokio::sync::Mutex<router::Run>>,
     zero_funding: bool,
+    /// Historical runs settle the hourly rates that the dataset supplies.
+    dataset_funding: bool,
     activation: Option<DecisionActivation>,
     runtime: Arc<PaperRuntime>,
     strategy: Option<ConfiguredStrategy>,
@@ -311,7 +313,17 @@ impl PaperSession {
             activation: None,
             router: None,
             zero_funding: false,
+            dataset_funding: false,
         }
+    }
+
+    /// Require a published rate for every hour of a historical run.
+    pub fn with_dataset_funding(mut self) -> Result<Self, String> {
+        if self.zero_funding || self.runtime.requires_oracle() {
+            return Err("conflicting funding model".into());
+        }
+        self.dataset_funding = true;
+        Ok(self)
     }
 
     /// Activated paper and historical sessions feed earlier candles without

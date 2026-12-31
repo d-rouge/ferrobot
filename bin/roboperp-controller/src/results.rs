@@ -206,6 +206,38 @@ impl TradeView {
     }
 }
 
+/// A finished history, rendered once.
+pub(crate) struct Rendered {
+    /// Oldest first.
+    pub(crate) items: Value,
+    pub(crate) closed: usize,
+    pub(crate) winning: usize,
+    pub(crate) open: bool,
+    pub(crate) fees: Decimal,
+    pub(crate) funding: Decimal,
+}
+
+pub(crate) fn render(
+    events: &[JournalEvent],
+    funding: &[SettledFunding],
+) -> Result<Rendered, String> {
+    let trades = trades(events, funding).map_err(|error| error.0)?;
+    let views = trades
+        .iter()
+        .enumerate()
+        .map(|(index, trade)| TradeView::new(index + 1, trade))
+        .collect::<Result<Vec<_>, _>>()?;
+    let closed = || trades.iter().filter(|trade| trade.exit().is_some());
+    Ok(Rendered {
+        items: serde_json::to_value(views).map_err(|error| error.to_string())?,
+        closed: closed().count(),
+        winning: closed().filter(|trade| trade.pnl > Decimal::ZERO).count(),
+        open: trades.last().is_some_and(|trade| trade.exit().is_none()),
+        fees: total(trades.iter().map(|trade| trade.fees))?,
+        funding: total(trades.iter().map(|trade| trade.funding))?,
+    })
+}
+
 impl Ledger {
     pub fn read(path: &Path, capital: Decimal) -> Result<Self, String> {
         let saved = match std::fs::read(path) {
