@@ -14,3 +14,4 @@ $$;
 GRANT USAGE ON SCHEMA controller TO roboperp_controller;
 GRANT SELECT ON ALL TABLES IN SCHEMA controller TO roboperp_controller;
 GRANT INSERT, UPDATE ON controller.bots TO roboperp_controller;
+GRANT INSERT, UPDATE ON controller.backtests TO roboperp_controller;

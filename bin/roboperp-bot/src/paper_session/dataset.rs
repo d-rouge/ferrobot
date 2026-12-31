@@ -6,8 +6,8 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate};
 use domain::{Decimal, Timestamp};
 use market_data::dataset::{
-    CandleRecord, FundingManifest, HyperliquidManifest, Manifest, Range, Requirement, Settlement, StreamId,
-    StreamManifest,
+    CandleRecord, FundingManifest, HyperliquidManifest, Manifest, Range, Requirement, Settlement,
+    StreamId, StreamManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

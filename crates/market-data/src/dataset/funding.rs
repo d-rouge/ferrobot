@@ -90,13 +90,13 @@ impl FundingManifest {
         Ok(rates)
     }
 
-    /// Every settlement after `range.start`, up to and including `range.end`.
+    /// Every settlement inside the range, which starts without a position.
     pub fn complete(&self, root: &Path, range: Range) -> io::Result<BTreeMap<Timestamp, Decimal>> {
         let mut rates = self.rates(root)?;
-        rates.retain(|time, _| *time > range.start && *time <= range.end);
+        rates.retain(|time, _| *time > range.start && *time < range.end);
         let hour = TimeDelta::hours(1).num_milliseconds() as u64;
         let mut next = range.start.0 - range.start.0 % hour + hour;
-        while next <= range.end.0 {
+        while next < range.end.0 {
             if !rates.contains_key(&Timestamp(next)) {
                 return Err(invalid(format!("missing funding rate at {next}")));
             }
@@ -149,8 +149,8 @@ mod tests {
             end: Timestamp(end * HOUR),
         };
         let complete = save(&[24, 25, 26, 27]).unwrap();
-        assert_eq!(complete.complete(&root, range(24, 27)).unwrap().len(), 3);
-        for missing in [range(22, 27), range(24, 28)] {
+        assert_eq!(complete.complete(&root, range(24, 27)).unwrap().len(), 2);
+        for missing in [range(22, 27), range(24, 29)] {
             assert!(complete.complete(&root, missing).is_err());
         }
         assert!(save(&[24, 25, 25]).is_err());

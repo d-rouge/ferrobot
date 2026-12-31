@@ -6,6 +6,7 @@
     clippy::indexing_slicing
 )]
 
+mod backtests;
 mod results;
 mod supervision;
 
@@ -13,6 +14,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use lighter::{Network, Perpetual};
 use roboperp_bot::paper_session::PaperEvent;
+use roboperp_controller::backtests::Backtests;
 use roboperp_controller::launch::{Catalog, Config, Source, Timing};
 use roboperp_controller::settings::{start_event, Settings};
 use roboperp_controller::store::Store;
@@ -114,7 +116,8 @@ async fn every_route_requires_the_panel_token() {
     // answer 503.
     let store = Store::new("postgres://nobody@127.0.0.1:1/none").unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let app = roboperp_controller::api::router(supervisor(store, dir.path(), 1), TOKEN);
+    let backtests = Backtests::new(store.clone(), Catalog::new(Source::Fixed(markets())));
+    let app = roboperp_controller::api::router(supervisor(store, dir.path(), 1), backtests, TOKEN);
     let id = "0".repeat(32);
     let bots = format!("/v1/owners/{id}/bots");
     let bot = format!("{bots}/{id}");
@@ -143,6 +146,8 @@ async fn every_route_requires_the_panel_token() {
         ("POST", format!("{bot}/pause")),
         ("POST", format!("{bot}/resume")),
         ("POST", format!("{bot}/stop")),
+        ("GET", format!("/v1/owners/{id}/backtests")),
+        ("PUT", format!("/v1/owners/{id}/backtests/{id}")),
         ("GET", "/unknown".into()),
     ] {
         for token in [None, Some("Bearer "), Some("Bearer wrong"), Some(TOKEN)] {

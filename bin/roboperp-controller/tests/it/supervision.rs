@@ -8,13 +8,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const FIRST: &str = "11111111111111111111111111111111";
-const SECOND: &str = "22222222222222222222222222222222";
+pub(crate) const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(crate) const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(crate) const FIRST: &str = "11111111111111111111111111111111";
+pub(crate) const SECOND: &str = "22222222222222222222222222222222";
 
 /// Restoring launches every saved bot, so each test needs its own database.
-async fn database() -> String {
+pub(crate) async fn database() -> String {
     let uri = std::env::var("ROBOPER_TEST_DATABASE_URL").expect("isolated PostgreSQL URI");
     let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap();
     let name = format!("controller_{}_{nanos}", std::process::id());

@@ -95,6 +95,10 @@ impl Store {
         ))
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.0
+    }
+
     pub async fn check_schema(&self) -> Result<(), String> {
         let applied: Option<i64> = sqlx::query_scalar(
             "SELECT max(version) FROM controller._sqlx_migrations WHERE success",

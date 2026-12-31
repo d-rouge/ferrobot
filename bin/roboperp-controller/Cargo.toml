@@ -9,8 +9,10 @@ description = "Runs and watches one roboperp-bot process per bot"
 
 [dependencies]
 domain.workspace = true
+exchange-port.workspace = true
 journal.workspace = true
 lighter.workspace = true
+market-data.workspace = true
 risk-engine.workspace = true
 strategies.workspace = true
 axum.workspace = true
@@ -22,6 +24,9 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 roboperp-bot = { path = "../roboperp-bot" }

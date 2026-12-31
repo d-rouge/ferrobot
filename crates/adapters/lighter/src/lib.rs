@@ -18,7 +18,7 @@ mod provider;
 #[cfg(feature = "testnet-signing")]
 pub mod signing;
 mod stream;
-pub use history::interval_ms;
+pub use history::{interval_ms, MAX_SETTLEMENTS};
 pub use provider::LighterPaper;
 pub use stream::Quotes;
 

@@ -142,7 +142,48 @@ impl Perpetual {
         );
         funding(&self.network.get(&path).await?, at.0 / 1000)
     }
+
+    /// Settled hourly rates after `from`, up to and including `to`, oldest
+    /// first. Both are UTC hours, at most [`MAX_SETTLEMENTS`] apart. Hours the
+    /// venue does not report are left out.
+    pub async fn settlements(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<(Timestamp, Decimal)>, Error> {
+        let hours = to.0.saturating_sub(from.0) / HOUR_MS;
+        if !from.0.is_multiple_of(HOUR_MS)
+            || !to.0.is_multiple_of(HOUR_MS)
+            || !(1..=MAX_SETTLEMENTS).contains(&hours)
+            || to.0 > now()?
+        {
+            return Err(invalid("expected a settled range of whole UTC hours"));
+        }
+        let path = format!(
+            "fundings?market_id={}&resolution=1h&start_timestamp={}&end_timestamp={}&count_back={hours}",
+            self.market_id,
+            from.0 / 1000 + 1,
+            // The venue leaves the last timestamp out.
+            to.0 / 1000 + 1,
+        );
+        let mut rates = Vec::new();
+        for row in decode_fundings(&self.network.get(&path).await?)? {
+            let at = Timestamp(row.timestamp.saturating_mul(1000));
+            if at > from && at <= to {
+                rates.push((at, row.fraction()?));
+            }
+        }
+        rates.sort_by_key(|(at, _)| *at);
+        if !rates.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(protocol("ambiguous funding response"));
+        }
+        Ok(rates)
+    }
 }
+
+const HOUR_MS: u64 = 3_600_000;
+/// The venue answers with no more rows than this.
+pub const MAX_SETTLEMENTS: u64 = 750;
 
 #[derive(Deserialize)]
 struct Fundings {
@@ -157,25 +198,41 @@ struct Settlement {
     direction: String,
 }
 
-fn funding(body: &[u8], at: u64) -> Result<Decimal, Error> {
+fn decode_fundings(body: &[u8]) -> Result<Vec<Settlement>, Error> {
     let data: Fundings = serde_json::from_slice(body).map_err(|_| protocol("invalid fundings"))?;
-    let mut rows = data.fundings.into_iter().filter(|r| r.timestamp == at);
+    if data.code != 200 || data.resolution != "1h" {
+        return Err(protocol("ambiguous funding response"));
+    }
+    Ok(data.fundings)
+}
+
+impl Settlement {
+    /// The published percentage as a signed fraction. Longs pay a positive one.
+    fn fraction(&self) -> Result<Decimal, Error> {
+        let rate = Decimal::from_str_exact(&self.rate)
+            .ok()
+            .filter(|v| *v >= Decimal::ZERO && *v < Decimal::ONE_HUNDRED)
+            .ok_or_else(|| protocol("invalid funding rate"))?
+            / Decimal::ONE_HUNDRED;
+        match self.direction.as_str() {
+            "long" => Ok(rate),
+            "short" => Ok(-rate),
+            _ => Err(protocol("invalid funding direction")),
+        }
+    }
+}
+
+fn funding(body: &[u8], at: u64) -> Result<Decimal, Error> {
+    let mut rows = decode_fundings(body)?
+        .into_iter()
+        .filter(|row| row.timestamp == at);
     let row = rows
         .next()
         .ok_or_else(|| protocol("latest funding settlement unavailable"))?;
-    if data.code != 200 || data.resolution != "1h" || rows.next().is_some() {
+    if rows.next().is_some() {
         return Err(protocol("ambiguous funding response"));
     }
-    let rate = Decimal::from_str_exact(&row.rate)
-        .ok()
-        .filter(|v| *v >= Decimal::ZERO && *v < Decimal::ONE_HUNDRED)
-        .ok_or_else(|| protocol("invalid funding rate"))?
-        / Decimal::ONE_HUNDRED;
-    match row.direction.as_str() {
-        "long" => Ok(rate),
-        "short" => Ok(-rate),
-        _ => Err(protocol("invalid funding direction")),
-    }
+    row.fraction()
 }
 
 #[cfg(test)]

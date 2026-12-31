@@ -13,6 +13,7 @@
 //! panel started, and is the only component that starts or stops them.
 
 pub mod api;
+pub mod backtests;
 pub mod launch;
 mod process;
 pub mod results;

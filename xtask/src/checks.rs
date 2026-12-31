@@ -170,9 +170,16 @@ fn allowed(name: &str) -> Option<&'static [&'static str]> {
         "domain" | "control-contract" | "control-socket" => [].as_slice(),
         "roboperp-mcp" => ["control-contract", "control-socket", "domain"].as_slice(),
         // It launches bots as processes and never links their code.
-        "roboperp-controller" => {
-            ["domain", "journal", "lighter", "risk-engine", "strategies"].as_slice()
-        }
+        "roboperp-controller" => [
+            "domain",
+            "exchange-port",
+            "journal",
+            "lighter",
+            "market-data",
+            "risk-engine",
+            "strategies",
+        ]
+        .as_slice(),
         "audit" => ["domain"].as_slice(),
         "exchange-port" => ["domain"].as_slice(),
         "market-data" => ["domain"].as_slice(),

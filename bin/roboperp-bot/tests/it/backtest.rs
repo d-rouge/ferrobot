@@ -454,6 +454,8 @@ fn output_exhaustion_marks_run_incomplete() {
 
 mod parity;
 
+mod controller;
+
 mod lab;
 
 #[test]
