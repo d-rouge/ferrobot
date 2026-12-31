@@ -14,7 +14,7 @@ use strategies::ema_atr::{EmaAtrBlock, EmaAtrState, MISSING_WARMUP};
 use strategies::runtime::{strategy_anchor, CheckpointStore, StepRuntime, Strategy};
 use strategies::{descriptor_hash, Candle, EmaAtrPullback, StrategyError, STRATEGY_ID};
 
-use super::{storage_error, MongoStrategyCheckpoints};
+use super::{storage_error, PgStrategyCheckpoints};
 use crate::qualification::Clock;
 
 pub const ENGINE_VERSION: &str = "ema-atr-step/v1";
@@ -80,7 +80,7 @@ pub trait EmaAtrCheckpointStore: CheckpointStore {
     ) -> impl std::future::Future<Output = Result<Option<StrategyActivation>, StrategyError>> + Send;
 }
 
-impl<T: Clock + Sync> EmaAtrCheckpointStore for MongoStrategyCheckpoints<'_, T> {
+impl<T: Clock + Sync> EmaAtrCheckpointStore for PgStrategyCheckpoints<'_, T> {
     async fn find_activation(&self, id: &str) -> Result<Option<StrategyActivation>, StrategyError> {
         self.store
             .strategy_activation(self.lease_id, id)

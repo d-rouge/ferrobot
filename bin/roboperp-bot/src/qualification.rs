@@ -24,7 +24,7 @@ use safety::{
     classify, ClassifyInput, EntryIntent, ExposureSnapshot, ExposureStatus, LedgerPosition,
     OpenOrderSnapshot, OwnershipLease, RuntimeConfig, RuntimeState,
 };
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 use crate::account_guard::{
     release_reservation, reservation_id, reserve_using_snapshot, AccountGuardRequest,
@@ -522,7 +522,7 @@ pub trait QualificationPersistence: Send + Sync {
 }
 
 #[async_trait]
-impl QualificationPersistence for MongoStore {
+impl QualificationPersistence for PgStore {
     async fn reserve_entry(
         &self,
         venue: &dyn QualificationVenue,

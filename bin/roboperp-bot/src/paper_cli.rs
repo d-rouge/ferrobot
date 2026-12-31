@@ -195,7 +195,7 @@ async fn run_async(
                 if source.is_none()
                     && !automatic
                     && state_path.is_none()
-                    && std::env::var_os("MONGODB_URI").is_none()
+                    && std::env::var_os("ROBOPER_DATABASE_URL").is_none()
                     && std::env::var_os("ROBOPER_AUDIT_DIR").is_none() =>
             {
                 let socket =
@@ -340,12 +340,18 @@ async fn run_async(
                 if let (Some(source), Some(fields)) = (source, settings.as_object_mut()) {
                     fields.insert("provider".into(), source.name().into());
                 }
-                let store = match std::env::var("MONGODB_URI") {
-                    Ok(uri) => telemetry::MongoStore::connect(&uri).await.ok(),
+                // Fail loudly: ignoring it would run without the audit it used to enable.
+                if std::env::var_os("MONGODB_URI").is_some() {
+                    return Err(
+                        "MONGODB_URI is no longer supported, set ROBOPER_DATABASE_URL".into(),
+                    );
+                }
+                let store = match std::env::var("ROBOPER_DATABASE_URL") {
+                    Ok(uri) => telemetry::PgStore::connect(&uri).await.ok(),
                     Err(_) => None,
                 };
                 let audit = if std::env::var_os("ROBOPER_AUDIT_DIR").is_some()
-                    || std::env::var_os("MONGODB_URI").is_some()
+                    || std::env::var_os("ROBOPER_DATABASE_URL").is_some()
                 {
                     let key = roboperp_bot::recorder::scope(
                         &config.bot_name,

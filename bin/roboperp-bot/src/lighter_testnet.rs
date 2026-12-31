@@ -29,7 +29,7 @@ fn check_risk_scope(scope: &AccountGuardScope<'_>, account: u64) -> Result<(), S
 /// Use the common portfolio lock and reservation limits with the exact signing
 /// account. The caller supplies authoritative transfers for stored baselines.
 pub async fn reserve_entry_risk(
-    store: &telemetry::MongoStore,
+    store: &telemetry::PgStore,
     client: &lighter::execution::TestnetExecution,
     request: &AccountGuardRequest<'_>,
     load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, Error>,

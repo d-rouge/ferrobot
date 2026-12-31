@@ -4,9 +4,8 @@ use domain::strategy::{StrategyActivation, StrategyAnchor, StrategyCheckpoint, S
 use domain::trace::{CursorId, StrategyId, Timeframe};
 use domain::Timestamp;
 use roboperp_bot::qualification::Clock;
-use roboperp_bot::strategy_runtime::MongoStrategyCheckpoints;
+use roboperp_bot::strategy_runtime::PgStrategyCheckpoints;
 use strategies::runtime::CheckpointStore;
-use telemetry::MongoStore;
 
 struct FixedClock(i64);
 
@@ -17,17 +16,16 @@ impl Clock for FixedClock {
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated local MongoDB replica set"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn strategy_checkpoint_store_retains_latest_and_fences_takeover() {
-    let uri = std::env::var("MONGODB_URI").expect("isolated MongoDB URI");
-    let store = MongoStore::connect(&uri).await.unwrap();
+    let store = crate::test_store().await;
     let scope = format!("strategy-checkpoint-test-{}", std::process::id());
     let now = 1_800_000_000_000;
     let first = store
         .acquire_lease(&scope, "first", 10_000, now)
         .await
         .unwrap();
-    let old = MongoStrategyCheckpoints {
+    let old = PgStrategyCheckpoints {
         store: &store,
         lease_id: &first.lease_id,
         owner: &first.owner,
@@ -86,7 +84,7 @@ async fn strategy_checkpoint_store_retains_latest_and_fences_takeover() {
         .await
         .unwrap();
     assert!(old.save(&activation, &checkpoint(1_500_000)).await.is_err());
-    let active = MongoStrategyCheckpoints {
+    let active = PgStrategyCheckpoints {
         store: &store,
         lease_id: &second.lease_id,
         owner: &second.owner,

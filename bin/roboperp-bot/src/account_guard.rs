@@ -1,7 +1,7 @@
 //! Account-wide exchange risk reservation transaction.
 //!
 //! Read a fresh venue snapshot, serialize concurrent bots on the same
-//! venue/network/account with a short MongoDB mutex, sum unexpired TTL
+//! venue/network/account with a short database mutex, sum unexpired TTL
 //! reservations, evaluate all four account limits and insert a deterministic
 //! TTL reservation on success. Every decision is published for
 //! `/status.portfolio`.
@@ -16,7 +16,7 @@ use risk_engine::{
     evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision, PortfolioSnapshot,
     ReservationTotals,
 };
-use telemetry::{AccountRiskLock, MongoStore};
+use telemetry::{AccountRiskLock, PgStore};
 
 #[derive(Debug, Clone)]
 pub struct AccountGuardScope<'a> {
@@ -78,7 +78,7 @@ pub fn reservation_id(scope_id: &str, signal_id: &str) -> String {
 /// `load_transfers(start_ms, end_ms)` returns the signed net external
 /// transfers recorded by the venue ledger in that inclusive window.
 pub async fn reserve_account_risk(
-    store: &MongoStore,
+    store: &PgStore,
     client: &dyn ExecutionClient,
     request: &AccountGuardRequest<'_>,
     load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, ExchangeError>,
@@ -93,7 +93,7 @@ pub async fn reserve_account_risk(
 }
 
 pub(crate) async fn reserve_using_snapshot(
-    store: &MongoStore,
+    store: &PgStore,
     request: &AccountGuardRequest<'_>,
     load_snapshot: impl AsyncFnOnce() -> Result<AccountSnapshot, ExchangeError>,
     load_transfers: impl AsyncFnOnce(i64, i64) -> Result<Decimal, ExchangeError>,
@@ -139,7 +139,7 @@ pub(crate) async fn reserve_using_snapshot(
 }
 
 async fn reserve_locked(
-    store: &MongoStore,
+    store: &PgStore,
     request: &AccountGuardRequest<'_>,
     lock: &AccountRiskLock,
     started: Instant,
@@ -337,7 +337,7 @@ fn elapsed_time(start_ms: i64, started: Instant) -> i64 {
 /// read keeps admission from combining an old snapshot with already released
 /// reservations. A busy lock leaves the reservation in place for retry.
 pub async fn release_reservation(
-    store: &MongoStore,
+    store: &PgStore,
     scope: &AccountGuardScope<'_>,
     reservation_id: &str,
     now_ms: i64,
@@ -359,7 +359,7 @@ pub async fn release_reservation(
 }
 
 async fn publish_decision(
-    store: &MongoStore,
+    store: &PgStore,
     request: &AccountGuardRequest<'_>,
     outcome: &AccountGuardOutcome,
     now_ms: i64,

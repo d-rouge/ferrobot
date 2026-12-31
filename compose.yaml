@@ -32,10 +32,10 @@ services:
       HYPERLIQUID_NETWORK: testnet
       ROBOPER_HYPERLIQUID_ACCOUNT_FILE: /run/secrets/account
       ROBOPER_HYPERLIQUID_SECRET_FILE: /run/secrets/agent_key
-      MONGODB_URI_FILE: /run/secrets/mongo_uri
+      ROBOPER_DATABASE_URL_FILE: /run/secrets/database_url
       ROBOPER_SIGNER_LOCK_DIR: /var/lib/roboperp-locks
       ROBOPER_AUDIT_DIR: /var/lib/roboperp/audit-spool
-    secrets: [config, account, agent_key, mongo_uri]
+    secrets: [config, account, agent_key, database_url]
     ports:
       - "127.0.0.1:${CONTROLLER_PORT:-8080}:8080"
     volumes:
@@ -56,5 +56,5 @@ secrets:
     file: ${INSTANCE_DIR:-./secrets/testnet-bot}/account
   agent_key:
     file: ${INSTANCE_DIR:-./secrets/testnet-bot}/agent-key
-  mongo_uri:
-    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/mongo-uri
+  database_url:
+    file: ${INSTANCE_DIR:-./secrets/testnet-bot}/database-url

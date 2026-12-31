@@ -17,7 +17,7 @@ use risk_engine::{
     RiskState, RiskTrigger,
 };
 use serde::{Deserialize, Serialize};
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError(pub String);
@@ -338,8 +338,8 @@ impl RiskRuntime {
         &self.bot_name
     }
 
-    /// Persist the full risk state document in MongoDB for restart recovery.
-    pub async fn save_to_mongo(&self, store: &MongoStore, now_ms: i64) -> Result<(), RuntimeError> {
+    /// Persist the full risk state document in PostgreSQL for restart recovery.
+    pub async fn save_to_store(&self, store: &PgStore, now_ms: i64) -> Result<(), RuntimeError> {
         let value =
             serde_json::to_value(&self.state).map_err(|error| RuntimeError(error.to_string()))?;
         store
@@ -350,9 +350,9 @@ impl RiskRuntime {
 
     /// Persist the state with compare-and-swap revision fencing bound to the
     /// writer's ownership lease. Returns the new revision.
-    pub async fn save_to_mongo_fenced(
+    pub async fn save_to_store_fenced(
         &mut self,
-        store: &MongoStore,
+        store: &PgStore,
         owner: &str,
         fencing_epoch: u64,
         now_ms: i64,
@@ -383,9 +383,9 @@ impl RiskRuntime {
         Ok(next)
     }
 
-    /// Load a persisted risk state from MongoDB and validate its scope/settings.
+    /// Load a persisted risk state from PostgreSQL and validate its scope/settings.
     #[allow(clippy::too_many_arguments)]
-    pub async fn load_from_mongo(
+    pub async fn load_from_store(
         bot_name: &str,
         network: &str,
         market: &str,
@@ -394,9 +394,9 @@ impl RiskRuntime {
         max_data_age_ms: i64,
         seed_capital: Decimal,
         contract_id: &str,
-        store: &MongoStore,
+        store: &PgStore,
     ) -> Result<Option<Self>, RuntimeError> {
-        Self::load_from_mongo_with_account(
+        Self::load_from_store_with_account(
             bot_name,
             "default",
             network,
@@ -413,7 +413,7 @@ impl RiskRuntime {
 
     /// Load a persisted risk state bound to a specific account identity.
     #[allow(clippy::too_many_arguments)]
-    pub async fn load_from_mongo_with_account(
+    pub async fn load_from_store_with_account(
         bot_name: &str,
         account: &str,
         network: &str,
@@ -423,7 +423,7 @@ impl RiskRuntime {
         max_data_age_ms: i64,
         seed_capital: Decimal,
         contract_id: &str,
-        store: &MongoStore,
+        store: &PgStore,
     ) -> Result<Option<Self>, RuntimeError> {
         let mode_label = match mode {
             Mode::Paper => "paper",

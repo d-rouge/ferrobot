@@ -1,6 +1,6 @@
 //! Testnet qualification of the shared exchange risk path.
 //!
-//! Reads `secrets/testnet.key`, acquires a scoped lease in local MongoDB,
+//! Reads `secrets/testnet.key`, acquires a scoped lease in local PostgreSQL,
 //! opens a minimum-size protected BTC position, runs the shared risk policy,
 //! executes a durable reduce-only risk action, verifies residual protection,
 //! cleans up only this run's identifiers/exposure and publishes the outcome.
@@ -18,7 +18,7 @@ use roboperp_bot::qualification::{
     RunTracker, LEASE_TTL_MS,
 };
 use secrecy::SecretString;
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 #[path = "support/risk_lifecycle.rs"]
 mod risk_lifecycle;
@@ -45,10 +45,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (account, secret) = read_secrets()?;
     let adapter = HyperliquidAdapter::new(account.clone(), SecretString::new(secret), true, "BTC")?
         .with_slippage_bps(100.0)?;
-    let uri = std::env::var("MONGODB_URI")
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
-    let store = MongoStore::connect(&uri).await?;
-    store.install_account_reservation_ttl().await?;
+    let uri = std::env::var("ROBOPER_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://127.0.0.1:5432/roboperp_risk_test".to_string());
+    let store = PgStore::connect(&uri).await?;
+    store.verify_schema().await?;
     if let Some(scenario) = std::env::args().nth(1) {
         return risk_lifecycle::run(&scenario, &adapter, &store, &account).await;
     }

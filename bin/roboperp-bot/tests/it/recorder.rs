@@ -7,7 +7,7 @@ use roboperp_bot::{
 };
 use serde_json::json;
 use std::{fs, path::PathBuf};
-use telemetry::{AuditStore, MongoStore};
+use telemetry::AuditStore;
 
 struct Fixed(i64);
 impl Clock for Fixed {
@@ -335,7 +335,7 @@ async fn offline_commands_are_ordered_and_redacted_before_spooling() {
 }
 
 #[tokio::test]
-async fn protections_settle_during_mongo_and_spool_outage() {
+async fn protections_settle_during_store_and_spool_outage() {
     for capacity in [1, 10] {
         let (dir, key) = fixture("stop");
         let runtime = PaperRuntime::new(paper_runtime_config()).unwrap();
@@ -431,11 +431,9 @@ async fn protections_settle_during_mongo_and_spool_outage() {
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated local MongoDB replica set"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn unclosed_session_and_saturated_spool_recover_into_daily_bundle() {
-    let store = MongoStore::connect(&std::env::var("MONGODB_URI").unwrap())
-        .await
-        .unwrap();
+    let store = crate::test_store().await;
     let (dir, key) = fixture("restart");
     let now = chrono::Utc::now().timestamp_millis();
     let id = AuditStore::lease_id(&key).unwrap();
@@ -550,11 +548,8 @@ async fn unclosed_session_and_saturated_spool_recover_into_daily_bundle() {
 }
 
 #[test]
-fn hostile_paper_mongo_startup_spools_without_driver_panics() {
-    for uri in [
-        "mongodb://127.0.0.1:1/offline?directConnection=true&serverSelectionTimeoutMS=100",
-        "mongodb://[invalid",
-    ] {
+fn hostile_paper_store_startup_spools_without_driver_panics() {
+    for uri in ["postgres://127.0.0.1:1/offline", "postgres://[invalid"] {
         let (dir, _) = fixture("hostile");
         let mut child = Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
             .args([
@@ -566,7 +561,7 @@ fn hostile_paper_mongo_startup_spools_without_driver_panics() {
                 "event",
             ])
             .env("ROBOPER_AUDIT_DIR", &dir)
-            .env("MONGODB_URI", uri)
+            .env("ROBOPER_DATABASE_URL", uri)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
@@ -824,7 +819,7 @@ async fn replay_ema_steps_from_archived_state_including_warmup_and_no_signal() {
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated local MongoDB replica set"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn portfolio_block_replays_without_the_account_or_reservation_key() {
     use risk_engine::{evaluate_account_risk_at, AccountRiskLimits, PortfolioDecision};
     use roboperp_bot::account_guard::{
@@ -841,9 +836,7 @@ async fn portfolio_block_replays_without_the_account_or_reservation_key() {
         Arc::new(Fixed(NOW)),
     )
     .unwrap();
-    let store = MongoStore::connect(&std::env::var("MONGODB_URI").unwrap())
-        .await
-        .unwrap();
+    let store = crate::test_store().await;
     let account = format!("private-{}", key.bot);
     let request = AccountGuardRequest {
         audit: Some((&rec, "entry-signal")),
@@ -1294,13 +1287,11 @@ async fn daily_replay_survives_checkpoint_rotation_and_attributes_divergences() 
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated local MongoDB replica set"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn subday_replay_recovers_archive_before_left_boundary() {
     let rows = archived_day().await;
     let key = rows.first().unwrap().envelope.scope.clone();
-    let store = MongoStore::connect(&std::env::var("MONGODB_URI").unwrap())
-        .await
-        .unwrap();
+    let store = crate::test_store().await;
     let audit = store.audit_store().await.unwrap();
     let now = chrono::Utc::now().timestamp_millis();
     let id = AuditStore::lease_id(&key).unwrap();

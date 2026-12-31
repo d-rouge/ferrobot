@@ -77,7 +77,7 @@ for configuration, limits, examples and recovery.
 - [x] Validate both legs before submission and verify the stop before sending
   the target. Expose a caller-driven monitor for residual sibling cancellation.
 - [x] Bind the bot's shared risk reservation to the canonical signing account.
-  Keep MongoDB, reservation policy and journal ownership in the bot.
+  Keep the database, reservation policy and journal ownership in the bot.
 - [ ] Verify fee, P&L, collateral, leverage and funding fields on authenticated
   testnet. Reconcile cash transfers and funding gaps with the durable risk ledger.
 - [x] Integrate the runtime's client ID allocator, fresh quotes, risk reservations,
@@ -92,7 +92,7 @@ for configuration, limits, examples and recovery.
   arming, venue cost checks and validation of externally supplied forecasts.
 - [x] Reject journal replay of a released reservation when the recorded
   venue nonce differs from the reserved nonce in either direction.
-- [ ] Qualify the CLI with MongoDB and an authorized testnet account, including
+- [ ] Qualify the CLI with PostgreSQL and an authorized testnet account, including
   restart after uncertain delivery and fresh funding observations.
 
 ## Offline milestone — `lighter-offline-v1`

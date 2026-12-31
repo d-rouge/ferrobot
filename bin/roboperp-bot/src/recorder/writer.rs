@@ -10,7 +10,7 @@ const LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Writer {
     scope: AuditScope,
-    store: Option<MongoStore>,
+    store: Option<PgStore>,
     audit: Option<AuditStore>,
     lease: Option<LeaseRecord>,
     // A timed-out batch resumes from the first unacknowledged row. On
@@ -34,7 +34,7 @@ pub(super) struct Writer {
 impl Writer {
     pub(super) fn new(
         scope: AuditScope,
-        store: Option<MongoStore>,
+        store: Option<PgStore>,
         path: PathBuf,
         limits: SpoolConfig,
         clock: TimeSource,
@@ -91,7 +91,7 @@ impl Writer {
         }
         if let Some(first) = rows.first() {
             // A prior offline startup could not register its session with
-            // MongoDB. Its spool is the only evidence of the missing close.
+            // the database. Its spool is the only evidence of the missing close.
             if first.envelope.fencing_epoch == 0 && self.lease.is_none() {
                 self.mark_gap(first.envelope.recorded_at_ms);
             }
@@ -216,7 +216,7 @@ impl Writer {
                 if !spool.is_saturated() {
                     self.spool = None;
                 }
-                // The failed Mongo operation might actually have committed.
+                // The failed database operation might actually have committed.
                 // Re-read its cursor under a fresh epoch before assigning IDs.
                 self.lease = None;
                 self.reconciled = false;
@@ -275,7 +275,7 @@ impl Writer {
                 last_confirmed_seq: (self.seq > 0).then_some(self.seq),
                 last_confirmed_record_id: None,
             };
-            // A cancellation must not occur between a lost Mongo ack
+            // A cancellation must not occur between a lost database ack
             // and persisting the exact record to the spool for retry.
             self.write(Observation::new(AuditEvent::AuditGap(gap), now))
                 .await?;
@@ -309,7 +309,7 @@ impl Writer {
         self.losses();
         if self.open_spool().is_err() {
             // A corrupt or locked backlog cannot be bypassed. With no
-            // backlog MongoDB can still preserve the event and session.
+            // backlog the database can still preserve the event and session.
             self.mark_gap(self.confirmed);
             if matches!(self.path.try_exists(), Ok(false))
                 && self.path.parent().is_some_and(|p| p.is_dir())

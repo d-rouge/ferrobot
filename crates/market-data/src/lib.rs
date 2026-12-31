@@ -15,7 +15,7 @@
 //! `candle-cache.service.ts`). The deterministic core — window boundaries,
 //! OHLC validation, retention sizing and the canonical candle revision — is
 //! reproduced here so the cache paging contract and retention formula match the
-//! reference bit-for-bit (`ARCHITECTURE.md` §8). The MongoDB-backed store and
+//! reference bit-for-bit (`ARCHITECTURE.md` §8). The database-backed store and
 //! lease operations are the adapter layer.
 
 pub mod dataset;

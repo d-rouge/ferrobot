@@ -39,6 +39,18 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.get(1).map(String::as_str) == Some("migrate") {
+        return match exchange_cli::migrate() {
+            Ok(()) => {
+                eprintln!("database schema is up to date");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("migration failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mode = flag_value(&args, "--mode").unwrap_or_else(|| "replay".to_string());
     match providers::select(&mode, &args) {
         Ok(providers::Route::Paper(source)) => {

@@ -1,7 +1,7 @@
 //! Account-wide portfolio guard (exchange-only).
 //!
 //! Ported from `sampleBot/src/safety/account-risk.service.ts`
-//! (`evaluateAccountRisk`). The pure arithmetic is kept separate from MongoDB
+//! (`evaluateAccountRisk`). The pure arithmetic is kept separate from the database
 //! and the venue so the limit semantics are directly testable. The order of
 //! checks is significant for operator diagnosis: invalid account state, then
 //! aggregate notional, margin utilization, simultaneous positions, and finally

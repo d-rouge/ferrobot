@@ -1,4 +1,4 @@
 # User crontab for a dedicated audit account. The cron daemon must run in UTC.
 # Route this local alias to the operator before enabling the job.
 MAILTO=audit-operator
-15 0 * * * (umask 077 && cd /var/lib/roboperp-audit && export MONGODB_URI && IFS= read -r MONGODB_URI < /etc/roboperp/audit-uri && /usr/bin/flock -n .daily.lock /usr/bin/timeout -k 30s 30m /usr/local/bin/roboperp-bot audit daily --bot example --network testnet --mode paper) || { echo 'Scheduled audit incomplete. Check setup, lock and runtime. Disregard previous output files.' >&2; exit 1; }
+15 0 * * * (umask 077 && cd /var/lib/roboperp-audit && export ROBOPER_DATABASE_URL && IFS= read -r ROBOPER_DATABASE_URL < /etc/roboperp/audit-uri && /usr/bin/flock -n .daily.lock /usr/bin/timeout -k 30s 30m /usr/local/bin/roboperp-bot audit daily --bot example --network testnet --mode paper) || { echo 'Scheduled audit incomplete. Check setup, lock and runtime. Disregard previous output files.' >&2; exit 1; }

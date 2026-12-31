@@ -845,9 +845,9 @@ fn paper_regression(name: &str, library: bool) -> Result<(), String> {
     )
 }
 
-fn hostile_paper_mongo_startup() -> Result<(), String> {
+fn hostile_paper_store_startup() -> Result<(), String> {
     paper_regression(
-        "recorder::hostile_paper_mongo_startup_spools_without_driver_panics",
+        "recorder::hostile_paper_store_startup_spools_without_driver_panics",
         false,
     )
 }
@@ -906,7 +906,7 @@ pub fn run() -> Result<usize, String> {
         ("invalid_volume_series", invalid_volume_series),
         ("invalid_primitive_inputs", invalid_primitive_inputs),
         ("hostile_audit_inputs", hostile_audit_inputs),
-        ("hostile_paper_mongo_startup", hostile_paper_mongo_startup),
+        ("hostile_paper_store_startup", hostile_paper_store_startup),
         (
             "hostile_paper_signal_timestamps",
             hostile_paper_signal_timestamps,

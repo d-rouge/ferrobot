@@ -8,7 +8,7 @@
 use domain::Decimal;
 use risk_engine::PerpetualRisk;
 use safety::{RuntimeConfig, RuntimeState};
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 use crate::risk_runtime::RiskRuntime;
 
@@ -131,7 +131,7 @@ pub fn build_effective_state(input: &RuntimeStatusInput<'_>) -> Result<serde_jso
 
 /// Publish effective state while preserving operator settings.
 pub async fn publish_effective_state(
-    store: &MongoStore,
+    store: &PgStore,
     input: &RuntimeStatusInput<'_>,
     now_ms: i64,
 ) -> Result<serde_json::Value, String> {

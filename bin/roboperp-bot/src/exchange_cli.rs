@@ -16,14 +16,14 @@ use roboperp_bot::qualification::{
     QualificationScope, RunTracker, LEASE_TTL_MS,
 };
 use roboperp_bot::strategy_runtime::{
-    evaluate_ema_atr, EmaAtrCache, EmaAtrEvaluation, MongoStrategyCheckpoints,
+    evaluate_ema_atr, EmaAtrCache, EmaAtrEvaluation, PgStrategyCheckpoints,
     StrategyExecutionSettings,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strategies::{EmaAtrParameters, EmaAtrPullback};
-use telemetry::{ExecutionMode, MongoStore, Network};
+use telemetry::{ExecutionMode, Network, PgStore};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -238,7 +238,7 @@ async fn signal_for(
     settings: &Settings,
     last_evaluated: Option<i64>,
     now: i64,
-    store: &MongoStrategyCheckpoints<'_, SystemClock>,
+    store: &PgStrategyCheckpoints<'_, SystemClock>,
     cache: &mut EmaAtrCache,
 ) -> Result<Option<(i64, EmaAtrEvaluation)>, String> {
     if !entry.is_live() || !trend.is_live() {
@@ -290,7 +290,7 @@ fn clock_skew_status(adapter: &HyperliquidAdapter) -> Value {
     })
 }
 
-// Mongo sets individual runtime fields. Explicitly replace the previous owner's
+// The store merges individual runtime fields. Explicitly replace the previous owner's
 // live and readiness evidence even when no new snapshot could be built.
 fn reconciliation_pending(now: i64) -> Value {
     let reason = "exchange_reconciliation_pending";
@@ -306,7 +306,7 @@ fn reconciliation_pending(now: i64) -> Value {
 }
 
 async fn publish(
-    store: &MongoStore,
+    store: &PgStore,
     controller: &ControllerRouter,
     bot: &str,
     mut status: Value,
@@ -332,7 +332,7 @@ async fn publish(
 
 async fn serve_exchange(
     adapter: &HyperliquidAdapter,
-    store: &MongoStore,
+    store: &PgStore,
     scope: &mut QualificationScope<'_>,
     settings: &Settings,
     controller: &ControllerRouter,
@@ -362,7 +362,7 @@ async fn serve_exchange(
         let review = tokio::select! {
             result = &mut shutdown => {
                 result.map_err(|error| error.to_string())?;
-                let checkpoints = MongoStrategyCheckpoints {
+                let checkpoints = PgStrategyCheckpoints {
                     store, lease_id: &scope.scope_id(), owner: scope.owner, epoch: scope.epoch, clock: &clock,
                 };
                 strategy_cache.shutdown(&checkpoints).await.map_err(|error| error.0)?;
@@ -494,7 +494,7 @@ async fn serve_exchange(
         }
         publish(store, controller, scope.bot, status, now).await?;
         if controller.entries_allowed_at(clock.now_ms()) {
-            let checkpoints = MongoStrategyCheckpoints {
+            let checkpoints = PgStrategyCheckpoints {
                 store,
                 lease_id: &scope_id,
                 owner: scope.owner,
@@ -611,7 +611,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         .expose_secret()
         .to_ascii_lowercase();
     let secret = credential("ROBOPER_HYPERLIQUID_SECRET")?;
-    let mongo_uri = credential("MONGODB_URI")?;
+    let database_url = credential("ROBOPER_DATABASE_URL")?;
     let adapter = HyperliquidAdapter::new(
         &account,
         secret,
@@ -628,11 +628,11 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|error| format!("exchange fee lookup failed: {error}"))?;
     validate_execution_costs(&settings.risk, adapter.slippage_bps(), fees)?;
-    let mongo = MongoStore::connect(mongo_uri.expose_secret())
+    let store = PgStore::connect(database_url.expose_secret())
         .await
-        .map_err(|_| "could not connect to MongoDB")?;
-    mongo
-        .install_account_reservation_ttl()
+        .map_err(|_| "invalid PostgreSQL connection settings")?;
+    store
+        .verify_schema()
         .await
         .map_err(|error| error.to_string())?;
     let now = SystemClock.now_ms();
@@ -647,18 +647,18 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         epoch: 0,
     };
     let scope_id = scope.scope_id();
-    let lease = mongo
+    let lease = store
         .acquire_lease(&scope_id, &owner, LEASE_TTL_MS, now)
         .await
         .map_err(|error| error.to_string())?;
     scope.epoch = lease.epoch;
     let result = async {
         let configured = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
-        mongo
+        store
             .register_bot_settings(scope.bot, &configured, now)
             .await
             .map_err(|error| error.to_string())?;
-        let stored = mongo
+        let stored = store
             .load_bot_document(scope.bot)
             .await
             .map_err(|error| error.to_string())?;
@@ -668,7 +668,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         let mut effective = current.clone();
         merge_missing_settings(&mut effective, &configured);
         if effective != current
-            && !mongo
+            && !store
                 .update_bot_settings_guarded(scope.bot, &current, &effective, SystemClock.now_ms())
                 .await
                 .map_err(|error| error.to_string())?
@@ -683,15 +683,15 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             domain::trace::Mode::Exchange,
         );
         let audit =
-            roboperp_bot::recorder::Recorder::start(audit_scope, &effective, Some(mongo.clone()))?;
+            roboperp_bot::recorder::Recorder::start(audit_scope, &effective, Some(store.clone()))?;
         scope.audit = Some(audit.clone());
         let controller = Arc::new(
-            ControllerRouter::exchange(scope.bot, effective, mongo.clone())
-                .with_description(settings.network, telemetry::OperationContext::Perpetual, scope.market, Some(&mongo))
+            ControllerRouter::exchange(scope.bot, effective, store.clone())
+                .with_description(settings.network, telemetry::OperationContext::Perpetual, scope.market, Some(&store))
                 .await
                 .with_audit(Some(audit)),
         );
-        if let Some(checkpoint) = mongo.load_checkpoint(&scope, SystemClock.now_ms()).await? {
+        if let Some(checkpoint) = store.load_checkpoint(&scope, SystemClock.now_ms()).await? {
             controller.restore_operator_pause(checkpoint.safety.entries_paused);
         }
         if args.iter().any(|arg| arg == "--start-paused") {
@@ -713,10 +713,10 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             loop {
                 interval.tick().await;
                 let sample = async {
-                    let previous = mongo.latest_venue_boundary(&history_scope).await.map_err(|_| ())?;
+                    let previous = store.latest_venue_boundary(&history_scope).await.map_err(|_| ())?;
                     let history = adapter.venue_history(history_scope.clone(), previous.clone()).await.map_err(|_| ())?;
                     if previous.as_ref() != Some(&history.end) {
-                        mongo.save_venue_history(&history).await.map_err(|_| ())?;
+                        store.save_venue_history(&history).await.map_err(|_| ())?;
                     }
                     Ok::<_, ()>(())
                 };
@@ -726,7 +726,7 @@ async fn run_async(args: &[String]) -> Result<(), String> {
             }
         };
         let result = tokio::select! {
-            result = serve_exchange(&adapter, &mongo, &mut scope, &settings, &controller, fees) => result,
+            result = serve_exchange(&adapter, &store, &mut scope, &settings, &controller, fees) => result,
             _ = capture => Err("exchange history worker stopped".into()),
         };
         server.shutdown();
@@ -734,11 +734,23 @@ async fn run_async(args: &[String]) -> Result<(), String> {
         result
     }
     .await;
-    let released = mongo
+    let released = store
         .release_lease(&scope_id, &owner, scope.epoch, SystemClock.now_ms())
         .await;
     result?;
     released.map_err(|error| error.to_string())
+}
+
+/// Create or update the database schema with the migration role. Bots only
+/// verify it, so their own role needs no right to create objects.
+pub fn migrate() -> Result<(), String> {
+    let database_url = credential("ROBOPER_DATABASE_MIGRATION_URL")?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(telemetry::migrate(database_url.expose_secret()))
+        .map_err(|error| error.to_string())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

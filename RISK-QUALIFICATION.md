@@ -1,5 +1,7 @@
 # Pre-mainnet risk qualification
 
+The testnet evidence below was collected with the earlier MongoDB store. The PostgreSQL store passes the same local restart, reservation and takeover tests; repeat the testnet scenarios with it before mainnet.
+
 The shared path uses Hyperliquid BTC perpetual on testnet and separate MongoDB replica-set databases. The testnet probes use a 25 USDC allocation and a 30 USDC portfolio cap. The paper shadow uses the configured SampleBot strategy, risk settings and paper capital. It observes closed 5-minute and 15-minute bars, the same sampled order-book snapshots and the same public funding history.
 
 ## Testnet execution
@@ -15,10 +17,10 @@ The shared path uses Hyperliquid BTC perpetual on testnet and separate MongoDB r
 | Controller and strategy feeds | Hyperliquid testnet and local MongoDB. The operational exchange binary verified flat state and responded through `/live`, `/health`, `/settings`, `/status.portfolio`, `/start` and `/stop`. |
 | Restart, concurrent reservation and stale owner | Simulated venue and real local MongoDB replica set. Includes a partial IOC with a lost acknowledgement, a concurrent stop and a scope switch after flat verification. |
 
-The lifecycle example verifies execution against the lease-bound checkpoint and checks ending exposure and open orders. Run it on an isolated testnet account with a local MongoDB replica set. [Qualification entrypoint](bin/roboperp-bot/examples/testnet_risk_path.rs)
+The lifecycle example verifies execution against the lease-bound checkpoint and checks ending exposure and open orders. Run it on an isolated testnet account with a disposable local PostgreSQL [database](README.md#execution-database). [Qualification entrypoint](bin/roboperp-bot/examples/testnet_risk_path.rs)
 
 ```bash
-MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_risk_qual_lifecycle?replicaSet=rs' \
+ROBOPER_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_risk_qual_lifecycle' \
   cargo run --locked -p roboperp-bot --example testnet_risk_path -- funding
 ```
 

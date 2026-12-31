@@ -2,19 +2,19 @@
 
 use domain::strategy::{StrategyActivation, StrategyCheckpoint};
 use strategies::{runtime::CheckpointStore, StrategyError};
-use telemetry::{MongoStore, StoreError};
+use telemetry::{PgStore, StoreError};
 
 use crate::qualification::Clock;
 
-pub struct MongoStrategyCheckpoints<'a, T> {
-    pub store: &'a MongoStore,
+pub struct PgStrategyCheckpoints<'a, T> {
+    pub store: &'a PgStore,
     pub lease_id: &'a str,
     pub owner: &'a str,
     pub epoch: u64,
     pub clock: &'a T,
 }
 
-impl<T: Clock + Sync> CheckpointStore for MongoStrategyCheckpoints<'_, T> {
+impl<T: Clock + Sync> CheckpointStore for PgStrategyCheckpoints<'_, T> {
     async fn load(
         &self,
         activation: &StrategyActivation,

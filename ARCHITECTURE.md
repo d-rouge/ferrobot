@@ -4,7 +4,7 @@ This document defines the structure of the repository dedicated to trading-bot e
 
 The goal of the architecture is twofold:
 
-1. Keep strategy logic, risk management, execution safety, and telemetry to MongoDB/Controller **completely broker-independent**, so a new exchange (DEX or CEX) is added by implementing one isolated adapter and validating it through a standardized contract-test suite.
+1. Keep strategy logic, risk management, execution safety, and telemetry to the database/Controller **completely broker-independent**, so a new exchange (DEX or CEX) is added by implementing one isolated adapter and validating it through a standardized contract-test suite.
 2. Verify execution safety, funding accounting, fills, event sourcing and the controller contract before cutover. Keep deterministic replay against the original NestJS SampleBot to detect regressions in historical execution behavior. Qualify changes to risk decisions against the [Rust risk policy](RISK-POLICY.md).
 
 > **Language note:** this repository is maintained in English. This document replaces the earlier Italian draft and is the source of truth.
@@ -25,7 +25,7 @@ The table below maps the existing `sampleBot` modules to the crates proposed her
 | `paper-execution/` | `paper-venue` | Paper fill model, hourly funding, exit cursor, `exitPriceSource` |
 | `market-data/` | `market-data` | Shared candle cache, leases, retention, observation timestamps |
 | `strategy/` | `strategies` | Pure strategy logic + catalog/descriptor |
-| `observability/` + controller-facing endpoints | `telemetry` | Mongo `bots`/`bot_events`, HTTP `/health` `/start` `/stop` `/settings` `/live` `/status.*` |
+| `observability/` + controller-facing endpoints | `telemetry` | PostgreSQL `bot.bots`/`bot.bot_events`, HTTP `/health` `/start` `/stop` `/settings` `/live` `/status.*` |
 | `research/` | `research` (separate) | Immutable dataset, deterministic backtest, pre-registration gate |
 
 ---
@@ -52,7 +52,7 @@ roboperp-engine/
 │   ├── market-data/              # Shared candle-history cache + renewable leases
 │   ├── paper-venue/              # Paper execution (fills from real data, hourly funding, exit cursor)
 │   ├── strategies/               # Pure strategy logic + JSON Schema validation + catalog
-│   ├── telemetry/                # MongoDB client (bots, bot_events, heartbeat) + internal HTTP API
+│   ├── telemetry/                # PostgreSQL store (bots, bot_events, heartbeat) + internal HTTP API
 │   └── adapters/                 # Broker-specific implementations
 │       ├── hyperliquid/          # Hyperliquid (hypersdk WebSocket-first transport + EIP-712 signing)
 │       ├── lighter/              # Perpetual data, paper sessions and optional testnet IOC
@@ -72,7 +72,7 @@ roboperp-engine/
 * **`crates/market-data`** — The shared rolling candle cache (`market_candles`) with renewable retention leases, source observation timestamps, and paging contract.
 * **`crates/paper-venue`** — Paper execution that simulates fills from real market data, accrues real hourly funding, and drives the incremental exit cursor. Distinct from `mock-exchange` (Section 7).
 * **`crates/strategies`** — Evaluates closed candles and emits `Signal` through the current EMA/ATR strategy. Exposes versioned Tier 1 indicators and primitives, alongside the strategy catalog and descriptor used by the controller.
-* **`crates/telemetry`** — Maintains the data contract with the `controller` repository: writes to the `bots` and `bot_events` MongoDB collections, exposes the HTTP endpoints (`/health`, `/live`, `/start`, `/stop`, `/settings`, `/status.*`), and applies whole-settings guards.
+* **`crates/telemetry`** — Maintains the data contract with the `controller` repository: writes to the `bot.bots` and `bot.bot_events` PostgreSQL tables, exposes the HTTP endpoints (`/health`, `/live`, `/start`, `/stop`, `/settings`, `/status.*`), and applies whole-settings guards.
 * **`crates/adapters/*`** — Each broker lives in an autonomous crate depending **only** on `domain` and `exchange-port`.
 
 ---
@@ -250,9 +250,9 @@ This is the critical section. These invariants exist today in `sampleBot/src/saf
 
 **S2 — Lost acknowledgement blocks entries, never retries.** A lost acknowledgement becomes `SUBMISSION_UNKNOWN` and blocks new entries. It is **never** blindly retried; the state is resolved through reconciliation, not re-submission.
 
-**S3 — Fencing epoch on every exchange-critical action.** Every exchange-critical action requires the ownership lease's fencing epoch. The lease is necessary but **not sufficient**: the venue does not enforce MongoDB fencing, so deployments must run one executor per allocation.
+**S3 — Fencing epoch on every exchange-critical action.** Every exchange-critical action requires the ownership lease's fencing epoch. The lease is necessary but **not sufficient**: the venue does not enforce database fencing, so deployments must run one executor per allocation.
 
-**S4 — Majority-acknowledged writes.** `execution_intents` and `execution_leases` use majority-acknowledged writes. A durable record must survive a failover before the corresponding order is trusted.
+**S4 — Durable writes.** Every store connection sets `synchronous_commit = on`, so intents and leases are on disk before the write is acknowledged and survive a database crash. On a single PostgreSQL server they do not survive the loss of its disk. If replicas are added for failover, configure `synchronous_standby_names`: a durable record must survive a failover before the corresponding order is trusted.
 
 **S5 — Exchange-first reconciliation.** Reconciliation is exchange-first: it derives state from `position_size` plus open protective orders, runs on its own cadence regardless of Play or candle data, and **never** derives exchange state from the journal alone.
 
@@ -307,7 +307,7 @@ The reconciliation states map to operator-visible conditions as follows:
 
 **Paper venue.** Paper exits follow the same rule with simulated triggers: closed-candle OHLC is checked against the stop/target, a partial exit records `REDUCE` and requires a new protection generation for the residual, unreadable exit history blocks entries, and a journal position that outlives the candle window is reported as accounting pending or unverified rather than flat.
 
-The operational exchange binary and qualifier share durable intents and exchange-first reconciliation. The binary reviews book updates and runs a watchdog independently of strategy candles and Play/Pause. Checkpoints bind risk and safety state to the current MongoDB lease and revision. The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the evidence for the shared path.
+The operational exchange binary and qualifier share durable intents and exchange-first reconciliation. The binary reviews book updates and runs a watchdog independently of strategy candles and Play/Pause. Checkpoints bind risk and safety state to the current database lease and revision. The [pre-mainnet qualification record](RISK-QUALIFICATION.md) holds the evidence for the shared path.
 
 ### Scope guard
 
@@ -331,11 +331,11 @@ Cooldown counts complete closed bars of the strategy's entry timeframe after the
 
 This guard is **exchange-only** and must be reproduced exactly:
 
-1. Take a short MongoDB mutex scoped to venue, network and account.
+1. Take a short database mutex scoped to venue, network and account.
 2. Read and verify fresh `clearinghouse_state` (account value, margin, notional, positions, unrealized P&L) and the account's first verified equity for the UTC day, stored with the venue time it was observed at.
 3. Sum unexpired in-flight reservations under the mutex.
 4. Enforce `MAX_ACCOUNT_NOTIONAL_USD`, `MAX_MARGIN_UTILIZATION`, `MAX_ACCOUNT_OPEN_POSITIONS`, `MAX_ACCOUNT_DAILY_LOSS`. The daily loss subtracts the net deposits, withdrawals and transfers recorded by `userNonFundingLedgerUpdates` after the stored baseline observation; a ledger read failure or an unclassified USDC movement blocks entries.
-5. Insert a TTL reservation in the fenced majority transaction. Release it after verified reconciliation or expiry.
+5. Insert an expiring reservation in a transaction that locks the mutex row. Release it after verified reconciliation or expiry.
 6. A venue read failure **blocks entries**.
 
 `/status.portfolio` reports the last decision. A passing check is a gate, not a loss cap; a paper snapshot is never treated as exchange evidence. Query `user_abstraction` before interpreting balances: the unified account shares collateral between spot and perpetuals, and a zero perpetual `withdrawable` can coexist with usable unified USDC. Respect both holds and maintenance availability without double subtraction or counting shared funds twice.
@@ -403,7 +403,7 @@ Because paper fills must stay close to the real matching model, the port must re
 
 ## 8. Market Data (`crates/market-data`)
 
-* Closed candles use a shared regular MongoDB `market_candles` cache, isolated by canonical instrument/network/product, timeframe, and price source.
+* The reference SampleBot keeps closed candles in a shared MongoDB `market_candles` cache, isolated by canonical instrument/network/product, timeframe, and price source.
 * Missing ranges and the latest two candles are fetched from the venue; monitor resyncs refresh the full window.
 * Preserve source observation timestamps on cache reads.
 * Renewable `market_data_consumers` leases select the largest history-based retention; expiration is a BSON `Date`, and reads must exclude logically expired data independently of asynchronous TTL cleanup.
@@ -419,7 +419,7 @@ The port must remain compatible with the existing `controller`, not just "replic
 ### 9.1 `bots` collection
 
 * On startup the bot registers: name, code-defined description, settings snapshot, strategy catalog, and heartbeat.
-* The bot owns its description in its own source (code-defined); restart after a description change to refresh the MongoDB snapshot.
+* The bot owns its description in its own source (code-defined); restart after a description change to refresh the stored snapshot.
 * The published strategy catalog is code-owned; the selected `settings.strategy_id` is persisted. A strategy change requires a stopped strategy, no open exchange position, and a bot restart before Play.
 * Strategy parameter inputs are generated from the installed catalog descriptor and validated through a browser-safe parameter module. Keep canonical desired parameters and their descriptor hash separate from the bot's active startup configuration; legacy fields are only an adapter mirror.
 
@@ -430,7 +430,7 @@ Expose the same endpoints and JSON shapes as the current bot: `/health` (readine
 ### 9.3 Settings guards
 
 * Settings are edited per-row with Save/Cancel; exchange-provided balances, prices, fees, funding, and positions are read-only.
-* Whole-settings guards use the typed raw collection with the **original snapshot** because MongoDB embedded-document equality is BSON key-order-sensitive. Validate the guard against real MongoDB, not only unit mocks.
+* Whole-settings guards compare the stored settings with the **original snapshot** as `jsonb`, so key order and number formatting cannot cause a false conflict. The column itself is `json`, because the configuration hash covers the original key order. Validate the guard against real PostgreSQL, not only unit mocks.
 * A false conflict must never be worked around by removing the concurrency guard or overwriting current user settings.
 
 ### 9.4 Account presentation
@@ -573,7 +573,7 @@ Remaining items:
 
 ### 11.2 Safety invariant tests
 
-Tests for every invariant S1–S8: intent-before-IOC ordering, `SUBMISSION_UNKNOWN` blocks entries, fencing-epoch enforcement, majority-acknowledged intent writes, exchange-first reconciliation (never journal-derived), unverified-position-never-flat, mode isolation of ledgers, and scope-guard conditions. Protection-lifecycle tests must cover a confirmed fill whose stop/target confirmation fails (entries blocked, reduce-only close required), a partial protective fill that leaves the residual without a new protection generation, and an ambiguous entry that is never resubmitted. These tests run against `mock-exchange` and the real MongoDB driver (not only mocks) because the current system found that whole-settings guards and BSON key-order sensitivity only surface against real MongoDB.
+Tests for every invariant S1–S8: intent-before-IOC ordering, `SUBMISSION_UNKNOWN` blocks entries, fencing-epoch enforcement, durably committed intent writes, exchange-first reconciliation (never journal-derived), unverified-position-never-flat, mode isolation of ledgers, and scope-guard conditions. Protection-lifecycle tests must cover a confirmed fill whose stop/target confirmation fails (entries blocked, reduce-only close required), a partial protective fill that leaves the residual without a new protection generation, and an ambiguous entry that is never resubmitted. These tests run against `mock-exchange` and a real PostgreSQL (not only mocks) because lock waits, takeovers and settings guards only show their behaviour there.
 
 ### 11.3 Paper-model parity tests
 
@@ -596,7 +596,7 @@ The engineering qualification requires verified flat ending state and scenario e
 Do not rewrite the execution plane in one shot. The safety layer is the hard part and already works; port in this order, keeping the NestJS bot authoritative until the last step:
 
 1. **Domain + exchange-port + mock-exchange** — encode the full trait (Section 3) and the error taxonomy; pass contract tests in-memory.
-2. **Safety + risk-engine + journal + capital** — port invariants S1–S8 and the portfolio guard; pass invariant tests against mock + real MongoDB.
+2. **Safety + risk-engine + journal + capital** — port invariants S1–S8 and the portfolio guard; pass invariant tests against mock + real PostgreSQL.
 3. **Paper-venue + market-data** — reproduce the paper model and exit cursor; pass the paper-model parity gate against the existing `sampleBot` output.
 4. **Telemetry + controller contract** — reproduce `bots`/`bot_events` and the HTTP API; pass the smoke tests against a local controller.
 5. **Hyperliquid adapter** — pass all contract tests on testnet.
@@ -622,7 +622,7 @@ Each phase has a defined exit criterion (a passing test suite), so progress is m
 ### Phase 2 — Safety and risk (Week 2–3)
 1. Implement `crates/safety` (invariants S1–S8) and `crates/risk-engine` (pre-trade + portfolio guard).
 2. Implement `crates/journal` and `crates/capital` with deterministic replay.
-3. Write and pass the safety invariant tests against mock + real MongoDB.
+3. Write and pass the safety invariant tests against mock + real PostgreSQL.
 
 ### Phase 3 — Paper and market data (Week 3–4)
 1. Implement `crates/paper-venue` and `crates/market-data`.
@@ -956,5 +956,5 @@ The port is complete when the comparator in §15 reports an **all-zero `gap-repo
 * The paper venue reproduces the existing fill model and passes the paper parity trace.
 * The journal, capital allocations, and replay rules are event-sourced and mode-isolated.
 * The portfolio guard and unified-account handling match the current `risk` + `account-risk` behavior.
-* The controller contract (`bots`, `bot_events`, HTTP API, whole-settings guards) is reproduced against real MongoDB.
+* The controller contract (`bots`, `bot_events`, HTTP API, whole-settings guards) is reproduced against real PostgreSQL.
 * The paper shadow reconciles execution and funding with the Rust policy across a full qualification window. The cutover carries operator sign-off.
