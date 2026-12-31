@@ -265,10 +265,27 @@ fn validate_file(file: &File) -> Result<(), LedgerError> {
     Ok(())
 }
 
+/// Releases the lock explicitly. Closing the file is not enough: a process
+/// being spawned holds a copy of the descriptor until it calls exec.
+struct DirectoryLock(File);
+
+impl DirectoryLock {
+    fn acquire(file: File) -> Result<Self, LedgerError> {
+        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| LedgerError::Locked)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 /// One writer owns an exclusive lock for the lifetime of the ledger.
 pub struct Ledger {
     _directory: SocketPath,
-    _lock: File,
+    _lock: DirectoryLock,
     file: File,
     quota: u64,
     sequence: u64,
@@ -292,7 +309,7 @@ impl Ledger {
         .map_err(|_| LedgerError::Unavailable)?;
         let parent = anchor.path().parent().ok_or(LedgerError::Unavailable)?;
         let lock = open_file(&parent.join("operations.lock"))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| LedgerError::Locked)?;
+        let lock = DirectoryLock::acquire(lock)?;
         let mut file = open_file(anchor.path())?;
         // Make new directory entries durable before accepting a reservation.
         File::open(parent)
@@ -805,5 +822,24 @@ impl Ledger {
     ) -> Result<(), LedgerError> {
         let entry = self.authorized(subject, scope, generation, id)?;
         self.append_transition(&entry, OperationState::Cancelled)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_descriptor_copied_by_a_spawning_process_does_not_keep_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.lock");
+        let lock = DirectoryLock::acquire(open_file(&path).unwrap()).unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        let next = || DirectoryLock::acquire(open_file(&path).unwrap());
+        assert!(matches!(next(), Err(LedgerError::Locked)));
+        drop(lock);
+        assert!(next().is_ok());
+        drop(copy);
     }
 }
