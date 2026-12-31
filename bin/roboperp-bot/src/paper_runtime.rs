@@ -2320,6 +2320,8 @@ impl PaperRuntime {
             .inner
             .applied_actions
             .insert(event_id.to_string(), result.clone());
+        drop(state);
+        self.venue.entry_recorded();
         Ok(result)
     }
 

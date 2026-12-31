@@ -601,12 +601,15 @@ fn evaluate_entry(
     let available_capital = budget.map_or(state.balance.min(capital), |budget| {
         budget.available_capital
     });
-    let max_by_cash = available_capital * leverage / (price * (1.0 + fee_rate));
+    // A short sells at the bid or lower down to `price`, so the bid is the
+    // price that takes the most margin.
+    let margin_price = price.max(observed_entry);
+    let max_by_cash = available_capital * leverage / (margin_price * (1.0 + fee_rate));
     let margin_utilization = config.max_margin_utilization;
     let max_by_margin =
-        available_capital * margin_utilization / (price * (1.0 / leverage + fee_rate));
+        available_capital * margin_utilization / (margin_price * (1.0 / leverage + fee_rate));
     let max_by_portfolio = if config.max_account_notional_usd > 0.0 {
-        config.max_account_notional_usd / price
+        config.max_account_notional_usd / margin_price
     } else {
         f64::INFINITY
     };
@@ -866,6 +869,25 @@ mod tests {
         assert!(risk_limit.quantity > cash_limit.quantity);
         assert!(risk_limit.quantity * risk_limit.price / config.leverage <= state.balance);
         assert!(risk_limit.quantity * (risk_limit.price - risk_limit.stop) <= 10.0);
+    }
+
+    #[test]
+    fn a_short_filled_at_the_bid_fits_the_available_margin() {
+        let mut signal = signal();
+        signal.id = "BTC:1799999700000:SHORT".to_string();
+        signal.direction = Direction::Short;
+        signal.stop_loss = StopLoss::Distance(0.01);
+        let mut quote = quote();
+        quote.bid_size = 1_000.0;
+        let mut config = config();
+        config.stop_gap_bps = 0.0;
+        config.fee_bps = 0.0;
+        config.leverage = 2.0;
+
+        let plan = approved(&signal, &quote, &state(), &config);
+        let margin = plan.quantity * quote.bid / config.leverage;
+        assert!(margin <= state().balance);
+        assert!(margin > state().balance * 0.999);
     }
 
     #[test]
