@@ -58,7 +58,8 @@ roboperp-engine/
 │       ├── lighter/              # Perpetual data, paper sessions and optional testnet IOC
 │       └── mock-exchange/        # In-memory adapter for contract tests and E2E
 └── bin/
-    └── roboperp-bot/             # Entrypoint: reads .env, instantiates adapter + engine
+    ├── roboperp-bot/             # Entrypoint: reads .env, instantiates adapter + engine
+    └── roboperp-controller/      # Starts and watches one roboperp-bot process per bot
 ```
 
 ### Role of each crate

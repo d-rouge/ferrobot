@@ -1,0 +1,38 @@
+[package]
+name = "roboperp-controller"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs and watches one roboperp-bot process per bot"
+
+[dependencies]
+domain.workspace = true
+journal.workspace = true
+lighter.workspace = true
+risk-engine.workspace = true
+strategies.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+secrecy = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+roboperp-bot = { path = "../roboperp-bot" }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
+
+# Stands in for roboperp-bot in the supervision tests. Never shipped.
+[[bin]]
+name = "stub-bot"
+path = "tests/support/stub_bot.rs"
+test = false

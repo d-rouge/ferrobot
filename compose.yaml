@@ -43,13 +43,36 @@ services:
       - signer-locks:/var/lib/roboperp-locks
     stop_grace_period: 60s
 
+  # Starts and watches the paper bots of the panel. Prepare its database and
+  # secrets as described in docs/CONTROLLER.md.
+  controller:
+    <<: *bot
+    profiles: [controller]
+    entrypoint: ["/usr/local/bin/roboperp-controller"]
+    command: ["--state-dir", "/var/lib/roboperp", "--listen", "0.0.0.0:8090"]
+    environment:
+      ROBOPER_CONTROLLER_DATABASE_URL_FILE: /run/secrets/controller_database_url
+      ROBOPER_CONTROLLER_TOKEN_FILE: /run/secrets/controller_token
+    secrets: [controller_database_url, controller_token]
+    ports:
+      - "127.0.0.1:${BOT_CONTROLLER_PORT:-8090}:8090"
+    volumes:
+      - controller-state:/var/lib/roboperp
+    restart: unless-stopped
+    stop_grace_period: 60s
+
 volumes:
   paper-state:
+  controller-state:
   exchange-state:
   signer-locks:
     name: roboperp-signer-locks
 
 secrets:
+  controller_database_url:
+    file: ${BOT_CONTROLLER_DIR:-./secrets/controller}/database-url
+  controller_token:
+    file: ${BOT_CONTROLLER_DIR:-./secrets/controller}/token
   config:
     file: ${INSTANCE_DIR:-./secrets/testnet-bot}/exchange.json
   account:

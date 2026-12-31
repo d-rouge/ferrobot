@@ -28,8 +28,10 @@ use domain::Decimal;
 use serde::{Deserialize, Serialize};
 
 mod risk_accounting;
+mod trades;
 
 pub use risk_accounting::{RiskAccounting, RiskJournal, SettledFunding};
+pub use trades::{trades, Trade};
 
 /// A journal event type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

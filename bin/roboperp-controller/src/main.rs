@@ -1,0 +1,168 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing
+)]
+
+//! `roboperp-controller`: configuration, wiring and lifecycle.
+//!
+//! ```text
+//! roboperp-controller migrate
+//! roboperp-controller --state-dir DIR [--bot PATH] [--listen ADDR] [--max-lighter-bots N]
+//! ```
+
+use roboperp_controller::api::{router, MIN_TOKEN_LENGTH};
+use roboperp_controller::launch::{Catalog, Config, Source, Timing};
+use roboperp_controller::store::{migrate, Store};
+use roboperp_controller::supervisor::Supervisor;
+use secrecy::{ExposeSecret, SecretString};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::{env, fs};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, SignalKind};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Bots cost far more REST requests than connections: at a common candle close
+/// each one asks for two or three histories, and Lighter allows 60 requests a
+/// minute and 50 connections from one address.
+const DEFAULT_LIGHTER_BOTS: usize = 10;
+const MAX_LIGHTER_BOTS: usize = 50;
+
+/// Read a one-line secret from `NAME` or from the file in `NAME_FILE`.
+fn secret(name: &str) -> Result<SecretString> {
+    let value = match (env::var(name), env::var_os(format!("{name}_FILE"))) {
+        (Ok(_), Some(_)) => return Err(format!("set only one of {name} and {name}_FILE").into()),
+        (Ok(value), None) => value,
+        (_, Some(path)) => {
+            fs::read_to_string(path).map_err(|_| format!("could not read {name}_FILE"))?
+        }
+        _ => return Err(format!("{name} or {name}_FILE is required").into()),
+    };
+    let value = value.trim();
+    if value.is_empty() || value.contains(['\r', '\n']) {
+        return Err(format!("{name} must be a single nonempty line").into());
+    }
+    Ok(SecretString::new(value.to_owned()))
+}
+
+struct Options {
+    listen: String,
+    state_dir: PathBuf,
+    program: PathBuf,
+    max_lighter_bots: usize,
+}
+
+fn options(args: &[String]) -> Result<Options> {
+    let mut listen = "127.0.0.1:8090".to_owned();
+    let mut state_dir = None;
+    let mut program = env::current_exe()?.with_file_name("roboperp-bot");
+    let mut max_lighter_bots = DEFAULT_LIGHTER_BOTS;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--listen" => listen.clone_from(value),
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--bot" => program = PathBuf::from(value),
+            "--max-lighter-bots" => max_lighter_bots = value.parse()?,
+            _ => return Err(format!("unknown option {flag}").into()),
+        }
+    }
+    if !(1..=MAX_LIGHTER_BOTS).contains(&max_lighter_bots) {
+        return Err(format!("--max-lighter-bots must be between 1 and {MAX_LIGHTER_BOTS}").into());
+    }
+    Ok(Options {
+        listen,
+        // Bots run in their own directory, so relative paths would break.
+        state_dir: std::path::absolute(state_dir.ok_or("--state-dir is required")?)?,
+        program: std::path::absolute(program)?,
+        max_lighter_bots,
+    })
+}
+
+/// A second controller would launch every bot twice.
+fn lock(state_dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(state_dir)?;
+    let file = fs::File::create(state_dir.join("controller.lock"))?;
+    file.try_lock()
+        .map_err(|error| format!("the state directory is in use: {error}"))?;
+    Ok(file)
+}
+
+async fn serve(options: Options) -> Result<()> {
+    let database = secret("ROBOPER_CONTROLLER_DATABASE_URL")?;
+    let token = secret("ROBOPER_CONTROLLER_TOKEN")?;
+    if token.expose_secret().len() < MIN_TOKEN_LENGTH {
+        return Err(format!(
+            "ROBOPER_CONTROLLER_TOKEN needs {MIN_TOKEN_LENGTH} characters or more"
+        )
+        .into());
+    }
+    if !options.program.is_file() {
+        return Err(format!("no bot executable at {}", options.program.display()).into());
+    }
+    let _lock = lock(&options.state_dir)?;
+    let store = Store::new(database.expose_secret())?;
+    store.check_schema().await?;
+    // Subscribed before the first launch, so a signal always stops the bots.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let listener = TcpListener::bind(&options.listen).await?;
+    let config = Config {
+        program: options.program,
+        state_dir: options.state_dir,
+        max_lighter_bots: options.max_lighter_bots,
+        timing: Timing::default(),
+        catalog: Catalog::new(Source::Lighter),
+    };
+    let supervisor = Supervisor::new(config, store);
+    let restored = supervisor
+        .restore()
+        .await
+        .map_err(|error| format!("read the saved bots: {error:?}"))?;
+    eprintln!(
+        "controller listening on {}, {restored} bots to restore",
+        listener.local_addr()?
+    );
+    let served = axum::serve(listener, router(supervisor.clone(), token.expose_secret()))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+        .await;
+    supervisor.shutdown().await;
+    Ok(served?)
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    if args.first().map(String::as_str) == Some("migrate") {
+        let uri = secret("ROBOPER_DATABASE_MIGRATION_URL")?;
+        runtime.block_on(migrate(uri.expose_secret()))?;
+        eprintln!("controller schema is up to date");
+        return Ok(());
+    }
+    runtime.block_on(serve(options(&args)?))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("controller failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

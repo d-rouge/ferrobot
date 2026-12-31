@@ -4847,6 +4847,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "roboperp-controller"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "domain",
+ "journal",
+ "lighter",
+ "reqwest 0.13.5",
+ "risk-engine",
+ "roboperp-bot",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "strategies",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "roboperp-mcp"
 version = "0.1.0"
 dependencies = [
