@@ -375,7 +375,7 @@ compared fairly when period, capital and `assumptions` are equal.
 | 409 `exchange_disabled` | The controller runs paper bots only |
 | 409 `account_exists`, `key_exists` | Already saved |
 | 409 `account_in_use`, `key_in_use` | A bot uses it |
-| 409 `market_in_use` | Another active bot trades this market on this account |
+| 409 `market_in_use` | Another bot trades this market on this account, or was stopped with an open position on it |
 | 409 `limit_reached` | Too many accounts or keys |
 | 409 `backtest_exists` | The ID already belongs to a backtest with other settings |
 | 409 `queue_full` | The owner already has 20 backtests waiting or running |
