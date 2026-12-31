@@ -125,7 +125,7 @@ the spread is above 10 basis points or the ATR above 5% of the price.
 | `botId`, `revision`, `settings` | As last started |
 | `desired` | What the user asked for: `running`, `paused`, `stopped` |
 | `state` | `starting`, `running`, `paused`, `restarting`, `stopping`, `stopped`, `failed` |
-| `entriesAllowed`, `entriesBlockedBy` | Whether the bot could open a position now, and the reason code if not. `null` when not running |
+| `entriesAllowed`, `entriesBlockedBy` | Whether the bot could open a position now, and the reason code if not, for example `controller_stop` (paused by the user), `market_data_unavailable` (no fresh prices from Lighter), `daily_loss_limit`. `null` when not running |
 | `startedAt` | Start of the current process |
 | `lastSeenAt` | Last sign of activity, refreshed every 5 seconds. An older value in `running` or `paused` means that the bot does not answer |
 | `restarts` | Automatic restarts since the last start by the user or the controller |
