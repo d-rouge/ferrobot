@@ -281,7 +281,7 @@ async fn simulate(
         ));
     };
     let version = format!(
-        "roboperp/{}/backtest-v1/{}",
+        "roboperp/{}/backtest-v2/{}",
         env!("CARGO_PKG_VERSION"),
         activation.identity.engine_version
     );

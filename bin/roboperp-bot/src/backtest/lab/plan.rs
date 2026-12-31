@@ -51,7 +51,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn specification(&self) -> Value {
-        let mut spec = json!({"schema":"locked-ema/v1","engine":format!("roboperp/{}/backtest-v1/{EMA_ENGINE_VERSION}",env!("CARGO_PKG_VERSION")),
+        let mut spec = json!({"schema":"locked-ema/v1","engine":format!("roboperp/{}/backtest-v2/{EMA_ENGINE_VERSION}",env!("CARGO_PKG_VERSION")),
             "strategy_content":ema_content_hash(),"descriptor":strategies::descriptor_hash(),
             "policy":risk_engine::PerpetualRisk::CONTRACT.id,"baseline":"flat-cash/v1",
             "ordering":"paper/generated/v1","fill":"paper/protected-ioc/static/full-exit/v1",
@@ -63,7 +63,7 @@ impl Plan {
                 fields.insert(
                     "engine".into(),
                     json!(format!(
-                        "roboperp/{}/backtest-v1/{}",
+                        "roboperp/{}/backtest-v2/{}",
                         env!("CARGO_PKG_VERSION"),
                         regime_router::VERSION
                     )),
