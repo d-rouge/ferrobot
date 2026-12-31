@@ -1270,20 +1270,18 @@ impl PgStore {
             return Err(error("invalid bot publication scope"));
         }
         bounded(async {
-            sqlx::query(
-                "INSERT INTO bot.bots AS bot
-                     (bot_id, description, network, execution_mode, safety, settings,
+            let mut tx = self.pool.begin().await?;
+            // The upsert locks the row until the settings below are written.
+            let settings: Option<Json<Value>> = sqlx::query_scalar(
+                "INSERT INTO bot.bots
+                     (bot_id, description, network, execution_mode, safety,
                       started_at, last_seen_at, strategy_enabled, allocation_pending_restart)
-                 VALUES ($1, $2, $3, $4, $5,
-                         json_build_object('execution', json_build_object('mode', $4)),
-                         $6, $6, false, false)
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, false, false)
                  ON CONFLICT (bot_id) DO UPDATE
                  SET description = EXCLUDED.description, network = EXCLUDED.network,
                      execution_mode = EXCLUDED.execution_mode, safety = EXCLUDED.safety,
-                     last_seen_at = EXCLUDED.last_seen_at,
-                     settings = (coalesce(bot.settings::jsonb, '{}') || jsonb_build_object(
-                         'execution', coalesce(bot.settings::jsonb->'execution', '{}')
-                             || jsonb_build_object('mode', $4)))::json",
+                     last_seen_at = EXCLUDED.last_seen_at
+                 RETURNING settings",
             )
             .bind(bot_name)
             .bind(encode_object(description, "description")?)
@@ -1291,8 +1289,25 @@ impl PgStore {
             .bind(mode)
             .bind(encode_object(safety, "safety")?)
             .bind(time(now_ms)?)
-            .execute(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+            // Merged here because `jsonb` would reorder the keys, and their
+            // order feeds the configuration hash.
+            let mut settings = settings.map_or_else(|| json!({}), |Json(value)| value);
+            let execution = settings
+                .as_object_mut()
+                .map(|fields| fields.entry("execution").or_insert_with(|| json!({})))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| error("invalid stored execution settings"))?;
+            if execution.get("mode").and_then(Value::as_str) != Some(mode) {
+                execution.insert("mode".into(), json!(mode));
+                sqlx::query("UPDATE bot.bots SET settings = $2::text::json WHERE bot_id = $1")
+                    .bind(bot_name)
+                    .bind(encode_object(&settings, "bot settings")?.0.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
             Ok(())
         })
         .await

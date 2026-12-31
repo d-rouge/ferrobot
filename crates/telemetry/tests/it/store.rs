@@ -128,12 +128,31 @@ async fn takeover_during_a_waiting_write_fences_the_old_owner() {
             .await
             .unwrap();
     }
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *takeover)
+        .await
+        .unwrap();
+    let mut observer = PgConnection::connect(&uri()).await.unwrap();
     let state = json!({});
     let checkpoint = store.save_exchange_checkpoint(&id, "old", old.epoch, 0, &state, NOW);
     let reservation = store.insert_account_reservation(&lock, "s", "r", 1.0, 1.0, NOW + 1_000, NOW);
     let (checkpoint, reservation, ()) = tokio::join!(checkpoint, reservation, async {
-        // Both writers are waiting on the locked rows by now.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let both_wait = async {
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_one(&mut observer)
+            .await
+            .unwrap()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), both_wait)
+            .await
+            .expect("both writers wait on the locked rows");
         takeover.commit().await.unwrap();
     });
     assert!(checkpoint.unwrap_err().0.contains("ownership lease"));
@@ -163,7 +182,7 @@ async fn settings_keep_their_text_and_ignore_representation_in_the_guard() {
     };
     assert_eq!(read().await.to_string(), settings.to_string());
     let reordered = json!({"alpha": {"a": 1e-7, "b": 1}, "id": u64::MAX, "zeta": 1});
-    let next = json!({"zeta": 2});
+    let next = json!({"zeta": 2, "execution": {"slippage": 1, "mode": "paper"}, "alpha": 1});
     assert!(store
         .update_bot_settings_guarded(&bot, &reordered, &next, NOW)
         .await
@@ -173,6 +192,17 @@ async fn settings_keep_their_text_and_ignore_representation_in_the_guard() {
         .await
         .unwrap());
     assert_eq!(read().await, next);
+
+    // Publishing changes the mode in place and nothing else.
+    let mut published = next;
+    for mode in ["paper", "exchange"] {
+        store
+            .publish_bot_state(&bot, "testnet", mode, "BTC", &json!({}), &json!({}), NOW)
+            .await
+            .unwrap();
+        published["execution"]["mode"] = json!(mode);
+        assert_eq!(read().await.to_string(), published.to_string());
+    }
 }
 
 #[tokio::test]
