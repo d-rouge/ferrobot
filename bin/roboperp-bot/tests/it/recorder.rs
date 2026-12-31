@@ -562,6 +562,7 @@ fn hostile_paper_store_startup_spools_without_driver_panics() {
             ])
             .env("ROBOPER_AUDIT_DIR", &dir)
             .env("ROBOPER_DATABASE_URL", uri)
+            .env_remove("MONGODB_URI")
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
