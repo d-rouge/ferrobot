@@ -314,6 +314,14 @@ fn paper_config() -> PaperConfig {
     }
 }
 
+/// Migrated store on a disposable database. The variable differs from the
+/// one bots read, so a test run cannot touch their data.
+async fn test_store() -> telemetry::PgStore {
+    let uri = std::env::var("ROBOPER_TEST_DATABASE_URL").expect("isolated PostgreSQL URI");
+    telemetry::migrate(&uri).await.unwrap();
+    telemetry::PgStore::connect(&uri).await.unwrap()
+}
+
 #[tokio::test]
 async fn strategy_can_use_a_protective_stop_and_close_at_an_ema_crossover() {
     let open = NOW - 2 * ENTRY_INTERVAL;
@@ -1316,15 +1324,12 @@ fn funding_at_utc_midnight_belongs_to_the_new_day() {
 }
 
 #[tokio::test]
-#[ignore = "requires local MongoDB (set MONGODB_URI, e.g. mongodb://127.0.0.1:27017/roboperp_risk_test)"]
-async fn mongodb_risk_store_persists_state_lease_and_readiness() {
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
+async fn risk_store_persists_state_lease_and_readiness() {
     use telemetry::{
-        bot_description, BotLogEntry, ExecutionMode, LogLevel, MongoStore, Network,
-        OperationContext,
+        bot_description, BotLogEntry, ExecutionMode, LogLevel, Network, OperationContext,
     };
-    let uri = std::env::var("MONGODB_URI")
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
-    let store = MongoStore::connect(&uri).await.unwrap();
+    let store = test_store().await;
     let suffix = format!("{}-{}", std::process::id(), NOW);
     let bot = format!("risk-test-{suffix}");
     let now = NOW;
@@ -1348,8 +1353,8 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
     .unwrap();
     rt.mark_funding_complete_through(Timestamp(now as u64))
         .unwrap();
-    rt.save_to_mongo(&store, now).await.unwrap();
-    let restored = RiskRuntime::load_from_mongo(
+    rt.save_to_store(&store, now).await.unwrap();
+    let restored = RiskRuntime::load_from_store(
         &bot,
         "testnet",
         "BTC",
@@ -1447,14 +1452,14 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         .unwrap();
     assert_eq!(
         scoped
-            .save_to_mongo_fenced(&store, "owner-a", 2, now)
+            .save_to_store_fenced(&store, "owner-a", 2, now)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         scoped
-            .save_to_mongo_fenced(&store, "owner-a", 2, now + 1)
+            .save_to_store_fenced(&store, "owner-a", 2, now + 1)
             .await
             .unwrap(),
         2
@@ -1508,7 +1513,7 @@ async fn mongodb_risk_store_persists_state_lease_and_readiness() {
         )
         .await
         .is_err());
-    let restored_scoped = RiskRuntime::load_from_mongo_with_account(
+    let restored_scoped = RiskRuntime::load_from_store_with_account(
         &bot,
         "account-x",
         "testnet",
@@ -3907,14 +3912,13 @@ mod qualification_mocks {
     }
 
     #[tokio::test]
-    #[ignore = "requires an isolated local MongoDB replica set"]
+    #[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
     async fn exchange_runtime_recovers_lost_reduction_and_protective_fill_after_takeover() {
         use risk_engine::AccountRiskLimits;
         use roboperp_bot::qualification::{
             maintain_exchange, run_exchange_entry, ExchangeEntry, QualificationPersistence,
         };
-        let uri = std::env::var("MONGODB_URI").expect("isolated MongoDB URI");
-        let store = telemetry::MongoStore::connect(&uri).await.unwrap();
+        let store = crate::test_store().await;
         let log = Arc::new(SharedLog::default());
         let venue = MockVenue::new(log);
         let bot = format!("exchange-recovery-{}", std::process::id());

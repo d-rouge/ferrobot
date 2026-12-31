@@ -1,7 +1,7 @@
 //! Testnet qualification of the optional trailing-stop / break-even policy
 //! with exchange-verified stop modification.
 //!
-//! Reads `secrets/testnet.key`, acquires a scoped lease in local MongoDB,
+//! Reads `secrets/testnet.key`, acquires a scoped lease in local PostgreSQL,
 //! opens a tiny protected BTC position, tightens the stop via the trailing /
 //! break-even policy, verifies the replacement stop is resting at the venue,
 //! cleans up only this run's identifiers/exposure and reports the outcome.
@@ -23,7 +23,7 @@ use roboperp_bot::protection_policy::{
 };
 use safety::{OwnershipLease, RuntimeState};
 use secrecy::SecretString;
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 const BOT: &str = "roboperp-testnet-trailing";
 const LEASE_TTL_MS: i64 = 120_000;
@@ -191,9 +191,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let adapter = HyperliquidAdapter::new(account.clone(), SecretString::new(secret), true, "BTC")?
         .with_slippage_bps(100.0)?;
     let symbol = Symbol::from("BTC");
-    let uri = std::env::var("MONGODB_URI")
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
-    let store = MongoStore::connect(&uri).await?;
+    let uri = std::env::var("ROBOPER_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://127.0.0.1:5432/roboperp_risk_test".to_string());
+    let store = PgStore::connect(&uri).await?;
     let owner = format!("trailing-{}", std::process::id());
     let scope_id = format!("{BOT}:testnet:BTC:exchange:{account}");
     let started = now_ms();
@@ -311,7 +311,7 @@ async fn run_body(
     adapter: &HyperliquidAdapter,
     symbol: &Symbol,
     account: &str,
-    store: &MongoStore,
+    store: &PgStore,
     scope_id: &str,
     safety: &mut RuntimeState,
     owner: &str,

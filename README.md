@@ -21,9 +21,9 @@ WebSocket-first transport. See `ARCHITECTURE.md` §11.1.1–§11.1.2 for the
 transport policy, the implemented behaviour, and the current open items.
 
 At startup the paper and exchange adapters derive `/health.description`
-from the running mode, Hyperliquid network and market. With MongoDB configured,
-they publish the same object to `bots.description` alongside `network` and
-`capabilities.executionMode`. This write leaves editable settings and safety
+from the running mode, Hyperliquid network and market. With PostgreSQL configured,
+they publish the same object to `bot.bots.description` alongside `network` and
+`execution_mode`. This write leaves editable settings and safety
 state intact. If the two-second write is unconfirmed, check the startup log
 and compare the stored fields with the live endpoint. Offline paper replays
 with custom network labels omit the description.
@@ -94,10 +94,10 @@ evidence permits. See [daily audit thresholds](#daily-audit-thresholds). A missi
 The [audit crate](crates/audit/src/lib.rs) provides the record envelope and
 types, `AuditSink`, `MemorySink` and the bounded NDJSON spool with persistent
 saturation recovery via `AuditGap`.
-[AuditStore](crates/telemetry/src/mongo/audit_store.rs) persists immutable
-records and closed candles under an active lease on a MongoDB replica set.
+[AuditStore](crates/telemetry/src/store/audit_store.rs) persists immutable
+records and closed candles under an active lease in PostgreSQL.
 The last committed sequence per scope is the durable cursor. The current
-owner can recover older unconfirmed records into `audit_late` without
+owner can recover older unconfirmed records as `late` rows without
 advancing that cursor. The [recorder](bin/roboperp-bot/src/recorder.rs)
 tracks startup, controller commands, accepted configuration changes, closed
 candles, strategy decisions, risk reviews, execution and operational changes.
@@ -182,7 +182,7 @@ cargo run --offline -q -p roboperp-bot -- --mode backtest \
 The [common profile](bin/roboperp-bot/src/backtest.rs) runs the compiled
 `ema-atr-pullback` strategy with the paper risk engine, synthetic books,
 protected IOC entries and static protection. It uses no credentials, exchange
-connection, controller server or MongoDB. The network label selects dataset
+connection, controller server or database. The network label selects dataset
 rows. Use the same costs, risk limits and quote settings across comparisons.
 An optional `strategy_exit` object configures the paper EMA-crossover exit;
 its timeframe must be present in the dataset and its parameters are bound to
@@ -557,8 +557,9 @@ before reading credentials.
    Match `bot_name` to `BOT_ID` and review all limits, costs and strategy
    parameters before startup.
 3. Provision local single-line files named `account`, `agent-key` and
-   `mongo-uri` there. Use the testnet account and its agent key, and a
-   MongoDB replica set URI with a database name reachable from the container.
+   `database-url` there. Use the testnet account and its agent key, and a
+   PostgreSQL URI with a database name reachable from the container. Prepare
+   that [database](#execution-database) first.
    Protect the directory and make all four files readable by container UID
    10001. Compose mounts the files under `/run/secrets`. The exchange CLI
    accepts either each credential variable or its `_FILE` form and rejects
@@ -582,13 +583,40 @@ releases each lock when its last handle closes. Use distinct signers for
 hosts or containers without shared locks, including mixed native and Docker
 deployments with separate directories.
 
+## Execution database
+
+Exchange mode, the audit recorder and `roboperp-bot audit` share one PostgreSQL
+database (16 or newer). It holds execution state only; the LabController panel keeps
+its own database. All tables live in the `bot` schema and `bot_id` is the
+`BOT_ID` of the instance, so give every bot a distinct one.
+
+1. Create the schema with a role that may create objects. Repeat after each
+   upgrade, before starting the bots. Migrations already applied are skipped.
+   `ROBOPER_DATABASE_MIGRATION_URL_FILE` is accepted too.
+
+   ```bash
+   ROBOPER_DATABASE_MIGRATION_URL='postgres://owner@127.0.0.1:5432/ferrobot' roboperp-bot migrate
+   ```
+
+2. Apply [the roles](deploy/postgres-roles.sql) with the same role. A login in
+   `roboperp_bot` can run a bot but cannot change recorded audit evidence. A
+   login in `roboperp_auditor` can only read, which is enough for the audit.
+3. Pass that login to the bot as `ROBOPER_DATABASE_URL`. Outside the local host
+   add `sslmode=verify-full`, because the default accepts an unencrypted
+   connection.
+
+Bots check the schema and never change it. Exchange mode refuses to start on
+an outdated schema. Paper mode keeps running, reports `audit_unavailable` and
+blocks new entries. The account risk guard works only between bots that use
+the same database. Data from the earlier MongoDB store is not imported.
+
 ## Perpetual bot risk policy
 
 The [shared risk contract](RISK-POLICY.md) defines per-bot sizing, the UTC loss limit, funding accounting and event-driven position review. Use `cargo run -p roboperp-bot -- --mode risk-contract` to inspect it or `--mode risk-review` to evaluate normalized events offline. `cargo run -p roboperp-bot -- --mode paper [--state <path>] [--listen <addr>]` runs the durable event-driven paper risk loop over NDJSON events on stdin (closed candles, signals, book quotes, funding, protection, pause and wakeup timers), persisting state for restart tests. It starts the controller HTTP server by default on `127.0.0.1:8080` (override with `--listen`, `--listen 127.0.0.1:0` for an ephemeral port, or `ROBOPER_CONTROLLER_LISTEN`) exposing `/health`, `/live`, `/start`, `/stop`, `/settings` and `/status.portfolio`.
 
 Paper `start` events may optionally include `"strategy_exit":{"fast_period":1,"slow_period":2,"interval_ms":300000}` for adverse EMA-crossover exits. The interval must be a positive multiple of five minutes, the slow period must exceed the fast period and be below 500, and continuous closed candles for that interval must be supplied. Entries are blocked with `strategy_exit_warmup` until the required history is current. The first subsequent book at the current observation time executes the exit after risk and protection checks; partial fills preserve the residual and can resume from a validated state snapshot. Strategy exits remain available while entries are paused. The daily audit replays the recorded crossover inputs and decision. Legacy pending exits without recorded inputs, or evaluations exceeding the audit record size limit, retain an explicit `strategy_exit_replay_unavailable` gap.
 
-Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Supply `MONGODB_URI` for a replica set, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
+Run the operational Hyperliquid loop with `cargo run -p roboperp-bot -- --mode exchange --config <path> --start-paused`. Prepare the [database](#execution-database), then supply `ROBOPER_DATABASE_URL`, `ROBOPER_HYPERLIQUID_ACCOUNT` and `ROBOPER_HYPERLIQUID_SECRET` through the process environment. The JSON config includes `bot_name`, `network`, `market`, `capital`, `risk`, `portfolio_limits` and the EMA/ATR `strategy`. `--listen` binds the same controller API as paper mode. Pause leaves reconciliation and protection running. [Exchange settings](bin/roboperp-bot/src/exchange_cli.rs)
 
 In exchange mode, `/live` distinguishes a running process from an online
 owner. Online requires a heartbeat at most 15 seconds old and an unexpired
@@ -637,7 +665,7 @@ job's environment timezone alone may leave the schedule on local time.
    `/var/lib/roboperp-audit` (0700) and the binary at
    `/usr/local/bin/roboperp-bot`. Install `flock` and GNU `timeout`.
    Provision `/etc/roboperp/audit-uri` as a protected file readable by that
-   account, with a single newline-terminated MongoDB URI including the
+   account, with a single newline-terminated PostgreSQL URI including the
    database and read-only access. Keep credentials out of the crontab.
 2. Configure cron mail delivery and route the local `audit-operator` alias
    to the operator. Replace the example bot, network and mode and add the
@@ -688,8 +716,8 @@ can lack these samples. A null count means that evidence is unavailable.
 ## Audit recorder
 
 Exchange mode starts the recorder automatically. Paper mode enables it when
-`MONGODB_URI` or `ROBOPER_AUDIT_DIR` is set. Leave both unset for deterministic
-offline paper runs. Use a replica set URI with a database name and place
+`ROBOPER_DATABASE_URL` or `ROBOPER_AUDIT_DIR` is set. Leave both unset for deterministic
+offline paper runs. Use a migrated [database](#execution-database) and place
 `ROBOPER_AUDIT_DIR` on persistent storage (default `./audit-spool`). Keep the
 same directory across restarts. A directory alone exercises offline spooling
 and keeps new entries blocked until a lease can be verified.
@@ -699,7 +727,7 @@ strategy inputs, parameters, decisions (including no signal) and state hashes
 during warmup, recovery and live evaluation. It saves the canonical starting
 state at activation, on a new UTC candle day and after a discontinuity.
 Risk records include entry and exit reviews and, in exchange mode, portfolio
-guard decisions. MongoDB commits closed candles to `audit_candles` in the
+guard decisions. The store commits closed candles to `audit_candles` in the
 same transaction as the observation. Paper candles without measured volume
 use the strategy's zero fallback in a separate `paper_no_volume` stream.
 
@@ -712,12 +740,12 @@ verification flag. The recorder tracks committed intent transitions,
 exchange reconciliation, entry readiness and classified venue failures.
 It stores typed cause codes to keep raw venue responses out of the log.
 
-MongoDB projects these seven types and `connection_observed` into `bot_events` in the same
+The store projects these seven types and `connection_observed` into `bot_events` in the same
 transaction as the audit record. Use `payload.record_id` for the audit
 link and `payload.trade_id` for trade-specific events. Replaying a committed
 record after a lost database response leaves a single projection.
 
-The worker accepts up to 2,048 pending messages. It bounds MongoDB operations
+The worker accepts up to 2,048 pending messages. It bounds database operations
 at two seconds and writes unconfirmed records to a per-scope NDJSON spool
 (up to 10,000 records or 64 MiB). A lease lasts 30 seconds. The worker retries
 the oldest pending record first. During startup, lease expiry or a loss of
@@ -748,13 +776,14 @@ cargo xtask corpus      # run the hostile-input sweep
 cargo xtask regen       # regenerate both traces (needs ../algo-trading/sampleBot built)
 ```
 
-The audit persistence, reservation, fencing and takeover tests need an isolated local MongoDB
-replica set and run separately:
+The audit persistence, reservation, fencing and takeover tests need a disposable
+PostgreSQL 16 or newer database and run separately. They create the schema and the
+roles from `deploy/postgres-roles.sql`, and never read `ROBOPER_DATABASE_URL`:
 
 ```bash
-MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_risk_test?replicaSet=rs' \
+ROBOPER_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_test' \
   cargo test --locked --offline -p roboperp-bot --test it -- --ignored --test-threads=1
-MONGODB_URI='mongodb://127.0.0.1:27017/roboperp_audit_test?replicaSet=rs' \
+ROBOPER_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/roboperp_test' \
   cargo test --locked --offline -p telemetry --test it -- --ignored
 ```
 

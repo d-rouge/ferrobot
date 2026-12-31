@@ -19,7 +19,7 @@ use domain::Decimal;
 use journal::{ExitPriceSource, JournalEvent};
 use safety::RuntimeState;
 use serde_json::{json, Value};
-use telemetry::{AuditDocuments, MongoStore};
+use telemetry::{AuditDocuments, PgStore};
 
 use crate::risk_runtime::PersistedRiskState;
 
@@ -1337,8 +1337,9 @@ async fn run_async(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let uri = env::var("MONGODB_URI").map_err(|_| fail("MONGODB_URI is required"))?;
-    let store = MongoStore::connect(&uri)
+    let uri =
+        env::var("ROBOPER_DATABASE_URL").map_err(|_| fail("ROBOPER_DATABASE_URL is required"))?;
+    let store = PgStore::connect(&uri)
         .await
         .map_err(|error| fail(error.to_string()))?;
     let documents = store

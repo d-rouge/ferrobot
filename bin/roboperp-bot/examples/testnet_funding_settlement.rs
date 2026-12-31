@@ -18,7 +18,7 @@ use exchange_port::{ExchangeError, ExecutionClient};
 use hyperliquid::HyperliquidAdapter;
 use safety::{OwnershipLease, RuntimeState};
 use secrecy::SecretString;
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 const BOT: &str = "roboperp-testnet-funding";
 const LEASE_TTL_MS: i64 = 2_400_000;
@@ -185,9 +185,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let adapter = HyperliquidAdapter::new(account.clone(), SecretString::new(secret), true, "BTC")?
         .with_slippage_bps(100.0)?;
     let symbol = Symbol::from("BTC");
-    let uri = std::env::var("MONGODB_URI")
-        .unwrap_or_else(|_| "mongodb://127.0.0.1:27017/roboperp_risk_test".to_string());
-    let store = MongoStore::connect(&uri).await?;
+    let uri = std::env::var("ROBOPER_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://127.0.0.1:5432/roboperp_risk_test".to_string());
+    let store = PgStore::connect(&uri).await?;
     let owner = format!("funding-{}", std::process::id());
     let scope_id = format!("{BOT}:testnet:BTC:exchange:{account}");
     let started = now_ms();
@@ -294,7 +294,7 @@ struct FundingReport {
 async fn run_body(
     adapter: &HyperliquidAdapter,
     symbol: &Symbol,
-    store: &MongoStore,
+    store: &PgStore,
     scope_id: &str,
     owner: &str,
     epoch: u64,

@@ -12,7 +12,7 @@ use lighter::{account::ReadToken, execution::TestnetExecution, Network, Perpetua
 use risk_engine::{AccountRiskLimits, RiskConfig, RiskSignal};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 struct SystemClock;
 impl Clock for SystemClock {
@@ -266,11 +266,11 @@ async fn session(action: Action) -> ResultBox<()> {
             forecast_path,
         }),
     );
-    let uri = single_line("MONGODB_URI")?;
-    let store = MongoStore::connect(uri.expose_secret())
+    let uri = single_line("ROBOPER_DATABASE_URL")?;
+    let store = PgStore::connect(uri.expose_secret())
         .await
-        .map_err(|_| "MongoDB connection failed")?;
-    store.install_account_reservation_ttl().await?;
+        .map_err(|_| "invalid PostgreSQL connection settings")?;
+    store.verify_schema().await?;
     let owner = format!(
         "lighter-guard-{}-{}",
         std::process::id(),

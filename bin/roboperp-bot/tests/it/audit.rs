@@ -1042,7 +1042,7 @@ fn audit_day_cli_dispatches_and_validates_thresholds_before_connecting() {
     for (extra, expected) in [
         (
             vec!["--max-reconnects", "0", "--protection-window-ms", "100"],
-            "MONGODB_URI is required",
+            "ROBOPER_DATABASE_URL is required",
         ),
         (
             vec!["--protection-window-ms", "0"],
@@ -1056,7 +1056,7 @@ fn audit_day_cli_dispatches_and_validates_thresholds_before_connecting() {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
             .args(["audit", "day", "--bot", "test-bot", "--day", "2026-12-26"])
             .args(extra)
-            .env_remove("MONGODB_URI")
+            .env_remove("ROBOPER_DATABASE_URL")
             .output()
             .unwrap();
         assert!(!result.status.success());
@@ -1436,7 +1436,7 @@ fn violations_report_explains_the_four_failures_even_with_partial_admission_hist
 fn scheduled_failure_identifies_the_job_without_forwarding_database_errors() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_roboperp-bot"))
         .args(["audit", "daily", "--bot", "example"])
-        .env_remove("MONGODB_URI")
+        .env_remove("ROBOPER_DATABASE_URL")
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1444,5 +1444,5 @@ fn scheduled_failure_identifies_the_job_without_forwarding_database_errors() {
     let notice = String::from_utf8(output.stderr).unwrap();
     assert!(notice.contains("example"));
     assert!(notice.contains("UTC"));
-    assert!(!notice.contains("MONGODB_URI"));
+    assert!(!notice.contains("ROBOPER_DATABASE_URL"));
 }

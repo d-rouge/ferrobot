@@ -9,13 +9,13 @@
     clippy::indexing_slicing
 )]
 
-//! MongoDB and HTTP controller contract.
+//! PostgreSQL and HTTP controller contract.
 //!
 //! Ported from `sampleBot/src/bots` and `sampleBot/src/observability`. The
 //! deterministic contract — the code-defined bot description, the `bots`/
 //! `bot_events` document shapes, and the pagination envelope — is reproduced
 //! here so the controller-facing surface matches the reference
-//! (`ARCHITECTURE.md` §9). The MongoDB store and HTTP server are the adapter
+//! (`ARCHITECTURE.md` §9). The PostgreSQL store and HTTP server are the adapter
 //! layer.
 
 use core::fmt;
@@ -23,10 +23,11 @@ use core::fmt;
 use domain::model::{RiskContract, PERPETUAL_BOT_RISK};
 use serde::{Deserialize, Serialize};
 
-mod mongo;
-pub use mongo::{
-    AccountDailyBaseline, AccountReservationRecord, AccountRiskLock, AuditAppend, AuditDocuments,
-    AuditStore, BotExecutionScope, ExchangeCheckpoint, LeaseRecord, MongoStore, StoreError,
+mod store;
+pub use store::{
+    migrate, AccountDailyBaseline, AccountReservationRecord, AccountRiskLock, AuditAppend,
+    AuditDocuments, AuditStore, BotExecutionScope, ExchangeCheckpoint, LeaseRecord, PgStore,
+    StoreError,
 };
 
 /// Network label.

@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use telemetry::{
-    bot_description, BotDescription, ExecutionMode, MongoStore, Network, OperationContext,
+    bot_description, BotDescription, ExecutionMode, Network, OperationContext, PgStore,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -49,7 +49,7 @@ struct RouterState {
 
 pub struct ControllerRouter {
     state: Mutex<RouterState>,
-    store: Option<MongoStore>,
+    store: Option<PgStore>,
     paper: Option<Arc<PaperRuntime>>,
     exchange: bool,
     description: Option<BotDescription>,
@@ -60,7 +60,7 @@ impl ControllerRouter {
     pub fn new(
         bot_name: &str,
         settings: Value,
-        store: Option<MongoStore>,
+        store: Option<PgStore>,
         paper: Option<Arc<PaperRuntime>>,
     ) -> Self {
         Self {
@@ -79,7 +79,7 @@ impl ControllerRouter {
         }
     }
 
-    pub fn exchange(bot_name: &str, settings: Value, store: MongoStore) -> Self {
+    pub fn exchange(bot_name: &str, settings: Value, store: PgStore) -> Self {
         Self {
             exchange: true,
             ..Self::new(bot_name, settings, Some(store), None)
@@ -93,7 +93,7 @@ impl ControllerRouter {
         network: Network,
         context: OperationContext,
         market: &str,
-        store: Option<&MongoStore>,
+        store: Option<&PgStore>,
     ) -> Self {
         let mode = if self.exchange {
             ExecutionMode::Exchange

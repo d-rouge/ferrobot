@@ -790,7 +790,7 @@ These decisions are binding for Phases 1–2. Changing one needs a PR that updat
 1. **Anchor and checkpoints.**
    - The anchor is `activation_candle - history_bars` on the primary timeframe. For each secondary timeframe it is the last candle that closed at or before that point. The anchor is recorded in settings, journal and trace.
    - **Checkpoint cadence:** a checkpoint is written after every step that emits an action, every 12 primary candles, and on graceful shutdown.
-   - **Storage:** MongoDB collection `strategy_checkpoints`, written under the active lease and keyed by `(activation_id, candle_id)`. Each record holds the state hash, the canonical serialized state and the engine version. The latest 3 are kept per activation.
+   - **Storage:** PostgreSQL table `bot.strategy_checkpoints`, written under the active lease and keyed by `(activation_id, candle_id)`. Each record holds the state hash, the canonical serialized state and the engine version. The latest 3 are kept per activation.
    - **Restart:** restore the latest checkpoint whose hash verifies and whose engine version matches, then fold forward over the missing candles. Otherwise replay from the anchor. If the candles needed are unavailable, the strategy is `not_ready`: entries are blocked while protection and risk reviews continue. The runtime never re-anchors silently.
    - The candle cache keeps only the required bars plus one hour, so checkpoints are the normal restart path. Replay from the anchor relies on the persisted candles (decision 6).
 2. **Tier 1 indicator specifications** are those in §9.3 and §9.6, including these edge cases:

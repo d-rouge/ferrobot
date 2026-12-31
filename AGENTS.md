@@ -60,7 +60,7 @@ Crates, in dependency order (nothing depends on a higher layer):
 - L0 `domain` (normalized types, `Decimal`, trace schema).
 - L1 `exchange-port` (traits + `ExchangeError` + contract tests), `market-data` (candle cache + leases).
 - L2 `safety` (invariants S1–S8), `risk-engine` (pre-trade + portfolio guard), `journal` + `capital` (event sourcing), `paper-venue` (fill model + exit cursor).
-- L3 `strategies` (pure logic + catalog), `telemetry` (Mongo + HTTP contract).
+- L3 `strategies` (pure logic + catalog), `telemetry` (PostgreSQL + HTTP contract).
 - L4 `adapters/*` (`hyperliquid`, `mock-exchange`) — depend only on `domain` and `exchange-port`.
 - L5 `bin/roboperp-bot` (entrypoint: env → adapter → engine; `--mode replay` for the parity harness).
 

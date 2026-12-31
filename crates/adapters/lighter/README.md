@@ -231,14 +231,14 @@ The default build rejects this route. There is no mainnet execution route.
 If set, `BROKER`, `LIGHTER_NETWORK` and `BOT_ID` must match `lighter`,
 `testnet` and the configured bot name respectively.
 
-The CLI runs `GuardedTestnet` under a MongoDB lease. It starts with entries
+The CLI runs `GuardedTestnet` under a PostgreSQL lease. It starts with entries
 paused, reconciles pending transactions and exposure, and waits five seconds
 between maintenance cycles. Ctrl+C stops the loop between cycles. Shutdown
 does not flatten the account. The [example](../../../bin/roboperp-bot/examples/lighter_testnet_guard.rs)
 runs one paused cycle. Use a single owner and a dedicated testnet account.
 
 Supply credentials through a private process environment. Keep secrets out
-of command lines, config files, logs and chat. Set `MONGODB_URI` and the
+of command lines, config files, logs and chat. Set `ROBOPER_DATABASE_URL` and the
 following variables with the `ROBOPER_LIGHTER_` prefix.
 
 | Suffix | Value |

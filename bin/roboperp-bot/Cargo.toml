@@ -44,7 +44,7 @@ tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", 
 [dev-dependencies]
 roboperp-mcp = { path = "../roboperp-mcp" }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net", "process"] }
 
 [lints]
 workspace = true

@@ -13,7 +13,7 @@ use roboperp_bot::qualification::{
     QualificationPersistence, QualificationScope, QualificationVenue, RunTracker, ENTRY_INTERVAL,
     LEASE_TTL_MS,
 };
-use telemetry::MongoStore;
+use telemetry::PgStore;
 
 use super::SystemClock;
 
@@ -24,7 +24,7 @@ use protection_failure::RejectProtection;
 pub(super) async fn run(
     scenario: &str,
     adapter: &HyperliquidAdapter,
-    store: &MongoStore,
+    store: &PgStore,
     account: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let expected = match scenario {
@@ -134,7 +134,7 @@ pub(super) async fn run(
 
 async fn observe_lifecycle(
     adapter: &HyperliquidAdapter,
-    store: &MongoStore,
+    store: &PgStore,
     scope: &QualificationScope<'_>,
     expected: Option<ExitReason>,
     boundary: Option<i64>,
@@ -389,7 +389,7 @@ async fn observe_lifecycle(
 
 async fn verify_rejected_replacement(
     adapter: &HyperliquidAdapter,
-    store: &MongoStore,
+    store: &PgStore,
     scope: &QualificationScope<'_>,
     symbol: &Symbol,
     venue: &RejectProtection<'_>,

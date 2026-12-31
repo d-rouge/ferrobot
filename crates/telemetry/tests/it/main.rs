@@ -1,17 +1,41 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use audit::{AuditEvent, AuditRecord, AuditScope, StartupRecord};
 use domain::trace::Mode;
-use futures::TryStreamExt;
 use market_data::dataset::CandleRecord;
-use mongodb::bson::{doc, oid::ObjectId, DateTime, Document};
-use telemetry::{AuditAppend, AuditStore, MongoStore};
+use sqlx::{PgPool, Row};
+use telemetry::{AuditAppend, AuditStore, PgStore};
+
+mod store;
+
+fn uri() -> String {
+    std::env::var("ROBOPER_TEST_DATABASE_URL").expect("isolated PostgreSQL URI")
+}
+
+async fn migrated() -> PgStore {
+    telemetry::migrate(&uri()).await.unwrap();
+    PgStore::connect(&uri()).await.unwrap()
+}
+
+/// Unique across tests that share one database.
+fn unique(name: &str) -> String {
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    format!("{name}-{}-{nanos}", std::process::id())
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
 
 #[tokio::test]
-#[ignore = "requires an isolated MongoDB replica set via MONGODB_URI"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn audit_is_immutable_and_fenced_across_restart() {
-    let uri = std::env::var("MONGODB_URI").expect("isolated MongoDB URI");
-    let store = MongoStore::connect(&uri).await.unwrap();
+    let store = migrated().await;
     let audit = store.audit_store().await.unwrap();
     let mut candle: CandleRecord = serde_json::from_str(
         include_str!("../../../market-data/tests/fixtures/audit_candles.ndjson")
@@ -20,7 +44,7 @@ async fn audit_is_immutable_and_fenced_across_restart() {
             .unwrap(),
     )
     .unwrap();
-    let bot = ObjectId::new().to_hex();
+    let bot = unique("audit");
     candle.stream.source = bot.clone();
     let scope = AuditScope {
         bot: bot.clone(),
@@ -30,7 +54,6 @@ async fn audit_is_immutable_and_fenced_across_restart() {
         mode: Mode::Paper,
     };
     let id = AuditStore::lease_id(&scope).unwrap();
-    let now = || DateTime::now().timestamp_millis();
     let first = store
         .acquire_lease(&id, "first", 60000, now())
         .await
@@ -52,7 +75,7 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     assert_eq!(audit.cursor(&scope).await.unwrap(), 0);
     let record = make(1, first.epoch);
     audit.append(&first, &record).await.unwrap();
-    let restarted = MongoStore::connect(&uri).await.unwrap();
+    let restarted = PgStore::connect(&uri()).await.unwrap();
     let audit = restarted.audit_store().await.unwrap();
     assert_eq!(
         audit.append(&first, &record).await.unwrap(),
@@ -107,51 +130,21 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     audit.append(&second, &make(2, second.epoch)).await.unwrap();
     assert_eq!(audit.cursor(&scope).await.unwrap(), 2);
 
-    let db = mongodb::Client::with_uri_str(&uri)
-        .await
-        .unwrap()
-        .default_database()
-        .unwrap();
-    for (name, keys) in [
-        ("audit_log", doc! {"scope": 1, "seq": 1}),
-        ("audit_candles", doc! {"stream": 1, "open_time": 1}),
-    ] {
-        let indexes: Vec<_> = db
-            .collection::<Document>(name)
-            .list_indexes()
-            .await
-            .unwrap()
-            .try_collect()
+    let db = PgPool::connect(&uri()).await.unwrap();
+    let (open, observed_at): (domain::Decimal, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT open, observed_at FROM bot.audit_candles WHERE source = $1")
+            .bind(&bot)
+            .fetch_one(&db)
             .await
             .unwrap();
-        assert!(indexes
-            .iter()
-            .any(|i| i.keys == keys && i.options.as_ref().and_then(|o| o.unique) == Some(true)));
-        assert!(indexes
-            .iter()
-            .all(|i| i.options.as_ref().and_then(|o| o.expire_after).is_none()));
-    }
-    let saved = db
-        .collection::<Document>("audit_candles")
-        .find_one(doc! {"stream.source": &bot})
+    assert_eq!(open.to_string(), candle.open.to_string());
+    assert_eq!(observed_at.timestamp_millis() as u64, candle.observed_at.0);
+    let saved: String = sqlx::query_scalar("SELECT record FROM bot.audit_log WHERE record_id = $1")
+        .bind(&record.envelope.record_id)
+        .fetch_one(&db)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(saved.get_str("open").unwrap(), candle.open.to_string());
-    assert_eq!(
-        saved.get_i64("observed_at").unwrap() as u64,
-        candle.observed_at.0
-    );
-    let saved = db
-        .collection::<Document>("audit_log")
-        .find_one(doc! {"_id": &record.envelope.record_id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        AuditRecord::from_json_line(saved.get_str("record").unwrap()).unwrap(),
-        record
-    );
+    assert_eq!(AuditRecord::from_json_line(&saved).unwrap(), record);
     let mut operational = make(3, second.epoch).correlate(
         Some("signal"),
         Some("intent"),
@@ -168,29 +161,32 @@ async fn audit_is_immutable_and_fenced_across_restart() {
         error_class: None,
         settled_at_ms: 90,
     });
-    let logs = db.collection::<Document>("bot_events");
-    let filter = doc! {"botName":&bot,"event":"order_outcome"};
+    let logged = async |event: &str| {
+        sqlx::query("SELECT at, payload FROM bot.bot_events WHERE bot_id = $1 AND event = $2")
+            .bind(&bot)
+            .bind(event)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
     assert!(audit.append(&first, &operational).await.is_err());
-    assert_eq!(logs.count_documents(filter.clone()).await.unwrap(), 0);
+    assert!(logged("order_outcome").await.is_empty());
     for _ in 0..2 {
         audit.append(&second, &operational).await.unwrap();
     }
-    assert_eq!(logs.count_documents(filter.clone()).await.unwrap(), 1);
-    let logged = logs.find_one(filter).await.unwrap().unwrap();
+    let rows = logged("order_outcome").await;
+    let [row] = rows.as_slice() else {
+        panic!("a retry must leave one projection")
+    };
+    let at: chrono::DateTime<chrono::Utc> = row.get("at");
+    assert_eq!(at.timestamp_millis(), 90);
+    let payload: serde_json::Value = row.get("payload");
     assert_eq!(
-        logged.get_datetime("timestamp").unwrap().timestamp_millis(),
-        90
+        payload["record_id"],
+        operational.envelope.record_id.as_str()
     );
-    let payload = logged.get_document("payload").unwrap();
-    assert_eq!(
-        payload.get_str("record_id").unwrap(),
-        operational.envelope.record_id
-    );
-    assert_eq!(payload.get_str("trade_id").unwrap(), "trade");
-    assert_eq!(
-        payload.get_str("exchange_order_id").unwrap(),
-        u64::MAX.to_string()
-    );
+    assert_eq!(payload["trade_id"], "trade");
+    assert_eq!(payload["exchange_order_id"], u64::MAX.to_string());
     let mut boundary = make(4, second.epoch);
     boundary.envelope.recorded_at_ms = 200;
     boundary.event = AuditEvent::ConnectionObserved {
@@ -208,8 +204,11 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     for _ in 0..2 {
         audit.append(&second, &boundary).await.unwrap();
     }
-    let filter = doc! {"botName":&bot,"event":"connection_observed","payload.snapshot.reconnects":5,"payload.reconnects":1};
-    assert_eq!(logs.count_documents(filter).await.unwrap(), 1);
+    let rows = logged("connection_observed").await;
+    assert_eq!(rows.len(), 1);
+    let payload: serde_json::Value = rows[0].get("payload");
+    assert_eq!(payload["snapshot"]["reconnects"], 5);
+    assert_eq!(payload["reconnects"], 1);
     use domain::model::{
         FundingCharge, ReconciliationFill, Timestamp, VenueBoundary, VenueHistory,
     };
@@ -243,7 +242,7 @@ async fn audit_is_immutable_and_fenced_across_restart() {
     };
     store.save_venue_history(&history).await.unwrap();
     assert!(store.save_venue_history(&history).await.is_err());
-    let reader = MongoStore::connect(&uri).await.unwrap();
+    let reader = PgStore::connect(&uri()).await.unwrap();
     assert_eq!(
         reader.latest_venue_boundary(&history.scope).await.unwrap(),
         Some(history.end.clone())
@@ -261,11 +260,10 @@ async fn audit_is_immutable_and_fenced_across_restart() {
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated local MongoDB replica set"]
+#[ignore = "requires an isolated PostgreSQL database via ROBOPER_TEST_DATABASE_URL"]
 async fn candle_archive_and_log_commit_together_even_on_reobservation() {
     use domain::trace::{CandleSnapshot, MarketId, PriceSource, Timeframe, TimestampMs};
-    let uri = std::env::var("MONGODB_URI").unwrap();
-    let store = MongoStore::connect(&uri).await.unwrap();
+    let store = migrated().await;
     let audit = store.audit_store().await.unwrap();
     let fixture: CandleRecord = serde_json::from_str(
         include_str!("../../../market-data/tests/fixtures/audit_candles.ndjson")
@@ -274,7 +272,7 @@ async fn candle_archive_and_log_commit_together_even_on_reobservation() {
             .unwrap(),
     )
     .unwrap();
-    let bot = ObjectId::new().to_hex();
+    let bot = unique("audit");
     let scope = AuditScope {
         bot: bot.clone(),
         market: fixture.stream.market.clone(),
@@ -287,7 +285,7 @@ async fn candle_archive_and_log_commit_together_even_on_reobservation() {
             &AuditStore::lease_id(&scope).unwrap(),
             "observer",
             60000,
-            DateTime::now().timestamp_millis(),
+            now(),
         )
         .await
         .unwrap();
@@ -327,22 +325,20 @@ async fn candle_archive_and_log_commit_together_even_on_reobservation() {
         .await
         .is_err());
     assert_eq!(audit.cursor(&scope).await.unwrap(), 2);
-    let db = mongodb::Client::with_uri_str(&uri)
-        .await
-        .unwrap()
-        .default_database()
-        .unwrap();
-    let candles = db.collection::<Document>("audit_candles");
-    let filter = doc! {"stream.source":&bot};
-    assert_eq!(candles.count_documents(filter.clone()).await.unwrap(), 1);
-    let row = candles.find_one(filter).await.unwrap().unwrap();
-    assert_eq!(row.get_str("open").unwrap(), fixture.open.to_string());
+    let db = PgPool::connect(&uri()).await.unwrap();
+    let rows: Vec<(domain::Decimal, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT open, observed_at FROM bot.audit_candles WHERE source = $1")
+            .bind(&bot)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    // The archive keeps the first observation.
+    let [(open, observed_at)] = rows.as_slice() else {
+        panic!("one archived candle expected")
+    };
+    assert_eq!(*open, fixture.open);
     assert_eq!(
-        row.get_i64("close_time").unwrap(),
-        fixture.close_time.0 as i64
-    );
-    assert_eq!(
-        row.get_i64("observed_at").unwrap(),
+        observed_at.timestamp_millis(),
         fixture.observed_at.0 as i64 + 1
     );
 }

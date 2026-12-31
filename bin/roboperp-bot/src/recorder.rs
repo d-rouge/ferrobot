@@ -1,5 +1,5 @@
 //! Non-blocking admission gate and controller audit producer. Persistence
-//! runs on its own thread, including all filesystem syncs and Mongo waits.
+//! runs on its own thread, including all filesystem syncs and database waits.
 mod decisions;
 mod operations;
 pub(crate) use operations::Order;
@@ -21,7 +21,7 @@ use ::audit::{
 use domain::trace::Mode;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use telemetry::MongoStore;
+use telemetry::PgStore;
 use tokio::sync::{mpsc, oneshot};
 
 pub const UNAVAILABLE: &str = "audit_unavailable";
@@ -100,7 +100,7 @@ impl Recorder {
     pub fn start(
         scope: AuditScope,
         settings: &Value,
-        store: Option<MongoStore>,
+        store: Option<PgStore>,
     ) -> Result<Self, String> {
         let path = std::env::var_os("ROBOPER_AUDIT_DIR")
             .map(PathBuf::from)
@@ -118,7 +118,7 @@ impl Recorder {
     pub fn spawn(
         scope: AuditScope,
         settings: &Value,
-        store: Option<MongoStore>,
+        store: Option<PgStore>,
         dir: PathBuf,
         limits: SpoolConfig,
         clock: TimeSource,
@@ -148,8 +148,14 @@ impl Recorder {
         std::thread::Builder::new()
             .name("audit-recorder".into())
             .spawn(move || {
-                let writer = writer::Writer::new(scope, store, path, limits, clock, status);
-                rt.block_on(writer.run(rx, startup));
+                rt.block_on(async {
+                    // This runtime needs its own connections: the caller's
+                    // are driven by the trading loop.
+                    let store = store.map(|store| store.reopen());
+                    writer::Writer::new(scope, store, path, limits, clock, status)
+                        .run(rx, startup)
+                        .await;
+                });
             })
             .map_err(|_| "audit worker unavailable")?;
         Ok(recorder)

@@ -1,5 +1,7 @@
 # Audit giornaliero del bot: analisi e piano di implementazione
 
+Nota: le parti segnate come fatte descrivono la prima versione su MongoDB. Lo store attuale è su [PostgreSQL](README.md#execution-database), con le stesse garanzie.
+
 Revisione del 27 dicembre 2026. D0–D12 sono complete. L’attivazione di D12 è facoltativa.
 
 ## 1. Obiettivo
@@ -23,7 +25,7 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 ```text
 1. Operatore → agent:  «Fai l'audit di <bot> per oggi»
 2. Agent  → CLI:       roboperp-bot audit day --bot <bot> --day 2026-12-15
-                       (sola lettura su MongoDB; nessuna credenziale di trading)
+                       (sola lettura sul database; nessuna credenziale di trading)
 3. CLI    → disco:     reports/audit/<bot>/2026-12-15/bundle.json
                        reports/audit/<bot>/2026-12-15/summary.md
 4. Agent  → legge il bundle, segue la procedura in docs/audit/DAILY-AUDIT-AGENT.md
@@ -43,7 +45,7 @@ L’agent non ricalcola numeri e non accede ai sistemi in scrittura.
 | **Perché un segnale è stato bloccato** | Con recorder attivo | Il [guard di portafoglio](bin/roboperp-bot/src/account_guard.rs) interviene solo in modalità exchange. |
 | **Perché la strategia non ha generato segnali** | Sì, `StrategyEvaluated` | D9 richiede lo stato iniziale e gli input di ogni passo. |
 | Input delle revisioni di rischio (entry ed exit) | Sì, [input ed esiti](bin/roboperp-bot/src/recorder/decisions.rs) | Lo storico inizia con l’attivazione del recorder. |
-| Candele dell’intera giornata | [Archivio](crates/telemetry/src/mongo/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
+| Candele dell’intera giornata | [Archivio](crates/telemetry/src/store/audit_store.rs) delle candele chiuse osservate | In paper i volumi mancanti sono distinti dai volumi misurati tramite la fonte `paper_no_volume`. |
 | Errori, ambiguità, reconnect, stato di readiness nel tempo | [Eventi operativi](bin/roboperp-bot/src/recorder/operations.rs) e proiezione in `bot_events` | Da D8 il watchdog exchange registra anche i contatori di trasporto e lo scarto dell’orologio. |
 | Comandi dell’operatore e cambi di configurazione | Sì, con recorder attivo | Le motivazioni libere vengono oscurate. |
 | Tempi di reazione (segnale → invio → fill → protezione) | Timestamp e correlazioni nel log | D8 calcola le latenze nel bundle. |
@@ -116,7 +118,7 @@ Per D2 e D6 usare [CandleRecord](crates/market-data/src/dataset.rs) e la [fixtur
 **Sequenze e guasti.**
 
 - Un solo writer per scope assegna i progressivi sotto lease attivo. D3 mantiene il cursore durevole e verifica l’epoch. Prima di riprendere le entry, confrontare ultimo record confermato, cursore, coda locale e chiusura della sessione precedente. Un writer scaduto non può impegnare nuovi progressivi. Conservare separatamente i record tardivi di un epoch precedente per la riconciliazione.
-- Tentare MongoDB con tempo massimo definito. In caso di errore accodare su spool durevole e limitato. Finché esiste arretrato, accodare anche i nuovi record e svuotare in ordine. Un retry con stesso ID e contenuto mantiene la sequenza originaria. Contenuto discordante o riuso della sequenza per un altro ID producono un conflitto esplicito.
+- Tentare il database con tempo massimo definito. In caso di errore accodare su spool durevole e limitato. Finché esiste arretrato, accodare anche i nuovi record e svuotare in ordine. Un retry con stesso ID e contenuto mantiene la sequenza originaria. Contenuto discordante o riuso della sequenza per un altro ID producono un conflitto esplicito.
 - Le azioni di riduzione del rischio procedono senza attendere la persistenza dell’audit. Se entrambe le destinazioni falliscono, sospendere le nuove entry con `audit_unavailable`. Emettere `AuditGap` alla prima scrittura utile, anche dopo riavvio. Se manca una chiusura verificabile, indicare come incerto l’intervallo dall’ultima conferma al ripristino. Una sequenza contigua da sola non esclude una perdita in coda.
 - D5 misura latenza, dimensione e anzianità della coda, spazio residuo e volume giornaliero. Configurare limiti e allarmi sulla base del test di carico. Conservare insieme candele, stati e input per tutto il periodo verificabile. Verificare il ripristino prima di ogni archiviazione.
 
@@ -126,7 +128,7 @@ Per D2 e D6 usare [CandleRecord](crates/market-data/src/dataset.rs) e la [fixtur
 
 `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD> [--network] [--mode] [--out]`
 
-- Il comando legge MongoDB con un utente in sola lettura e scrive `bundle.json` (schema `daily-audit/v1`) e `summary.md`, una sintesi leggibile anche senza agent.
+- Il comando legge il database con un utente in sola lettura e scrive `bundle.json` (schema `daily-audit/v1`) e `summary.md`, una sintesi leggibile anche senza agent.
 - La contabilità usa `Decimal` e i giorni UTC usano `chrono`. La rivalutazione conserva i tipi numerici originali del motore, compresi gli `f64` con round-trip esatto.
 - Un dato mancante produce lo stato `not_evaluable` con il motivo, mai un valore inventato.
 
@@ -235,7 +237,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 **PR-D0 · Bundle v0 dai dati attuali. Fatto.** [Comando](bin/roboperp-bot/src/audit.rs) e [costruttore del bundle](bin/roboperp-bot/src/audit/bundle.rs).
 
-- `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` legge in sola lettura journal, intenti, stato di rischio e safety, allocazioni di capitale e candele ancora in cache ([letture Mongo](crates/telemetry/src/mongo.rs)). Supporta `--network`, `--mode`, `--out` e `--from`/`--to`, e scrive `bundle.json` (`daily-audit/v1`) e `summary.md` in `reports/audit/<bot>/<day>/`.
+- `roboperp-bot audit day --bot <bot> --day <YYYY-MM-DD>` legge in sola lettura journal, intenti, stato di rischio e safety, allocazioni di capitale e candele ancora in cache ([letture Mongo](crates/telemetry/src/store.rs)). Supporta `--network`, `--mode`, `--out` e `--from`/`--to`, e scrive `bundle.json` (`daily-audit/v1`) e `summary.md` in `reports/audit/<bot>/<day>/`.
 - Produce `overview`, dossier dei trade (senza timeline completa), C08, C10, C14, C15 e `completeness`; il resto è marcato `not_evaluable`. Calcola il verdetto secondo §5.
 - **Test:** [audit](bin/roboperp-bot/tests/it/audit.rs) copre una giornata sintetica con due trade (uno a target e uno a stop) con R e motivi coerenti col percorso del prezzo, `warn` in C08 senza `exit_price_source`, `fail` per percorso contraddittorio, C10, C14 e C15, e la normalizzazione dei documenti legacy.
 
@@ -254,7 +256,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 - Spool NDJSON durevole limitato per record e byte, con file di stato laterale. Dopo saturazione e riavvio `take_recovery_gap` restituisce una sola volta l’intervallo incerto come `AuditGapRecord`.
 - **Test:** [integrazione](crates/audit/tests/it/main.rs) per round-trip di tutte le varianti, ordine dopo riapertura, saturazione per record e byte con `AuditGap` unico dopo il riavvio, sink in memoria e input ostili; [corpus](xtask/src/corpus.rs) aggiornato con JSON troncato, stringa enorme e spool troncato.
 
-**PR-D3 · Persistenza in `telemetry`. Fatto.** [AuditStore](crates/telemetry/src/mongo/audit_store.rs) scrive in transazioni MongoDB con write concern `majority`. Le collezioni `audit_log` e `audit_candles` hanno indici unici su `(scope, seq)` e `(stream, open_time)`, senza TTL né API di modifica o cancellazione.
+**PR-D3 · Persistenza in `telemetry`. Fatto.** [AuditStore](crates/telemetry/src/store/audit_store.rs) scrive in transazioni MongoDB con write concern `majority`. Le collezioni `audit_log` e `audit_candles` hanno indici unici su `(scope, seq)` e `(stream, open_time)`, senza TTL né API di modifica o cancellazione.
 
 - L’ultima sequenza confermata per scope è il cursore durevole. La transazione verifica proprietario, epoch e scadenza con l’orologio del server e scrive sullo stesso documento del lease per rilevare i cambi di proprietario concorrenti.
 - Il nuovo writer può recuperare in `audit_late` i record non confermati di epoch precedenti. Un retry identico di un record già confermato rimane idempotente anche dopo il cambio di lease.
@@ -274,20 +276,20 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 **PR-D6 · Decisioni. Fatto.** Il [recorder](bin/roboperp-bot/src/recorder/decisions.rs) registra `StrategyEvaluated` prima della conversione del segnale, inclusi i passi senza segnale, `EntryReviewed` ed `ExitReviewed` in paper ed exchange. In exchange registra anche `PortfolioReviewed`.
 
 - Ogni passo conserva input, decisione, parametri, hash degli stati e fase di valutazione. Lo stato canonico iniziale è archiviato a ogni attivazione, cambio di giorno UTC della candela e discontinuità.
-- Lo [store](crates/telemetry/src/mongo/audit_store.rs) salva `CandleObserved` e la candela P2-1 in `audit_candles` nella stessa transazione. Una nuova osservazione con gli stessi valori mantiene l’ora della prima osservazione nell’archivio.
+- Lo [store](crates/telemetry/src/store/audit_store.rs) salva `CandleObserved` e la candela P2-1 in `audit_candles` nella stessa transazione. Una nuova osservazione con gli stessi valori mantiene l’ora della prima osservazione nell’archivio.
 - I [test di replay](bin/roboperp-bot/tests/it/recorder.rs) riproducono il blocco `daily_loss_limit`, l’uscita, le valutazioni EMA/ATR e la decisione del guard di portafoglio. I [test MongoDB](crates/telemetry/tests/it/main.rs) verificano anche il rollback su valori discordanti.
 
 **PR-D7 · Esecuzione e operatività. Fatto.** Il [recorder](bin/roboperp-bot/src/recorder/operations.rs) registra `OrderSubmitted`, `OrderOutcome`, `ProtectionChanged`, `IntentTransition`, `ReconStateChanged`, `ReadinessChanged` ed `ErrorClassified`.
 
 - Gli IOC di apertura e riduzione sono correlati per trade e ordine. L’exchange registra le transizioni degli intenti dopo il salvataggio del checkpoint. Gli errori conservano operazione, forma, classe e causa tipizzata senza il testo libero della venue.
-- La [proiezione MongoDB](crates/telemetry/src/mongo/audit_store.rs) scrive `bot_events` nella stessa transazione del log. Il [test su replica set](crates/telemetry/tests/it/main.rs) verifica il rifiuto di un lease scaduto e l’idempotenza dopo un nuovo tentativo.
+- La [proiezione MongoDB](crates/telemetry/src/store/audit_store.rs) scrive `bot_events` nella stessa transazione del log. Il [test su replica set](crates/telemetry/tests/it/main.rs) verifica il rifiuto di un lease scaduto e l’idempotenza dopo un nuovo tentativo.
 - Il [test con mock-exchange](bin/roboperp-bot/tests/it/recorder.rs) perde la conferma di un ordine eseguito. Verifica un unico invio di apertura, esito ambiguo, fill riconciliato, protezione verificata, chiusura reduce-only e ritorno allo stato flat.
 
 ### Fase 2 · Bundle completo e conformità
 
 **PR-D8 · Timeline e operatività nel bundle. Fatto.** Il [bundle](bin/roboperp-bot/src/audit/bundle/tracking.rs) collega per trade segnale, revisioni, intenti, invii, esiti e protezioni. Calcola latenze p50/p95, intervalli di readiness, incidenti e controlli C04–C07 e C11–C13.
 
-- Il [lettore MongoDB](crates/telemetry/src/mongo/audit_store.rs) usa il log confermato e le evidenze ai due confini. Verifica gli identificativi e separa i record tardivi dai progressivi confermati. Gli intervalli incerti limitano il verdetto.
+- Il [lettore MongoDB](crates/telemetry/src/store/audit_store.rs) usa il log confermato e le evidenze ai due confini. Verifica gli identificativi e separa i record tardivi dai progressivi confermati. Gli intervalli incerti limitano il verdetto.
 - Il watchdog exchange registra incrementi di reconnect, fallback HTTP, allarmi e stime dello scarto orario. Le [soglie facoltative](README.md#daily-audit-thresholds) consentono di valutare C06 e C11. I dati assenti restano espliciti.
 - I [test](bin/roboperp-bot/tests/it/audit.rs) coprono confini UTC, lacune nel log e nelle candele, perdita del lease, conferma ambigua, invio duplicato, tempi di protezione, quote e propagazione della configurazione.
 
@@ -298,7 +300,7 @@ Ogni fase ha valore da sola, e le prime due danno risultati anche prima del trac
 
 **PR-D9 · Rivalutazione. Fatto.** Il [replay](bin/roboperp-bot/src/audit/bundle/replay.rs) verifica la copertura delle candele di ingresso (C01), le decisioni, i motivi e gli hash di stato di EMA/ATR e del router di regime (C02), le valutazioni di ingresso e di posizione aperta con la policy archiviata (C03). La sezione `conformance` attribuisce le divergenze ai record originali.
 
-- Il [lettore MongoDB](crates/telemetry/src/mongo/audit_store.rs) recupera lo stato precedente anche per una finestra infragiornaliera. Warmup e recupero contribuiscono al replay senza duplicare le valutazioni operative.
+- Il [lettore MongoDB](crates/telemetry/src/store/audit_store.rs) recupera lo stato precedente anche per una finestra infragiornaliera. Warmup e recupero contribuiscono al replay senza duplicare le valutazioni operative.
 - I [test](bin/roboperp-bot/tests/it/recorder.rs) coprono rotazione dei tre checkpoint, input mancanti, parametri alterati, decisioni discordanti e revisioni omesse. Il recorder mantiene la modalità completa. Il lettore riconosce i riepiloghi `hold_summary` e segnala copertura parziale.
 
 **PR-D10 · Segnali mancati e storico. Fatto.** Il [simulatore](bin/roboperp-bot/src/audit/bundle/missed.rs) collega i blocchi di rischio e portafoglio al segnale e al piano o al quote registrato. Usa candele intere successive alla decisione e dà precedenza allo stop a parità di candela. Il risultato in R lordo è etichettato come stima ed escluso dal verdetto. Una lacuna prima del primo tocco rende la stima non valutabile.
@@ -329,7 +331,7 @@ D2 e [P2-1](STRATEGY-PROPOSAL.md#phase-2--lab-mvp-compiled-strategies-only) conc
 | Tema | Rischio | Proposta |
 | --- | --- | --- |
 | Volume dei record | Le revisioni su ogni book update sono molte | Misurare la modalità completa. La modalità ridotta rende C03 parziale (§4.1). |
-| Latenza in entrata | Una scrittura in più prima dell’ordine | Scrittura su MongoDB o spool, senza attendere la replica sul percorso di riduzione del rischio; misurarla in PR-D5. |
+| Latenza in entrata | Una scrittura in più prima dell’ordine | Scrittura sul database o spool, senza attendere la replica sul percorso di riduzione del rischio; misurarla in PR-D5. |
 | Allucinazioni dell’agent | Numeri o cause inventati | Fatti calcolati dal bundle, citazioni obbligatorie, distinzione tra fatto e ipotesi, bundle di esempio come verifica di accettazione. |
 | Prompt injection | Messaggi della venue o log nel bundle | Testi troncati e marcati come dati; agent in sola lettura senza strumenti di trading. |
 | Identità dell’operatore | Il controller non la invia | Header `X-Actor` opzionale; la propagazione va concordata col repository `controller`. |
