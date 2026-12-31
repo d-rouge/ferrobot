@@ -149,6 +149,11 @@ async fn results_equal_the_saved_ledger_and_survive_a_restart() {
     assert!(amount(&closed["fundingUsd"]) > Decimal::ZERO);
 
     let state = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(results["fundingPending"], false);
+    let mut late: Value = serde_json::from_str(&state).unwrap();
+    late["risk"]["funding_complete_through"] = json!(at(59));
+    std::fs::write(&file, late.to_string()).unwrap();
+    assert_eq!(read(&file).0["fundingPending"], true);
     let session = open_session(Some(&state));
     play(&session, &file, [candle(at(100), 60_400.0)]).await;
     let (resumed, unchanged) = read(&file);
